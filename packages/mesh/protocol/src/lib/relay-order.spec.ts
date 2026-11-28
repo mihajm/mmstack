@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createRelay, type RelayConnection } from './relay';
 import { MESH_PROTO_VERSION, type ServerMsg, type SyncOp } from './wire';
 
+let rids = 0;
+const nextRid = (): number => ++rids;
+
 // The relay is a sequencer: each member reads the room's log as a prefix, in seq order, the way
 // the session model's relay pushes one admitted envelope into every inbox at once. These specs
 // hold the real relay to that under sockets whose `send` re-enters the relay synchronously (an
@@ -73,6 +76,7 @@ function room() {
       origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
     });
     return peer;
   };
@@ -246,6 +250,10 @@ describe('relay: delivery order under re-entrant sockets', () => {
       room: 'r',
       seq,
       instance,
+      lineage: 'L',
+      index: 0,
+      replayBase: 0,
+      empty: false,
       schemaVersion: 0,
       mode: 'up-to-date',
       peers: [],

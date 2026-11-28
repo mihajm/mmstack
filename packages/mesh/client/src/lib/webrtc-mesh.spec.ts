@@ -1,11 +1,14 @@
+import { Injector } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { createRelay, type Relay } from '@mmstack/mesh-protocol';
 import { store } from '@mmstack/primitives/core';
+import { pairHub } from './testing/pair-hub';
 import { directTransport } from './transport';
 import {
   webRtcMesh,
   type DataChannelLike,
   type PeerConnector,
+  type WebRtcMeshOptions,
 } from './webrtc-mesh';
 
 type State = { title: string; nested: { a: number; b: number } };
@@ -174,7 +177,7 @@ describe('webRtcMesh (P2P converging over linked channels)', () => {
       '["lint","rules"]',
       '["lint","suppress"]',
     ]);
-    const studio = (path: readonly (string | number)[]) =>
+    const addedPolicy = (path: readonly (string | number)[]) =>
       LEAFY.has(JSON.stringify(path))
         ? ('leaves' as const)
         : ('whole' as const);
@@ -211,7 +214,7 @@ describe('webRtcMesh (P2P converging over linked channels)', () => {
             writer,
             signaling: directTransport(relay, { writer }),
             connector,
-            ...(leafy ? { emit: { added: studio } } : {}),
+            ...(leafy ? { emit: { added: addedPolicy } } : {}),
           });
           return s;
         });
@@ -252,5 +255,169 @@ describe('webRtcMesh (P2P converging over linked channels)', () => {
       expect(ops).toEqual([
         { path: ['lint'], next: { suppress: { k: entry } } },
       ]);
+  });
+});
+
+describe('webRtcMesh catch-up and channel separation', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  type Hub = ReturnType<typeof pairHub>;
+  function peer(
+    relay: Relay,
+    hub: Hub,
+    origin: string,
+    extra: Partial<WebRtcMeshOptions> = {},
+  ) {
+    return TestBed.runInInjectionContext(() => {
+      const s = store<State>(initial());
+      const mesh = webRtcMesh(s, {
+        room: 'p2p-catchup',
+        writer: `w${origin}`,
+        origin,
+        signaling: directTransport(relay, { writer: `w${origin}` }),
+        connector: hub.connectorFor(origin),
+        ...extra,
+      });
+      return { s, mesh };
+    });
+  }
+  const flush = () => TestBed.tick();
+  const relink = (hub: Hub) => {
+    hub.fail('a', 'b', 'both');
+    flush();
+  };
+  const rebuild = () => {
+    vi.advanceTimersByTime(2000);
+    flush();
+  };
+
+  it('a side that is behind but has history hydrates on re-link', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    a.s.title.set('a1');
+    b.s.nested.b.set(1);
+    flush();
+    expect(b.s().title).toBe('a1');
+    relink(hub);
+    expect(a.mesh.peers()).toEqual([]);
+    a.s.title.set('a2');
+    flush();
+    expect(b.s().title).toBe('a1');
+    rebuild();
+    expect(a.mesh.peers()).toEqual(['b']);
+    expect(b.s()).toEqual({ title: 'a2', nested: { a: 0, b: 1 } });
+    a.mesh.close();
+    b.mesh.close();
+  });
+
+  it('two sides that each hold writes the other lacks keep their own on re-link', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    relink(hub);
+    a.s.title.set('only-a');
+    b.s.nested.b.set(2);
+    flush();
+    rebuild();
+    expect(a.mesh.peers()).toEqual(['b']);
+    expect(a.s().title).toBe('only-a');
+    expect(b.s().nested.b).toBe(2);
+    a.mesh.close();
+    b.mesh.close();
+  });
+
+  it('a side never hydrates from a state that lacks an envelope it holds', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    const c = peer(relay, hub, 'c');
+    hub.refuse('b', 'c', 1000);
+    hub.fail('b', 'c', 'both');
+    hub.fail('a', 'b', 'both');
+    flush();
+    c.s.title.set('from-c');
+    b.s.nested.b.set(2);
+    flush();
+    expect(a.s().title).toBe('from-c');
+    rebuild();
+    expect(a.mesh.peers()).toContain('b');
+    expect(a.s().title).toBe('from-c');
+    expect(b.s().nested.b).toBe(2);
+    for (const p of [a, b, c]) p.mesh.close();
+  });
+
+  it('frames on another channel of the same links never reach the mesh', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const held: string[] = [];
+    let swallow = true;
+    const tapping: PeerConnector = (o) => {
+      const made = hub.connectorFor('a')(o);
+      const mesh = made.channels!['mmstack-mesh'];
+      const tapped = {
+        ...mesh,
+        send: (f: string) => (swallow ? void held.push(f) : mesh.send(f)),
+      };
+      return {
+        ...made,
+        channel: tapped,
+        channels: { ...made.channels, 'mmstack-mesh': tapped },
+      };
+    };
+    const channels = [{ label: 'x' }];
+    const a = peer(relay, hub, 'a', { connector: tapping, channels });
+    const b = peer(relay, hub, 'b', { channels });
+    a.s.title.set('side');
+    flush();
+    const frame = held.find((f) => JSON.parse(f).t === 'env')!;
+    expect(frame).toBeDefined();
+    a.mesh.links.send('b', frame, 'x');
+    expect(b.s().title).toBe('init');
+    swallow = false;
+    a.mesh.links.send('b', frame);
+    expect(b.s().title).toBe('side');
+    a.mesh.close();
+    b.mesh.close();
+  });
+
+  it('a malformed frame from a peer is ignored and the mesh keeps syncing', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    expect(() => a.mesh.links.send('b', 'not json{')).not.toThrow();
+    a.s.title.set('after');
+    flush();
+    expect(b.s().title).toBe('after');
+    a.mesh.close();
+    b.mesh.close();
+  });
+
+  it('takes an explicit injector outside an injection context', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const s = TestBed.runInInjectionContext(() => store<State>(initial()));
+    const a = webRtcMesh(s, {
+      room: 'p2p-catchup',
+      writer: 'wa',
+      origin: 'a',
+      signaling: directTransport(relay, { writer: 'wa' }),
+      connector: hub.connectorFor('a'),
+      injector: TestBed.inject(Injector),
+    });
+    const b = peer(relay, hub, 'b');
+    s.title.set('explicit');
+    flush();
+    expect(b.s().title).toBe('explicit');
+    a.close();
+    b.mesh.close();
   });
 });

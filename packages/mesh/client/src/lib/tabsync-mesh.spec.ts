@@ -9,6 +9,7 @@ import {
 import { vi } from 'vitest';
 import { meshSync } from './mesh-sync';
 import { installFakeLocks } from './testing/fake-locks';
+import { kvJournalStore } from './testing/journal-kv';
 import { directTransport } from './transport';
 
 /**
@@ -89,12 +90,15 @@ describe('compose: tabSync + meshSync on one store', () => {
     return TestBed.runInInjectionContext(() => {
       const s = store<State>(initial());
       tabSync(s, { id: 'doc', bus: new FakeBus(net) });
-      const mesh = meshSync(s, {
-        room: 'r',
-        writer,
-        transport: directTransport(relay, { writer }),
-        outbox: { key: 'shared', store: disk },
-      });
+      // each tab has a lock manager object of its own
+      const mesh = fake.as(fake.tab(), () =>
+        meshSync(s, {
+          room: 'r',
+          writer,
+          transport: directTransport(relay, { writer }),
+          outbox: { key: 'shared', store: kvJournalStore(disk) },
+        }),
+      );
       return { s, mesh };
     });
   }

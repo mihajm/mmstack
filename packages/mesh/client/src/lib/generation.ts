@@ -15,6 +15,9 @@ import {
   type TailPolicy,
   type VersionRange,
 } from '@mmstack/mesh-protocol';
+import type { Intent } from './session-journal';
+
+export type { Intent } from './session-journal';
 
 /**
  * The client half of a room generation: the record fields a snapshot welcome carries, the admission
@@ -69,26 +72,25 @@ export const admissionOf = (src: ClientAdmissionRecord): ClientAdmission => ({
   firstStamps: new Map(Object.entries(src.firstStamps)),
 });
 
-export const admissionRecord = (a: ClientAdmission): ClientAdmissionRecord => ({
-  ranges: Object.fromEntries([...a.ranges].map(([o, r]) => [o, r.toJSON()])),
-  settled: Object.fromEntries(a.settled),
-  firstStamps: Object.fromEntries(a.firstStamps),
-});
+/** How one envelope reaches the client's admission evidence: see {@link admitLocal}. */
+export type LocalAdmission = 'admitted' | 'duplicate' | 'below-max';
 
 /**
  * One envelope reaches this client's view (its own emission, a relay delivery, a replayed or
- * re-applied own write). A version it already holds is a duplicate, and one below its origin's
- * maximum was skipped by the relay: both are refused (`false`), nothing is recorded. Otherwise the
- * version joins the evidence exactly as the relay records it.
+ * re-applied own write). A version it already holds is a `'duplicate'`. One it does not hold, below
+ * its origin's held maximum, is `'below-max'`: on a relay delivery that means the feed broke the
+ * origin's order. Neither is recorded. Otherwise the version joins the evidence exactly as the
+ * relay records it (`'admitted'`).
  */
 export function admitLocal(
   a: ClientAdmission,
   env: { readonly origin: string; readonly version: number; readonly hlc: Hlc },
-): boolean {
+): LocalAdmission {
   const held = a.ranges.get(env.origin);
-  if (held && (held.has(env.version) || env.version < held.max())) return false;
+  if (held?.has(env.version)) return 'duplicate';
+  if (held && env.version < held.max()) return 'below-max';
   recordAdmission(a, env);
-  return true;
+  return 'admitted';
 }
 
 /** The context `admits` reads: the installed record's extent and preCutMax, the client's evidence. */
@@ -160,11 +162,59 @@ export function welcomeVerdict(
 
 /** A pending envelope of an earlier generation, as the tail policy reads it. */
 type Pending = {
-  readonly env: Pick<OpEnvelope, 'origin' | 'instance' | 'version'>;
+  readonly env: Pick<OpEnvelope, 'origin' | 'instance' | 'version'> & {
+    readonly hlc?: Hlc;
+    readonly ops?: readonly { readonly cites?: readonly Dot[] }[];
+  };
 };
 
+const dotKey = (origin: string, hlc: Hlc): string =>
+  `${origin} ${hlc.p} ${hlc.l}`;
+
 /**
- * A new generation's first step with the pending tail: in version order, an envelope whose version
+ * The replay order of a pending tail: each origin's entries by version, and an entry after every
+ * entry of the tail whose dot it cites (a write made after a restart cites the restored tail).
+ * Among the entries free to go, the lowest version goes first, then the lower origin. Causality
+ * only: no clock is compared across origins.
+ */
+function causalOrder<T extends Pending>(pending: readonly T[]): T[] {
+  const byVersion = [...pending].sort(
+    (a, b) =>
+      a.env.version - b.env.version || (a.env.origin < b.env.origin ? -1 : 1),
+  );
+  const at = new Map<string, number>();
+  byVersion.forEach((t, i) => {
+    if (t.env.hlc) at.set(dotKey(t.env.origin, t.env.hlc), i);
+  });
+  const before = byVersion.map(() => new Set<number>());
+  const lastOf = new Map<string, number>();
+  byVersion.forEach((t, i) => {
+    const prev = lastOf.get(t.env.origin);
+    if (prev !== undefined) before[i].add(prev);
+    lastOf.set(t.env.origin, i);
+    for (const op of t.env.ops ?? [])
+      for (const c of op.cites ?? []) {
+        const j = at.get(dotKey(c.origin, c.hlc));
+        if (j !== undefined && j !== i) before[i].add(j);
+      }
+  });
+  const done = new Set<number>();
+  const out: T[] = [];
+  while (out.length < byVersion.length) {
+    let next = byVersion.findIndex(
+      (_, i) => !done.has(i) && [...before[i]].every((j) => done.has(j)),
+    );
+    // honest stamps cite only earlier dots, so no cycle; a forged one falls back to version order
+    if (next < 0) next = byVersion.findIndex((_, i) => !done.has(i));
+    done.add(next);
+    out.push(byVersion[next]);
+  }
+  return out;
+}
+
+/**
+ * A new generation's first step with the pending tail: in causal order (each origin's entries by
+ * version, an entry after every entry of the tail it cites), an envelope whose version
  * the receipts of its origin hold — in ANY generation — was admitted and is never resent; the rest
  * is kept for the tail policy. Membership is instance-agnostic: a replayed envelope carries the
  * current instance, so the relay receipts it there while the tail entry still names the generation
@@ -176,35 +226,25 @@ export function trimByReceipts<T extends Pending>(
   pending: readonly T[],
   receipts: Receipts,
 ): { readonly trimmed: T[]; readonly keep: T[] } {
-  const sorted = [...pending].sort(
-    (a, b) =>
-      a.env.version - b.env.version || (a.env.origin < b.env.origin ? -1 : 1),
-  );
-  // the union over every generation's ranges of the origin
-  const held = (origin: string, version: number): boolean =>
-    Object.values(receipts[origin] ?? {}).some((ranges) =>
-      ranges.some(([from, to]) => from <= version && version <= to),
-    );
+  const sorted = causalOrder(pending);
   const trimmed: T[] = [];
   const keep: T[] = [];
   for (const t of sorted) {
-    if (held(t.env.origin, t.env.version)) trimmed.push(t);
+    if (receiptsHold(receipts, t.env.origin, t.env.version)) trimmed.push(t);
     else keep.push(t);
   }
   return { trimmed, keep };
 }
 
-/** A refusal was classified: a snapshot at or past its seq is owed. */
-export const owedAfterRefusal = (
-  owed: number | undefined,
-  seq: number,
-): number => Math.max(owed ?? 0, seq);
-
-/** A snapshot installed at `seq`: the owed rehydration completes when it reaches the refusal. */
-export const owedAfterInstall = (
-  owed: number | undefined,
-  seq: number,
-): number | undefined => (owed !== undefined && seq >= owed ? undefined : owed);
+/** Whether a welcome's receipts name a version of an origin: it was admitted somewhere in the lineage. */
+export const receiptsHold = (
+  receipts: Receipts,
+  origin: string,
+  version: number,
+): boolean =>
+  (receipts[origin] ?? []).some(
+    ([from, to]) => from <= version && version <= to,
+  );
 
 /**
  * A member's readiness for a consensus cut: it pressed Compact, it is connected, and nothing it
@@ -225,11 +265,6 @@ export const readyValue = (s: {
  * an op's epoch rises above the register baseline at its path as the client held it before the
  * envelope (the relay's own test for a bump).
  */
-export type Intent = {
-  readonly raws: readonly StoreOp[];
-  readonly bump: boolean;
-};
-
 export function intentOf(
   env: OpEnvelope,
   baseline: (path: readonly Key[]) => number,

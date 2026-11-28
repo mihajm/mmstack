@@ -87,20 +87,20 @@ describe('opSync.restore — the boot seam', () => {
     x.sync.destroy();
   });
 
-  it('a highWater with no tail adds no origin to the watermark', () => {
+  it('a highWater with no tail raises the own version counter: the next write is minted above it', () => {
     const x = client();
     x.sync.restore([], 7);
-    expect(x.sync.watermark()).toEqual({});
+    expect(x.sync.watermark()).toEqual({ me: 7 });
+    writeAndStamp(x, 'next');
+    expect(x.out.map((o) => o.env.version)).toEqual([8]);
     x.sync.destroy();
   });
 
-  it('hands each restored envelope to subscribers with the root it produced', () => {
+  it('hands no restored envelope to subscribers; the store shows them', () => {
     const x = client();
     x.sync.restore([tail(1, 'a'), tail(2, 'b')]);
-    expect(x.out.map((o) => (o.ctx?.root as S | undefined)?.v)).toEqual([
-      'a',
-      'b',
-    ]);
+    expect(x.out).toEqual([]);
+    expect(x.s().v).toBe('b');
     x.sync.destroy();
   });
 });

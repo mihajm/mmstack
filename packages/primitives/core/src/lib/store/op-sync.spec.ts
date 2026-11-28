@@ -524,7 +524,10 @@ describe('createConvergingApply — dot-citation register semantics', () => {
     );
     const v = (root as { v: unknown }).v;
     expect(isConflicted(v)).toBe(true);
-    expect((v as Conflicted).siblings).toEqual([undefined, 'A']); // the delete won the order → surfaces as undefined
+    expect((v as Conflicted).siblings).toEqual([
+      { '~mmstackDeleted': true },
+      'A',
+    ]); // the delete won the order → surfaces as the Deleted marker
   });
 
   it('preserve carries the FULL sibling set (not just two) for 3 concurrent writers, canonically ordered', () => {
@@ -1343,12 +1346,12 @@ describe('opSync', () => {
     expect(b().v).toBe('resolved');
   });
 
-  it('[PIN proto 5] the protocol is 5 (the generation cut) and v3 / v4 envelopes are dropped', () => {
-    expect(OP_PROTO_VERSION).toBe(5);
+  it('[PIN proto 6] the protocol is 6 (the request id handshake) and v3 / v4 / v5 envelopes are dropped', () => {
+    expect(OP_PROTO_VERSION).toBe(6);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const { a, syncA } = pair();
-      for (const proto of [3, 4]) {
+      for (const proto of [3, 4, 5]) {
         syncA.receive({
           ...env([set(['v'], `v${proto}`)], { p: 99, writer: 'z' }),
           proto,
@@ -1360,13 +1363,24 @@ describe('opSync', () => {
     }
   });
 
-  it('[PIN proto 5] hydrate loads a proto 4 checkpoint as current (the register shape is unchanged) and refuses proto 2', () => {
-    const { a, b, syncA, syncB } = pair();
-    b.set({ v: 'from-b', n: { x: 1 } });
+  it.each([4, 5])(
+    '[PIN proto 6] hydrate loads a proto %i checkpoint as current (the register shape is unchanged)',
+    (proto) => {
+      const { a, b, syncA, syncB } = pair();
+      b.set({ v: 'from-b', n: { x: 1 } });
+      syncB.flush();
+      syncA.hydrate({ ...syncB.snapshot(), proto });
+      expect(a().v).toBe('from-b');
+    },
+  );
+
+  it('[PIN proto 6] hydrate refuses a proto 2 checkpoint and one from a newer protocol', () => {
+    const { syncA, syncB } = pair();
     syncB.flush();
     const cp = syncB.snapshot();
-    syncA.hydrate({ ...cp, proto: 4 });
-    expect(a().v).toBe('from-b');
+    expect(() => syncA.hydrate({ ...cp, proto: OP_PROTO_VERSION + 1 })).toThrow(
+      /loads only protocol 3/,
+    );
     expect(() => syncA.hydrate({ ...cp, proto: 2 })).toThrow(
       /loads only protocol 3/,
     );
@@ -1928,7 +1942,7 @@ describe('opSync — durability & watermark invariants (locked before the branch
 });
 
 describe('opSync — restore (durable outbox boot seam)', () => {
-  it('re-injects persisted offline envelopes: applies them and re-emits for resend, versions verbatim', () => {
+  it('re-injects persisted offline envelopes: applies them and hands none to subscribers, versions verbatim', () => {
     const { emitted, final, wm } = TestBed.runInInjectionContext(() => {
       const s = signal<{ v: string; n: number }>({ v: 'init', n: 0 });
       const sync = opSync(s, { writer: 'w', origin: 'o1' });
@@ -1952,7 +1966,7 @@ describe('opSync — restore (durable outbox boot seam)', () => {
       return { emitted, final: s(), wm: sync.watermark() };
     });
     expect(final).toEqual({ v: 'offline', n: 5 }); // offline edits applied to the store
-    expect(emitted.map((e) => e.version)).toEqual([1, 2]); // re-emitted verbatim (no new versions)
+    expect(emitted).toEqual([]); // the caller resends its persisted tail itself
     expect(wm['o1']).toBe(2); // watermark at the restored high-water
   });
 
@@ -2183,7 +2197,7 @@ describe('opSync — syncedFork (fork.commit as an emission path)', () => {
     x.b.flush();
     x.deliverBA(); // the mid-flight edit lands on a's base
 
-    if (rebase) fk.rebase(); // the reviewer re-observes the base, including 'mid'
+    if (rebase) fk.rebase(); // re-observes the base, including 'mid'
     fk.store.v.set('fork');
     fk.commit();
     x.deliverAB();
@@ -2320,7 +2334,7 @@ describe('createConvergingApply — settle keeps tombstones', () => {
   });
 });
 
-describe('createConvergingApply — malformed op robustness (finding B2/B3)', () => {
+describe('createConvergingApply — malformed op robustness (B2/B3)', () => {
   it('ignores a stray clear/delete at the ROOT path: materialize and delta peers agree', () => {
     const conv = createConvergingApply();
     let root: unknown = {};
@@ -2380,7 +2394,7 @@ describe('createConvergingApply — malformed op robustness (finding B2/B3)', ()
   });
 });
 
-describe('opSync — hydrate reconciles a same-path conflict through the fold (crash finding 1)', () => {
+describe('opSync — hydrate reconciles a same-path conflict through the fold', () => {
   it('a pending local write that LOSES the fold to a loaded higher-epoch sibling does not linger in the store', () => {
     const out = TestBed.runInInjectionContext(() => {
       const s = signal<{ v: string }>({ v: 'init' });

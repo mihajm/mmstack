@@ -1,5 +1,7 @@
 import {
   createRelay,
+  MESH_PROTO_VERSION,
+  type ClientMsg,
   type RegisterCheckpoint,
   type ServerEnvMsg,
   type ServerMsg,
@@ -66,9 +68,56 @@ describe('webSocketTransport', () => {
     instances[0].onclose?.({ code: 1009, reason: 'message too big' });
     expect(closes).toEqual([[1009, 'message too big']]);
   });
+
+  it('buffers sends while the socket connects and flushes them in order on open', () => {
+    const transport = webSocketTransport('ws://relay.test')();
+    const ws = instances[0];
+    ws.readyState = FakeWebSocket.CONNECTING;
+    const one = {
+      t: 'hello',
+      room: 'r',
+      origin: 'o',
+      proto: 1,
+      policyVersion: 0,
+    };
+    const two = { t: 'compact', room: 'r' };
+    transport.send(one as ClientMsg);
+    transport.send(two as unknown as ClientMsg);
+    expect(ws.sent).toEqual([]);
+    ws.readyState = FakeWebSocket.OPEN;
+    ws.onopen?.();
+    expect(ws.sent).toEqual([JSON.stringify(one), JSON.stringify(two)]);
+    transport.send(one as ClientMsg);
+    expect(ws.sent).toHaveLength(3);
+  });
+
+  it('close() closes the socket', () => {
+    const transport = webSocketTransport('ws://relay.test')();
+    const close = vi.spyOn(instances[0], 'close');
+    transport.close();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('listeners can be removed', () => {
+    const transport = webSocketTransport('ws://relay.test')();
+    const onMessage = vi.fn();
+    const onClose = vi.fn();
+    transport.onMessage(onMessage)();
+    transport.onClose(onClose)();
+    instances[0].onmessage?.({ data: JSON.stringify({ t: 'welcome' }) });
+    instances[0].onclose?.({ code: 1000, reason: '' });
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });
 
 describe('directTransport', () => {
+  // a seat starts a moment after it is created, once its journal has loaded
+  const started = async (): Promise<void> => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await new Promise<void>((r) => setTimeout(r, 0));
+  };
+
   /**
    * A socket peer's messages cross as JSON text, which drops object keys holding `undefined` and
    * turns such array slots into `null`. A direct peer must leave the relay, and receive from it,
@@ -92,7 +141,7 @@ describe('directTransport', () => {
       { tasks: {} },
       { room: 'direct-json', writer: 'w', transport },
     );
-    await Promise.resolve();
+    await started();
     s.setAtPath('tasks.t1', {
       title: 't',
       note: undefined,
@@ -128,7 +177,7 @@ describe('directTransport', () => {
       { tasks: {} },
       { room: 'direct-ref', writer: 'w', transport },
     );
-    await Promise.resolve();
+    await started();
     s.setAtPath('tasks.t1', {
       title: 't',
       note: undefined,
@@ -159,5 +208,58 @@ describe('directTransport', () => {
     transport.onClose((code, reason) => closes.push([code, reason]));
     transport.close();
     expect(closes).toEqual([[1000, '']]);
+  });
+
+  const hello = (origin: string): ClientMsg => ({
+    t: 'hello',
+    room: 'direct-close',
+    origin,
+    proto: MESH_PROTO_VERSION,
+    policyVersion: 0,
+    rid: 1,
+  });
+
+  it('a close by the relay reports 1000, and the closed transport never rejoins', () => {
+    const relay = createRelay();
+    const first = directTransport(relay, { writer: 'w' })();
+    const closes: [number, string][] = [];
+    const got: ServerMsg[] = [];
+    first.onClose((code, reason) => closes.push([code, reason]));
+    first.onMessage((m) => got.push(m));
+    first.send(hello('o'));
+    expect(got.map((m) => m.t)).toEqual(['welcome']);
+    // a second connection with the same origin takes the seat; the relay closes the first
+    const second = directTransport(relay, { writer: 'w' })();
+    second.send(hello('o'));
+    expect(closes).toEqual([[1000, '']]);
+    got.length = 0;
+    first.send(hello('o'));
+    expect(got).toEqual([]);
+    expect(relay.room('direct-close')!.members).toBe(1);
+    second.close();
+  });
+
+  it('a transport closed by its owner sends nothing more', () => {
+    const relay = createRelay();
+    const t = directTransport(relay, { writer: 'w' })();
+    const got: ServerMsg[] = [];
+    t.onMessage((m) => got.push(m));
+    t.close();
+    t.send(hello('o'));
+    expect(got).toEqual([]);
+    expect(relay.room('direct-close')?.members ?? 0).toBe(0);
+  });
+
+  it('listeners can be removed', () => {
+    const relay = createRelay();
+    const t = directTransport(relay, { writer: 'w' })();
+    const onMessage = vi.fn();
+    const onClose = vi.fn();
+    t.onMessage(onMessage)();
+    t.onClose(onClose)();
+    t.send(hello('o'));
+    t.close();
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

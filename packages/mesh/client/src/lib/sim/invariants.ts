@@ -147,18 +147,22 @@ export function commitOrdered(journal: readonly SeqEnvelope[]): Verdict {
 }
 
 /**
- * Seq density: the committed seqs form a dense, unique `{1..N}` matching the room seq — no gaps,
- * no double-sequencing. Checks the SET, not arrival order (that is {@link commitOrdered}'s job).
+ * Seq density: the room's logical sequence (every committed envelope, and every row that is not an
+ * envelope: a journaled refusal, a cut) forms a dense, unique `{1..N}` matching the room seq: no
+ * gaps, no double-sequencing. Checks the SET, not arrival order (that is {@link commitOrdered}'s
+ * job). A protocol 6 room journals a `'seeded'` refusal like `'citation'`, so a cold start of
+ * several clients spends a seq on each seed that lost.
  */
 export function seqDense(
   journal: readonly SeqEnvelope[],
   seq: number,
+  rows: readonly { readonly seq: number }[] = [],
 ): Verdict {
-  const seqs = journal.map((e) => e.seq);
-  if (journal.length !== seq) {
+  const seqs = [...journal.map((e) => e.seq), ...rows.map((r) => r.seq)];
+  if (seqs.length !== seq) {
     return {
       ok: false,
-      message: `journal length ${journal.length} ≠ room seq ${seq}; seqs=[${seqs}]`,
+      message: `journal length ${journal.length} + rows ${rows.length} ≠ room seq ${seq}; seqs=[${seqs}]`,
     };
   }
   const sorted = [...seqs].sort((a, b) => a - b);

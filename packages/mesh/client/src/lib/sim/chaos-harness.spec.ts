@@ -8,8 +8,8 @@ import {
 import { runChaosSimulation } from './chaos-harness';
 
 describe('chaos scenarios — the real stack under network faults', () => {
-  it('(a) reorder: latency variance, all delivered → still converges', () => {
-    const res = runChaosSimulation({
+  it('(a) reorder: latency variance, all delivered → still converges', async () => {
+    const res = await runChaosSimulation({
       seed: 1,
       peers: 3,
       rounds: 15,
@@ -23,8 +23,8 @@ describe('chaos scenarios — the real stack under network faults', () => {
     const r = relayRetainsJournal(undefined, res.journal, res.relayRegisters);
     expect(r.ok, r.message).toBe(true);
     expect(
-      seqDense(res.journal, res.seq).ok,
-      seqDense(res.journal, res.seq).message,
+      seqDense(res.journal, res.seq, res.rows).ok,
+      seqDense(res.journal, res.seq, res.rows).message,
     ).toBe(true);
     expect(
       versionsMonotone(res.journal).ok,
@@ -32,7 +32,7 @@ describe('chaos scenarios — the real stack under network faults', () => {
     ).toBe(true); // inv 4
   });
 
-  it('(a) reorder is reproducible per seed', () => {
+  it('(a) reorder is reproducible per seed', async () => {
     const cfg = {
       seed: 4,
       peers: 3,
@@ -40,8 +40,8 @@ describe('chaos scenarios — the real stack under network faults', () => {
       opsPerRound: 2,
       faults: { minLatencyMs: 1, maxLatencyMs: 40 },
     } as const;
-    const a = runChaosSimulation(cfg);
-    const b = runChaosSimulation(cfg);
+    const a = await runChaosSimulation(cfg);
+    const b = await runChaosSimulation(cfg);
     expect(a.roots).toEqual(b.roots);
     const sansInstance = (j: typeof a.journal) =>
       j.map((e) =>
@@ -50,9 +50,9 @@ describe('chaos scenarios — the real stack under network faults', () => {
     expect(sansInstance(a.journal)).toEqual(sansInstance(b.journal));
   });
 
-  it('(a) reorder converges across many seeds', () => {
+  it('(a) reorder converges across many seeds', async () => {
     for (let seed = 0; seed < 30; seed++) {
-      const res = runChaosSimulation({
+      const res = await runChaosSimulation({
         seed,
         peers: 3,
         rounds: 8,
@@ -68,8 +68,8 @@ describe('chaos scenarios — the real stack under network faults', () => {
     }
   });
 
-  it('(b) partition-heal: a cut peer edits offline, reconnects, resumes, and converges (inv 5)', () => {
-    const res = runChaosSimulation({
+  it('(b) partition-heal: a cut peer edits offline, reconnects, resumes, and converges (inv 5)', async () => {
+    const res = await runChaosSimulation({
       seed: 2,
       peers: 3,
       rounds: 12,
@@ -86,9 +86,9 @@ describe('chaos scenarios — the real stack under network faults', () => {
     expect(j.ok, j.message).toBe(true);
   });
 
-  it('(b) partition-heal converges across several seeds', () => {
+  it('(b) partition-heal converges across several seeds', async () => {
     for (let seed = 0; seed < 15; seed++) {
-      const res = runChaosSimulation({
+      const res = await runChaosSimulation({
         seed,
         peers: 3,
         rounds: 10,

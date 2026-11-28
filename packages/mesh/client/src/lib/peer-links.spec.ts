@@ -1,3 +1,4 @@
+import { createEnvironmentInjector, EnvironmentInjector } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import {
   createRelay,
@@ -190,6 +191,7 @@ describe('peerLinks', () => {
       origin: 'b',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: 1,
     });
 
     expect(b.status()).toBe('live');
@@ -222,6 +224,7 @@ describe('peerLinks', () => {
       origin: 'b',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: 1,
     });
     expect(members).toEqual(['a']);
     const sent = vi.fn(owner.send);
@@ -433,5 +436,92 @@ describe('peerLinks', () => {
     expect(ended).toHaveBeenCalledTimes(1);
     expect(b.status()).toBe('connecting');
     expect(a.peers()).toEqual([]);
+  });
+
+  it('gives the two ends of a link opposite roles: the higher origin is polite', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const roles: string[] = [];
+    const spy =
+      (local: string): PeerConnector =>
+      (o) => (
+        roles.push(`${local}->${o.remote}:${o.polite}`),
+        hub.connectorFor(local)(o)
+      );
+    links(relay, hub, 'a', { connector: spy('a') });
+    links(relay, hub, 'b', { connector: spy('b') });
+    expect(roles.sort()).toEqual(['a->b:false', 'b->a:true']);
+  });
+
+  it('onOpen replays only open channels; send and broadcast skip a link that never opened', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    hub.refuse('a', 'c', 1);
+    const a = links(relay, hub, 'a');
+    const b = links(relay, hub, 'b');
+    const c = links(relay, hub, 'c');
+    const [gb, gc] = [record(b), record(c)];
+    expect(a.peers()).toEqual(['b']);
+    const late: string[] = [];
+    a.onOpen((origin, channel) => late.push(`${origin}:${channel}`));
+    expect(late).toEqual(['b:mmstack-mesh']);
+    a.send('c', 'direct');
+    expect(() => a.broadcast('all')).not.toThrow();
+    expect(gb).toEqual(['a:mmstack-mesh:all']);
+    expect(gc).toEqual([]);
+    for (const l of [a, b, c]) l.close();
+  });
+
+  it('a second connect() opens no second relay connection', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const factory = vi.fn(directTransport(relay, { writer: 'a' }));
+    const a = links(relay, hub, 'a', { signaling: factory });
+    a.connect();
+    a.connect();
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(relay.room('links')!.members).toBe(1);
+  });
+
+  it('every subscription can be cancelled', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = links(relay, hub, 'a');
+    const cbs = {
+      open: vi.fn(),
+      message: vi.fn(),
+      close: vi.fn(),
+      end: vi.fn(),
+    };
+    const offs = [
+      a.onOpen(cbs.open),
+      a.onMessage(cbs.message),
+      a.onClose(cbs.close),
+      a.onEnd(cbs.end),
+    ];
+    for (const off of offs) off();
+    const b = links(relay, hub, 'b');
+    b.send('a', 'hello');
+    b.close();
+    a.close();
+    for (const cb of Object.values(cbs)) expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('destroying the injector closes the links', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const scope = createEnvironmentInjector(
+      [],
+      TestBed.inject(EnvironmentInjector),
+    );
+    const a = links(relay, hub, 'a', { injector: scope });
+    const b = links(relay, hub, 'b');
+    const ended = vi.fn();
+    a.onEnd(ended);
+    expect(hub.live('a', 'b')).toBe(1);
+    scope.destroy();
+    expect(ended).toHaveBeenCalledTimes(1);
+    expect(hub.live('a', 'b')).toBe(0);
+    expect(b.members()).toEqual([]);
   });
 });

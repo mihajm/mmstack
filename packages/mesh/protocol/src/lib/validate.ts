@@ -4,8 +4,12 @@ const hasControlChar = (s: string): boolean => {
   for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) < 0x20) return true;
   return false;
 };
-const isCleanId = (v: unknown): v is string =>
+/** A non-empty string with no control character: what an origin must be, in an envelope or a hello. */
+export const isCleanId = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && !hasControlChar(v);
+/** A safe integer of 0 or more: what a hello's schema version must be. */
+export const isSchemaVersion = (v: unknown): v is number =>
+  Number.isSafeInteger(v) && (v as number) >= 0;
 const isFiniteHlc = (h: unknown): boolean =>
   !!h &&
   typeof h === 'object' &&
@@ -22,7 +26,8 @@ const hlcAbove = (a: Hlc, b: Hlc): boolean =>
  * in their accept/reject decisions (a parity property in the mesh client spec pins this). It
  * validates SHAPE, not authority: authority and access control stay in the relay's policy check.
  * A cite is checked for its shape, and a cite of the envelope's own origin above the envelope's
- * own stamp is rejected.
+ * own stamp is rejected. Last, a seed mark: present, it must be `true` on exactly one root `set`
+ * that cites nothing at epoch 0, or the envelope is rejected `'seed-shape'`.
  */
 export function validateEnvelope(env: OpEnvelope): string | null {
   if (!env || typeof env !== 'object') return 'envelope';
@@ -77,8 +82,20 @@ export function validateEnvelope(env: OpEnvelope): string | null {
     if (seenPaths.has(key)) return 'dup-path';
     seenPaths.add(key);
   }
+  if (env.seed !== undefined && !isSeedShape(env)) return 'seed-shape';
   return null;
 }
+
+const isSeedShape = (env: OpEnvelope): boolean => {
+  if ((env.seed as unknown) !== true || env.ops.length !== 1) return false;
+  const op = env.ops[0];
+  return (
+    op.kind === 'set' &&
+    op.path.length === 0 &&
+    op.cites.length === 0 &&
+    op.epoch === 0
+  );
+};
 
 /**
  * Well-formedness check for a received `direct` frame: a short reason string when it must be

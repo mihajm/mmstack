@@ -38,6 +38,7 @@ import { createRegisterStore } from './register';
 import {
   MESH_PROTO_VERSION,
   type Dot,
+  type GenerationState,
   type Hlc,
   type Key,
   type OpEnvelope,
@@ -48,6 +49,24 @@ import {
   type SyncSibling,
   type StoreOp,
 } from './wire';
+
+let rids = 0;
+const nextRid = (): number => ++rids;
+
+/** A stored record of a generation that never cut, which a checkpoint restores as it is. */
+const genesisOf = (instance: string): GenerationState => ({
+  instance,
+  lineage: 'lineage-of-' + instance,
+  index: 0,
+  replayBase: 0,
+  seq: 0,
+  reason: 'genesis',
+  policy: 'discard',
+  extent: {},
+  preCutMax: {},
+  firstStamps: {},
+  receipts: {},
+});
 
 function socket() {
   const sent: ServerMsg[] = [];
@@ -72,14 +91,17 @@ function client(
   const conn = relay.connect(sock, { writer, ...ctx });
   let version = 0;
   let p = 0;
-  const hello = (seq?: number) =>
+  /** `held`: the generation whose state this client holds, which a delta or up-to-date answer needs. */
+  const hello = (seq?: number, held?: string) =>
     conn.receive({
       t: 'hello',
       room: 'r',
       origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       seq,
+      instance: held,
     });
   /** The generation this client last learned from a welcome (the fence rides on every envelope). */
   const instance = (): string => {
@@ -185,15 +207,16 @@ const regAt = (
   registers.find((r) => r.path.join('') === path.join(''));
 
 describe('createRelay', () => {
-  it('answers up-to-date on a fresh room; a later joiner gets the seeded register state (never a folded value)', () => {
+  it('answers an empty snapshot on a fresh room; a later joiner gets the seeded register state (never a folded value)', () => {
     const relay = createRelay();
     const a = client(relay, 'wa', 'oa');
 
     a.hello();
     expect(last(a.sock)).toMatchObject({
       t: 'welcome',
-      mode: 'up-to-date',
+      mode: 'snapshot',
       seq: 0,
+      registers: [],
     });
 
     a.env([set([], { todos: ['x'] })]);
@@ -249,7 +272,7 @@ describe('createRelay', () => {
     a.env([set(['v'], 2)]);
 
     const b = client(relay, 'wb', 'ob');
-    b.hello(1);
+    b.hello(1, a.instance());
     const welcome = last(b.sock);
     expect(welcome).toMatchObject({ t: 'welcome', mode: 'delta', seq: 3 });
     expect(
@@ -327,6 +350,7 @@ describe('createRelay', () => {
       origin: 'o',
       proto: 99,
       policyVersion: 3,
+      rid: nextRid(),
     });
     expect(last(sock)).toMatchObject({
       t: 'reject',
@@ -340,6 +364,7 @@ describe('createRelay', () => {
       origin: 'o',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
     });
     expect(last(sock)).toMatchObject({
       t: 'reject',
@@ -348,25 +373,26 @@ describe('createRelay', () => {
     });
   });
 
-  it('[PIN proto 5] the relay speaks protocol 5 (the generation cut) and refuses a v4 hello and a v4 envelope', () => {
-    expect(MESH_PROTO_VERSION).toBe(5);
+  it('[PIN proto 6] the relay speaks protocol 6 (the request id handshake) and refuses a v5 hello and a v5 envelope', () => {
+    expect(MESH_PROTO_VERSION).toBe(6);
     const relay = createRelay();
     const sock = socket();
     relay.connect(sock, { writer: 'w' }).receive({
       t: 'hello',
       room: 'r',
       origin: 'o',
-      proto: 4,
+      proto: 5,
       policyVersion: 0,
+      rid: nextRid(),
     });
     expect(last(sock)).toMatchObject({
       t: 'reject',
       reason: 'proto',
-      expected: 5,
+      expected: 6,
     });
     const a = client(relay, 'wa', 'oa');
     a.hello();
-    a.env([set(['x'], 1)], { proto: 4 });
+    a.env([set(['x'], 1)], { proto: 5 });
     expect(a.sock.closed).toBe(true);
   });
 
@@ -700,7 +726,7 @@ describe('createRelay: persistence seam', () => {
 
     // reconnecting client kept its watermark: restored instance means delta, not snapshot
     const back = client(revived, 'wa', 'oa');
-    back.hello(2);
+    back.hello(2, saved.instance);
     const welcome = last(back.sock);
     expect(welcome).toMatchObject({
       t: 'welcome',
@@ -733,7 +759,7 @@ describe('createRelay: persistence seam', () => {
     expect(envs).toEqual([4]);
   });
 
-  it('hydrate without a journal answers snapshot to stale watermarks; without an instance it mints fresh', () => {
+  it('hydrate without a generation record answers snapshot to stale watermarks under a fresh lineage, past its restore row', () => {
     const relay = createRelay();
     const registers: RegisterCheckpoint[] = [
       {
@@ -754,11 +780,11 @@ describe('createRelay: persistence seam', () => {
     expect(relay.hydrate('r', { seq: 5, registers, wm: { o: 5 } })).toBe(true);
 
     const a = client(relay, 'wa', 'oa');
-    a.hello(3);
+    a.hello(3, relay.room('r')?.instance);
     const welcome = snapshotOf(a.sock);
-    expect(welcome.seq).toBe(5);
+    expect(welcome.seq).toBe(6);
     expect(welcome.instance.length).toBeGreaterThan(0);
-    expect(welcome.wm).toEqual({ o: 5 });
+    expect(welcome.wm).toEqual({});
     expect(regAt(welcome.registers, [])?.siblings[0]).toMatchObject({
       kind: 'set',
       value: { v: 5 },
@@ -793,13 +819,14 @@ describe('createRelay: persistence seam', () => {
     relay.hydrate('r', {
       seq: 4,
       registers: [],
+      generation: genesisOf('g'),
       journal: [mkEnv(2), mkEnv(4), mkEnv(3), mkEnv(9)],
     });
     expect(relay.room('r')).toMatchObject({ seq: 4, journal: 2 });
 
     // the kept tail is [3, 4]: a watermark of 2 is covered, delta answers [3, 4]
     const a = client(relay, 'wa', 'oa');
-    a.hello(2);
+    a.hello(2, relay.room('r')?.instance);
     const welcome = last(a.sock);
     expect(welcome).toMatchObject({ mode: 'delta' });
     expect(
@@ -833,7 +860,7 @@ describe('relay hydrate across a protocol upgrade (K-diff, proto 4)', () => {
     const relay = createRelay();
     relay.hydrate('r', {
       seq: 3,
-      instance: 'g',
+      generation: genesisOf('g'),
       registers: all.checkpoint(),
       wm: { oa: 3 },
       journal,
@@ -844,7 +871,7 @@ describe('relay hydrate across a protocol upgrade (K-diff, proto 4)', () => {
     const joinerAt1 = createRegisterStore();
     joinerAt1.ingest(journal[0]);
     const behind = client(relay, 'wb', 'ob');
-    behind.hello(1);
+    behind.hello(1, 'g');
     const welcome = last(behind.sock) as unknown as {
       mode: string;
       envs?: SeqEnvelope[];
@@ -866,7 +893,7 @@ describe('relay hydrate across a protocol upgrade (K-diff, proto 4)', () => {
   });
 });
 
-describe('relay hydrate: the exact delta boundary and journalLimit 0 (astra r3 B1)', () => {
+describe('relay hydrate: the exact delta boundary and journalLimit 0 (B1)', () => {
   const mk = (seq: number, proto: number): SeqEnvelope => ({
     proto,
     instance: 'g',
@@ -887,7 +914,7 @@ describe('relay hydrate: the exact delta boundary and journalLimit 0 (astra r3 B
     const relay = createRelay(opt);
     relay.hydrate('r', {
       seq: journal.length,
-      instance: 'g',
+      generation: genesisOf('g'),
       registers: regs.checkpoint(),
       wm: { oa: journal.length },
       journal,
@@ -900,7 +927,7 @@ describe('relay hydrate: the exact delta boundary and journalLimit 0 (astra r3 B
     origin: string,
   ) => {
     const c = client(relay, `w${origin}`, origin);
-    c.hello(seq);
+    c.hello(seq, 'g');
     return last(c.sock) as unknown as { mode: string; envs?: SeqEnvelope[] };
   };
 
@@ -951,7 +978,7 @@ describe('relay hydrate: the exact delta boundary and journalLimit 0 (astra r3 B
     const relay = createRelay({ journalLimit: 1 });
     relay.hydrate('r', {
       seq: 4,
-      instance: 'g',
+      generation: genesisOf('g'),
       registers: regs.checkpoint(),
       wm: { oa: 4 },
       journal,
@@ -1014,6 +1041,7 @@ describe('pathPrefixAcl', () => {
         origin: c.origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
       });
     const writeTo = (
       c: ReturnType<typeof mk>,
@@ -1081,6 +1109,7 @@ describe('createRelay — schemaVersion + migration', () => {
       origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       schemaVersion,
     });
     c.env([set([], root, { epoch: 1 })], { schemaVersion });
@@ -1155,6 +1184,7 @@ describe('createRelay — schemaVersion + migration', () => {
       origin: 'oo',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       schemaVersion: 1, // older than the room's 2
     });
     const rej = old.sock.sent.find((m) => m.t === 'reject') as
@@ -1174,6 +1204,7 @@ describe('createRelay — schemaVersion + migration', () => {
       origin: 'oc',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       schemaVersion: 1,
     });
     expect(welcomeOf(c.sock)).toBeDefined();
@@ -1382,6 +1413,7 @@ describe('createRelay: room lifecycle', () => {
       origin: 'o',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0, // wrong: rejected
+      rid: nextRid(),
     });
     expect(sock.sent.some((m) => m.t === 'reject')).toBe(true);
     expect(relay.room('ghost')).toBeUndefined();
@@ -1512,6 +1544,7 @@ describe('createRelay: epoch-bump admission (canBump)', () => {
       room: 'r',
       origin: 'oa',
       version: 1,
+      instance: a.instance(),
       reason: 'epoch-bump',
       seq: 1,
     };
@@ -1609,6 +1642,7 @@ describe('createRelay: citation-existence admission (verifyCitations)', () => {
         room: 'r',
         origin: 'of',
         version: 1,
+        instance: forger.instance(),
         reason: 'citation',
         seq: 2,
       },
@@ -2020,6 +2054,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
       origin: 'ook',
       proto: MESH_PROTO_VERSION,
       policyVersion: 3,
+      rid: nextRid(),
     });
     expect(rejects).toEqual([]); // a successful hello is not a denial
 
@@ -2030,6 +2065,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
       origin: 'os',
       proto: MESH_PROTO_VERSION - 1,
       policyVersion: 3,
+      rid: nextRid(),
     });
     stale.conn.receive({
       t: 'hello',
@@ -2037,6 +2073,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
       origin: 'os',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
     });
 
     const bad = client(relay, 'wb', 'ob');
@@ -2047,6 +2084,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
         origin: 'ob',
         proto: MESH_PROTO_VERSION,
         policyVersion: 3,
+        rid: nextRid(),
       });
     bad.hello();
     bad.env([set(['admin', 'x'], 1)], { policyVersion: 3 }); // tripwire: ejected
@@ -2085,6 +2123,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
       origin: 'o1',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0, // denied: no binding was established
+      rid: nextRid(),
     });
     expect(joins).toEqual([]);
 
@@ -2095,6 +2134,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
         origin: 'o1',
         proto: MESH_PROTO_VERSION,
         policyVersion: 1,
+        rid: nextRid(),
       });
     hello();
     hello(); // a reconnect re-asserts the binding: fires again, adapter dedupes
@@ -2119,6 +2159,7 @@ describe('createRelay: observational hooks (onDrop / onReject)', () => {
       origin: 'oo',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       schemaVersion: 1,
     });
     expect(rejects).toEqual([{ reason: 'schema', expected: 3 }]);
@@ -2147,6 +2188,7 @@ describe('createRelay: per-room policy authority', () => {
         origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
       });
       conn.receive({
         t: 'env',
@@ -3818,6 +3860,7 @@ describe('createRelay: durable release', () => {
         origin: peer.origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
       });
       peers.push(peer);
       return peer;
@@ -3917,7 +3960,8 @@ describe('createRelay: durable release', () => {
 
   it('P4 restart: a relay hydrated from the durable prefix plus each writer’s unacked resend holds the whole set (60 seeds)', async () => {
     for (let seed = 0; seed < 60; seed++) {
-      const { all, byDot, states, crashPoint, own, instance } = await run(seed);
+      const { all, byDot, states, crashPoint, own } = await run(seed);
+      const first = [...states.values()][0];
 
       // a journal appends in order, so what survives a crash is the longest durable PREFIX
       let k = 0;
@@ -3933,15 +3977,22 @@ describe('createRelay: durable release', () => {
             seq: k,
             registers: st.registers,
             wm: st.wm,
-            instance: st.instance,
+            generation: st.generation,
+            empty: st.empty,
             schemaVersion: st.schemaVersion,
             journal: crashPoint.durableEnvs.filter((e) => e.seq <= k),
           }),
         ).toBe(true);
-      } else {
-        // nothing durable yet: the adapter still persisted the generation nonce at creation, so
-        // the writers' resends are this generation's, not a refused older one
-        expect(restored.hydrate('r', { seq: 0, instance })).toBe(true);
+      } else if (first) {
+        // nothing durable yet: the adapter still persisted the generation record as it stood at
+        // creation, so the writers' resends are this generation's, not a refused older one
+        expect(
+          restored.hydrate('r', {
+            seq: 0,
+            generation: { ...first.generation, firstStamps: {}, receipts: {} },
+            empty: true,
+          }),
+        ).toBe(true);
       }
 
       for (const [origin, envs] of own) {
@@ -3957,6 +4008,7 @@ describe('createRelay: durable release', () => {
           origin,
           proto: MESH_PROTO_VERSION,
           policyVersion: 0,
+          rid: nextRid(),
         });
         for (const env of envs) {
           if (!held.has(envKey(env)))
@@ -3972,6 +4024,7 @@ describe('createRelay: durable release', () => {
         origin: 'probe',
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
       });
       const welcome = last(probe) as Extract<ServerMsg, { t: 'welcome' }>;
       const recovered = new Set<string>();
@@ -4121,7 +4174,8 @@ describe('createRelay: the commit checkpoint is a thunk', () => {
   it('walks no register when the hook never asks for one', () => {
     const relay = createRelay({ onCommit: () => undefined });
     const a = client(relay, 'wa', 'oa');
-    a.hello(); // a fresh room answers up-to-date: nothing to walk
+    a.hello(); // the answer is a snapshot of the fresh room: counted from the first commit on
+    spy.checkpoints = 0;
     for (let i = 0; i < 5; i++) a.env([set(['v'], i)]);
 
     expect(relay.room('r')?.seq).toBe(5);
@@ -4137,6 +4191,7 @@ describe('createRelay: the commit checkpoint is a thunk', () => {
     });
     const a = client(relay, 'wa', 'oa');
     a.hello();
+    spy.checkpoints = 0;
     for (let i = 0; i < 5; i++) a.env([set(['v'], i)]);
 
     expect(spy.checkpoints).toBe(5);
@@ -4178,6 +4233,7 @@ describe('createRelay: refusals answered with a drop', () => {
         room: 'r',
         origin: 'oa',
         version: 1,
+        instance: a.instance(),
         reason: 'duplicate',
         seq: 1,
       },
@@ -4282,7 +4338,8 @@ describe('createRelay: refusals answered with a drop', () => {
       onCommit: (_room, env, state) => {
         saved = {
           seq: state.seq,
-          instance: state.instance,
+          generation: state.generation,
+          empty: state.empty,
           registers: state.checkpoint(),
           ranges: state.ranges,
           settled: state.settled,
@@ -4327,7 +4384,7 @@ describe('createRelay: the room sequence reaches the policy', () => {
       path: readonly Key[],
       _room: string,
       info?: PolicyRoomInfo,
-    ) => path.length > 0 || ctx.kind !== 'agent' || info?.seq === 0,
+    ) => path.length > 0 || ctx.kind !== 'agent' || info?.empty === true,
   };
 
   it("admits an agent's seed of an empty room and ejects the same write once the room has state", () => {
@@ -4457,7 +4514,8 @@ describe('createRelay: a late joiner holds a waiting envelope once', () => {
       if (m.t === 'env' && m.env.seq === seq) n += 1;
       else if (m.t === 'welcome' && m.mode === 'delta')
         n += m.envs.filter((e) => e.seq === seq).length;
-      else if (m.t === 'welcome' && m.mode === 'snapshot') n += 1;
+      else if (m.t === 'welcome' && m.mode === 'snapshot' && m.seq >= seq)
+        n += 1;
     }
     return n;
   };
@@ -4485,6 +4543,7 @@ describe('createRelay: a late joiner holds a waiting envelope once', () => {
         origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
       });
       return { conn, got };
     };
@@ -4518,6 +4577,7 @@ describe('createRelay: a late joiner holds a waiting envelope once', () => {
         origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
       });
       return { conn, got };
     };
@@ -4547,6 +4607,7 @@ describe('createRelay: unloading a quiescent room', () => {
       origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
     });
     return { sock, conn };
   };
@@ -4673,7 +4734,8 @@ describe('createRelay: unloading a quiescent room', () => {
     expect(relay.hydrate('r', { seq: 9 })).toBe(false);
     expect(relay.unload('r')).toBe(true);
     expect(relay.hydrate('r', { seq: 9 })).toBe(true);
-    expect(relay.room('r')?.seq).toBe(9);
+    // a checkpoint without a generation record restores past its restore row
+    expect(relay.room('r')?.seq).toBe(10);
   });
 });
 

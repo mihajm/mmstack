@@ -506,6 +506,7 @@ describe('generation: the real relay', () => {
       t: 'hello',
       room: 'r',
       origin: 'o',
+      rid: 1,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
     });
@@ -537,19 +538,21 @@ describe('generation: the real relay', () => {
       t: 'hello',
       room: 'r',
       origin: 'o',
+      rid: 1,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
     });
     conn2.receive({ t: 'env', room: 'r', env }); // the old-generation envelope, byte for byte
-    expect(relay2.room('r')?.seq).toBe(0);
+    expect(relay2.room('r')?.seq).toBe(1);
     expect(sent2.filter((m) => m.t === 'drop')).toEqual([
       {
         t: 'drop',
         room: 'r',
         origin: 'o',
         version: 1,
+        instance: env.instance,
         reason: 'generation',
-        seq: 0,
+        seq: 1,
       },
     ]);
   });

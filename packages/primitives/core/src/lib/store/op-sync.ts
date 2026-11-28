@@ -53,8 +53,10 @@ import type { WritableSignalStore } from './types';
  * generation (a snapshot welcome carries the generation record, a cut's own welcome its seed), an
  * empty path segment is rejected (`path-empty`), and citations are refused rather than ejected. A v4
  * client cannot read a cut welcome, so the fence moves with the relay's.
+ *
+ * Version 6: the handshake carries a request id.
  */
-export const OP_PROTO_VERSION = 5;
+export const OP_PROTO_VERSION = 6;
 
 type Key = string | number;
 
@@ -109,26 +111,49 @@ export type OpEnvelope = {
   readonly hlc: Hlc;
   readonly policyVersion: number;
   readonly ops: readonly SyncOp[];
+  /**
+   * Marks the write that creates the room's document: exactly one root `set` that cites nothing,
+   * at epoch 0. Present, it must be `true` on that shape, or the envelope is malformed
+   * (`'seed-shape'`).
+   */
+  readonly seed?: true;
 };
 
 const CONFLICT_BRAND = '~mmstackConflict';
+const DELETED_BRAND = '~mmstackDeleted';
+
+/**
+ * A deleted option inside a {@link Conflicted}: a plain object, string-branded so it survives
+ * structured clone and JSON (where `undefined` would not).
+ */
+export type Deleted = { readonly [DELETED_BRAND]: true };
+
+export function isDeleted(value: unknown): value is Deleted {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { readonly [DELETED_BRAND]?: unknown })[DELETED_BRAND] === true
+  );
+}
 
 /**
  * A preserved (jj-style) conflict: every concurrent write survives as data, sync never blocks,
  * and resolution is just a later write (which cites all surviving dots and collapses the set).
  * `siblings` holds every live top-precedence value, winner first; a concurrent delete surfaces
- * as `undefined`. `mine`/`theirs` alias the first two entries, the shape two-sided reconcile
- * seams (fork rebase) produce and consume. String-branded so it survives structured clone.
+ * as a {@link Deleted} marker. `mine`/`theirs` alias the first two entries, the shape two-sided
+ * reconcile seams (fork rebase) produce and consume. String-branded and free of `undefined`, so
+ * it survives structured clone and JSON whenever its option values do.
  */
 export type Conflicted<T = unknown> = {
   readonly [CONFLICT_BRAND]: true;
-  readonly siblings: readonly T[];
-  readonly mine: T;
-  readonly theirs: T;
+  readonly siblings: readonly (T | Deleted)[];
+  readonly mine: T | Deleted;
+  readonly theirs: T | Deleted;
   /**
    * The runner-up's `prev`: the value the second sibling replaced when it wrote. It is NOT a
    * common ancestor of the siblings; across a causal gap the winner may never have seen it.
-   * Absent when the runner-up is a delete: a retained delete keeps no `prev`.
+   * Absent when the runner-up is a delete (a retained delete keeps no `prev`) or replaced
+   * nothing: the key is omitted, never present holding `undefined`.
    */
   readonly ancestor?: T;
 };
@@ -138,6 +163,20 @@ export function isConflicted<T = unknown>(
 ): value is Conflicted<T> {
   return typeof value === 'object' && value !== null && CONFLICT_BRAND in value;
 }
+
+const conflictOption = (value: unknown): unknown =>
+  value === undefined ? { [DELETED_BRAND]: true } : value;
+
+const conflictOf = (
+  values: readonly unknown[],
+  ancestor: unknown,
+): Conflicted => ({
+  [CONFLICT_BRAND]: true,
+  siblings: values.map(conflictOption),
+  mine: conflictOption(values[0]),
+  theirs: conflictOption(values[1]),
+  ...(ancestor === undefined ? {} : { ancestor }),
+});
 
 const hasControlChar = (s: string): boolean => {
   for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) < 0x20) return true;
@@ -194,7 +233,8 @@ function opShapeFault(op: unknown): OpShapeFault | null {
  * in an id or path segment that could forge a path-key separator, a path segment that is neither a
  * string nor a non-negative integer, a non-integer version, an unknown op kind, a negative epoch,
  * a malformed cite, a cite of the envelope's own origin above the envelope's own stamp, a root
- * delete, two ops racing on one path). Authority and
+ * delete, two ops racing on one path). Last, a seed mark: present, it must be `true` on exactly one
+ * root `set` that cites nothing at epoch 0, or the envelope is rejected `'seed-shape'`. Authority and
  * access control stay at the relay; direct peer-to-peer rooms are trust-full for authority, so this
  * shape check is a peer's only line against a malformed neighbor.
  */
@@ -237,8 +277,20 @@ export function validateEnvelope(env: OpEnvelope): string | null {
     if (seenPaths.has(key)) return 'dup-path';
     seenPaths.add(key);
   }
+  if (env.seed !== undefined && !isSeedShape(env)) return 'seed-shape';
   return null;
 }
+
+const isSeedShape = (env: OpEnvelope): boolean => {
+  if ((env.seed as unknown) !== true || env.ops.length !== 1) return false;
+  const op = env.ops[0];
+  return (
+    op.kind === 'set' &&
+    op.path.length === 0 &&
+    op.cites.length === 0 &&
+    op.epoch === 0
+  );
+};
 
 /**
  * Well-formedness check for a batch of authored ops, the ops one local write emits as one envelope.
@@ -385,13 +437,7 @@ export const mergeThree: MergeFn = (ancestor, mine, theirs) =>
   merge3(ancestor, mine, theirs);
 
 export const preserve: MergeFn = (ancestor, mine, theirs) =>
-  ({
-    [CONFLICT_BRAND]: true,
-    siblings: [mine, theirs],
-    mine,
-    theirs,
-    ancestor,
-  }) satisfies Conflicted;
+  conflictOf([mine, theirs], ancestor);
 
 /**
  * A path that is written whole and never merged: the last writer's value, as `lww`, and no
@@ -715,7 +761,7 @@ export const defaultFold: FoldFn = (siblings) => {
 };
 
 // preserve on the register seam: every top-precedence live sibling survives as data. A delete
-// competes as a value (it may surface inside the conflict as `undefined`); lower-epoch siblings
+// competes as a value (it may surface inside the conflict as a `Deleted` marker); lower-epoch siblings
 // never surface (the epoch gate stays outermost).
 const preserveFold: FoldFn = (siblings) => {
   const winner = maxSibling(siblings);
@@ -730,16 +776,9 @@ const preserveFold: FoldFn = (siblings) => {
   }
   const ordered = [...top].sort((a, b) => compareSiblings(b, a));
   const values = ordered.map((s) => (s.kind === 'set' ? s.value : undefined));
-  const conflicted: Conflicted = {
-    [CONFLICT_BRAND]: true,
-    siblings: values,
-    mine: values[0],
-    theirs: values[1],
-    // the runner-up's `prev` (what it replaced), not a common ancestor of the siblings; absent
-    // when the runner-up is a delete, which keeps no `prev`
-    ancestor: ordered[1].prev,
-  };
-  return { kind: 'set', value: conflicted };
+  // the runner-up's `prev` (what it replaced), not a common ancestor of the siblings; absent
+  // when the runner-up is a delete, which keeps no `prev`
+  return { kind: 'set', value: conflictOf(values, ordered[1].prev) };
 };
 
 // A two-sided MergeFn generalized to N siblings: reduce over the canonically-ordered
@@ -1024,14 +1063,31 @@ export function createConvergingApply(opt?: {
   folds?: readonly FoldPolicyEntry[];
   /** The local replica id: lets loaded checkpoints restore this replica's emission epoch floors. */
   origin?: string;
+  /**
+   * The emission floor at a path, kept by the caller. Given, stamping asks it at every stamp and
+   * this apply keeps no floors of its own: `emissionFloors()` is empty and `restoreFloors` and
+   * `clearFloors` do nothing.
+   */
+  emissionFloor?: (path: readonly Key[]) => number;
 }): ConvergingApply {
   const registers = new Map<string, PathReg>();
+  const holder = opt?.emissionFloor;
+  // a number that is not a valid epoch must fail here, at its source, never reach an envelope
+  const heldFloor = (path: readonly Key[]): number => {
+    const n = (holder as (path: readonly Key[]) => number)(path);
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+      throw new TypeError(
+        `[@mmstack/primitives] emissionFloor must return a finite number that is not negative for every path: it returned ${String(n)} at ${JSON.stringify(path)}`,
+      );
+    }
+    return n;
+  };
   // per-path floor of this replica's own emitted epochs: monotone, survives reset() so a
   // rehydrated replica can never re-emit below an epoch it already exposed
   const floors = new Map<string, number>();
   const floorPaths = new Map<string, readonly Key[]>();
   const raiseFloor = (path: readonly Key[], epoch: number): void => {
-    if (epoch <= 0) return;
+    if (holder || epoch <= 0) return;
     const key = keyOf(path);
     floorPaths.set(key, path);
     floors.set(key, Math.max(floors.get(key) ?? 0, epoch));
@@ -1390,8 +1446,12 @@ export function createConvergingApply(opt?: {
       const since = o?.since;
       const authoredKeys = new Set(ops.map((op) => keyOf(op.path)));
       const clearedKeys = new Set<string>();
-      const epochFor = (key: string, live: readonly SyncSibling[]): number => {
-        let e = floors.get(key) ?? 0;
+      const epochFor = (
+        path: readonly Key[],
+        key: string,
+        live: readonly SyncSibling[],
+      ): number => {
+        let e = holder ? heldFloor(path) : (floors.get(key) ?? 0);
         for (const s of live) if (s.epoch > e) e = s.epoch;
         return e + bump;
       };
@@ -1410,7 +1470,7 @@ export function createConvergingApply(opt?: {
         out.push({
           ...authored,
           cites: live.map((s) => ({ origin: s.origin, hlc: s.hlc })),
-          epoch: epochFor(key, live),
+          epoch: epochFor(op.path, key, live),
         } as SyncOp);
         if (op.kind === 'clear') continue;
         for (const d of descendantsOf(key)) {
@@ -1425,7 +1485,7 @@ export function createConvergingApply(opt?: {
             kind: 'clear',
             path: d.path,
             cites: dlive.map((s) => ({ origin: s.origin, hlc: s.hlc })),
-            epoch: epochFor(dkey, dlive),
+            epoch: epochFor(d.path, dkey, dlive),
           });
         }
       }
@@ -1669,6 +1729,17 @@ export type OpSyncOptions = {
   readonly onGap?: (origin: string, expected: number, got: number) => void;
   /** A received envelope rejected as malformed by {@link validateEnvelope}, with the reason. */
   readonly onReject?: (env: OpEnvelope, reason: string) => void;
+  /**
+   * The emission floor at a path, for a writer that keeps its floors itself (in a journal).
+   * Called at every stamp, once for each path stamped, and never cached: a write's epoch at a path
+   * is the highest of this number and the epochs of the live siblings it observed there, plus one
+   * for a bump. Given, the instance keeps no floors of its own: {@link OpSync.floors} is empty, and
+   * `restore` ignores its floors argument. It must return a finite number that is not negative,
+   * the epochs an envelope may carry, and must not throw: any other value throws a `TypeError`
+   * from the write, and a write whose stamping throws is not sent. The store keeps showing that
+   * write's value, and no peer ever receives it.
+   */
+  readonly emissionFloor?: (path: readonly Key[]) => number;
 };
 
 /**
@@ -1789,10 +1860,14 @@ export type OpSync<T = unknown> = {
    */
   snapshot(): OpSyncCheckpoint<T>;
   /**
-   * Emit the CURRENT root as a root-set envelope: the fresh-room seed of the relay contract.
-   * In a fresh room nothing was observed, so the op carries no cites and no clears; on a
-   * non-fresh instance it behaves as a whole-root replace (cites the root register's live
-   * dots and clears observed descendant registers).
+   * Start a new lineage from the CURRENT root: the fresh-room seed of the relay contract. Pending
+   * local writes are flushed first (they emit as ordinary writes); then every register and the
+   * recent own envelopes `hydrate` would replay are dropped, and so are this replica's own emission
+   * floors. It then emits ONE envelope marked `seed: true`: a single root `set` of the store as it
+   * stands, citing nothing, with no clears, at epoch 0 even inside {@link override} or a
+   * {@link commitScope}, under the next version and stamp. The seed is registered as a local write,
+   * so the next write cites it. The ingest sequence keeps counting, so a frontier captured before
+   * the seed observes none of what follows it.
    */
   seed(): void;
   /**
@@ -1807,16 +1882,19 @@ export type OpSync<T = unknown> = {
    */
   hydrate(state: OpSyncCheckpoint<T>, pending?: readonly OpEnvelope[]): void;
   /**
-   * Re-inject a persisted local outbox on boot, WITHOUT minting new versions: each envelope is
-   * registered as a local write, the store shows what the registers then hold (echo-free, as a
-   * receiver of the envelope would show it), and it is handed to subscribers so a
-   * transport can resend the unacknowledged tail VERBATIM under its recorded origin (idempotent at
-   * receivers). Envelopes are accepted regardless of origin; their versions track per recorded
-   * origin. `highWater` is that origin's emit high-water (>= every `env.version`, including any acked
-   * then dropped from a debounced outbox), so a resent tail never re-mints below what the room may
-   * have sequenced. This instance mints on its OWN origin: pass a fresh per-boot origin and new
-   * writes start clean, so two clones of one outbox resend an identical tail (a duplicate) yet their
-   * new writes land on distinct origins and never collide. Call on a FRESH instance, before any
+   * Continue a writer on boot from what it persisted, WITHOUT minting new versions: each envelope
+   * of its unacknowledged tail is registered as a local write and the store shows what the
+   * registers then hold (echo-free, as a receiver of the envelope would show it). Nothing is handed
+   * to subscribers: the caller already holds the tail it persisted and resends it VERBATIM itself.
+   * Envelopes are accepted regardless of origin; their versions track per recorded origin, and each
+   * one is kept for a later `hydrate` to replay. An envelope of another protocol is dropped and
+   * reported to `onReject`. `highWater` is the emit high-water (>= every `env.version`, including
+   * any acked then dropped from the tail): of the tail's origin when envelopes are kept, of this
+   * instance's own origin when none is given or none is kept, so the next write is minted above
+   * it either way. `floors`
+   * are raised as persisted (ignored when the instance was given an `emissionFloor`). `clock` is
+   * the persisted clock high-water: the clock observes it and every restored stamp, so the next
+   * write is stamped after all of them. Call once, first, on a FRESH instance, before any
    * `receive`/`hydrate`: a restored envelope keeps the cites it was written with, so against
    * registers that have moved on the fold decides what shows, and it may show nothing.
    */
@@ -1839,10 +1917,13 @@ export type OpSync<T = unknown> = {
   /**
    * Adopt the room generation for every emission from now on (learned from a welcome). A change
    * from a known generation to another drops the emission floors: baselines belong to a
-   * generation.
+   * generation. An instance given an `emissionFloor` keeps none, so there is nothing to drop.
    */
   adopt(instance: string): void;
-  /** This replica's emission epoch floors (persist them with the outbox). */
+  /**
+   * This replica's emission epoch floors (persist them with the outbox). Empty when the instance
+   * was given an `emissionFloor`.
+   */
   floors(): readonly {
     readonly path: readonly Key[];
     readonly epoch: number;
@@ -1852,8 +1933,33 @@ export type OpSync<T = unknown> = {
   destroy(): void;
 };
 
+/**
+ * The epochs a checkpoint shows of one origin's writes: for every register holding a sibling of
+ * `origin`, its path and that sibling's epoch. Epoch 0 is left out. A pure read of the given
+ * registers, for a writer that records what a snapshot holds of its own before it replays its
+ * pending writes over it.
+ */
+export function ownEpochs(
+  registers: readonly RegisterCheckpoint[],
+  origin: string,
+): { readonly path: readonly Key[]; readonly epoch: number }[] {
+  const out: { readonly path: readonly Key[]; readonly epoch: number }[] = [];
+  for (const r of registers) {
+    let epoch = 0;
+    for (const s of r.siblings)
+      if (s.origin === origin && s.epoch > epoch) epoch = s.epoch;
+    if (epoch > 0) out.push({ path: r.path, epoch });
+  }
+  return out;
+}
+
 function generateOrigin(): string {
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  const c = globalThis.crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  if (c?.getRandomValues)
+    return Array.from(c.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
   // the time prefix keeps it non-empty: `Math.random()` may return 0, whose digits are ''
   return Date.now().toString(36) + Math.random().toString(36).substring(2);
 }
@@ -1876,6 +1982,7 @@ export function opSync<T extends object>(
     policies: opt.policies,
     folds: opt.folds,
     origin,
+    emissionFloor: opt.emissionFloor,
   });
   const subscribers = new Set<(env: OpEnvelope, ctx?: EmitContext) => void>();
   const versions = new Map<string, number>();
@@ -1973,6 +2080,10 @@ export function opSync<T extends object>(
       from === undefined
         ? { root, shown, raws: ops, bump }
         : { root, from, shown, raws: ops, bump };
+    deliver(env, ctx);
+  };
+
+  const deliver = (env: OpEnvelope, ctx: EmitContext): void => {
     recentLocal.push(env);
     if (recentLocal.length > RECENT_LOCAL_CAP) recentLocal.shift();
     // mid-receive, or a drain still owed → queue (frozen stamp verbatim) instead of emitting now
@@ -1982,6 +2093,39 @@ export function opSync<T extends object>(
       return;
     }
     notify(env, ctx);
+  };
+
+  const mintSeed = (): void => {
+    log.flush();
+    conv.reset();
+    recentLocal.length = 0;
+    if (!opt.emissionFloor) conv.clearFloors();
+    const root = untracked(source);
+    const ops: SyncOp[] = [
+      { kind: 'set', path: [], next: root, cites: [], epoch: 0 },
+    ];
+    if (isDevMode()) lintWireValues(ops);
+    const version = (versions.get(origin) ?? 0) + 1;
+    const env: OpEnvelope = {
+      proto: OP_PROTO_VERSION,
+      instance: instance ?? '',
+      origin,
+      writer: opt.writer,
+      version,
+      hlc: clock.next(),
+      policyVersion: opt.policyVersion ?? 0,
+      ops,
+      seed: true,
+    };
+    versions.set(origin, version);
+    lastStamp = env.hlc;
+    conv.ingest(env, { local: true });
+    deliver(env, {
+      root,
+      shown: root,
+      raws: [{ kind: 'set', path: [], next: root }],
+      bump: false,
+    });
   };
 
   const unsub = log.subscribe((batch, ctx) =>
@@ -2139,23 +2283,21 @@ export function opSync<T extends object>(
         wm: Object.fromEntries(versions),
       };
     },
-    seed: () => {
-      log.flush();
-      const root = untracked(source);
-      emitLocal([{ kind: 'set', path: [], next: root }], root);
-    },
+    seed: mintSeed,
     hydrate: (state, pending) => {
       // absent = written before the field existed = 3; below 3 registers lack cites + epoch, above
       // they may mean something this fold cannot read: neither is guessed at
-      // 4 is the current register shape too (5 changed the room contract, not the checkpoint)
+      // 4 and 5 are the current register shape too (5 changed the room contract and 6 the
+      // handshake, not the checkpoint)
       if (
         state.proto !== undefined &&
         state.proto !== 3 &&
         state.proto !== 4 &&
+        state.proto !== 5 &&
         state.proto !== OP_PROTO_VERSION
       ) {
         throw new Error(
-          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${state.proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4 and ${OP_PROTO_VERSION} checkpoints`,
+          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${state.proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5 and ${OP_PROTO_VERSION} checkpoints`,
         );
       }
       log.flush();
@@ -2219,13 +2361,10 @@ export function opSync<T extends object>(
           Math.max(versions.get(env.origin) ?? 0, env.version),
         );
         tailOrigin = env.origin;
-        notify(env, { root: untracked(source) }); // hand to the transport to resend the unacknowledged tail
       }
-      if (highWater != null && tailOrigin != null) {
-        versions.set(
-          tailOrigin,
-          Math.max(versions.get(tailOrigin) ?? 0, highWater),
-        );
+      if (highWater != null) {
+        const at = tailOrigin ?? origin;
+        versions.set(at, Math.max(versions.get(at) ?? 0, highWater));
       }
     },
     destroy: () => {

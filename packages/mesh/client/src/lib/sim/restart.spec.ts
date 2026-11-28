@@ -6,8 +6,8 @@ import {
 import { runRestartSimulation } from './chaos-harness';
 
 describe('scenario: relay restart + hydrate', () => {
-  it('delta resume (instance preserved): clients reconnect onto the restored relay and converge', () => {
-    const res = runRestartSimulation({
+  it('delta resume (instance preserved): clients reconnect onto the restored relay and converge', async () => {
+    const res = await runRestartSimulation({
       seed: 1,
       peers: 3,
       rounds: 12,
@@ -39,8 +39,8 @@ describe('scenario: relay restart + hydrate', () => {
     expect(folded.ok, folded.message).toBe(true);
   });
 
-  it('snapshot resume (fresh instance): clients re-snapshot and still converge', () => {
-    const res = runRestartSimulation({
+  it('snapshot resume (fresh instance): clients re-snapshot and still converge', async () => {
+    const res = await runRestartSimulation({
       seed: 2,
       peers: 3,
       rounds: 12,
@@ -65,9 +65,9 @@ describe('scenario: relay restart + hydrate', () => {
     expect(folded.ok, folded.message).toBe(true);
   });
 
-  it('converges across several seeds (both resume modes)', () => {
+  it('converges across several seeds (both resume modes)', async () => {
     for (let seed = 0; seed < 12; seed++) {
-      const res = runRestartSimulation({
+      const res = await runRestartSimulation({
         seed,
         peers: 3,
         rounds: 10,

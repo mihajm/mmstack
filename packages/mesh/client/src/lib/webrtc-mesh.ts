@@ -73,8 +73,8 @@ export type WebRtcMeshRef = {
  * Peer-to-peer mesh sync: the relay only signals
  * and tracks membership; envelopes flow over WebRTC data channels and converge via the
  * per-path register map. Catch-up is pairwise: on channel open both sides exchange
- * watermarks; a side whose state is strictly covered hydrates from the other's FULL
- * checkpoint (root + per-path register state + watermark), so supersession and precedence
+ * watermarks; a side whose state is covered (the other holds every envelope it holds)
+ * hydrates from the other's FULL checkpoint (root + per-path register state + watermark), so supersession and precedence
  * carry over intact: a late joiner is indistinguishable from a peer that saw every
  * envelope. Two peers that each hold envelopes the other lacks keep their convergent
  * go-forward guarantees but do not exchange the missed envelopes retroactively.

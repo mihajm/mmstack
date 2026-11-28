@@ -12,6 +12,9 @@ import {
   type ServerMsg,
 } from './wire';
 
+let rids = 0;
+const nextRid = (): number => ++rids;
+
 // A resend of an admitted version is answered with a `drop` 'duplicate', which a client counts as
 // the acknowledgement of that write. These specs hold the real relay, with a commit hook whose
 // promises the spec settles by hand, to the rule the echo already follows: no acknowledgement of
@@ -84,8 +87,16 @@ function harness(o: Harness = {}) {
     journalLimit: o.journalLimit,
   });
   if (o.snapshot) expect(relay.hydrate('r', o.snapshot)).toBe(true);
-  /** `throwOn`: the socket's `send` throws for that message kind, and records only the rest. */
-  const join = (origin: string, seq?: number, throwOn?: ServerMsg['t']) => {
+  /**
+   * `throwOn`: the socket's `send` throws for that message kind, and records only the rest.
+   * `held`: the generation whose state the joiner holds.
+   */
+  const join = (
+    origin: string,
+    seq?: number,
+    throwOn?: ServerMsg['t'],
+    held?: string,
+  ) => {
     const got: ServerMsg[] = [];
     const conn: RelayConnection = relay.connect(
       {
@@ -102,7 +113,9 @@ function harness(o: Harness = {}) {
       origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       seq,
+      instance: held,
     });
     const send = (env: OpEnvelope): void =>
       conn.receive({ t: 'env', room: 'r', env });
@@ -242,11 +255,24 @@ describe('relay: a duplicate is acknowledged only once its row is durable', () =
     });
   });
 
-  it("'generation', 'schema' and 'order' are answered before receive returns, with a row pending", async () => {
+  it("'generation' and 'order' are answered before receive returns, with a row pending; 'schema' waits behind the row", async () => {
     const h = harness({
       snapshot: {
         seq: 3,
         schemaVersion: 2,
+        generation: {
+          instance: 'g0',
+          lineage: 'L0',
+          index: 0,
+          replayBase: 0,
+          seq: 0,
+          reason: 'genesis',
+          policy: 'discard',
+          extent: {},
+          preCutMax: {},
+          firstStamps: {},
+          receipts: {},
+        },
         ranges: {
           a: [
             [1, 1],
@@ -260,7 +286,6 @@ describe('relay: a duplicate is acknowledged only once its row is durable', () =
     expect(h.gates).toHaveLength(1);
     const probes: [string, OpEnvelope][] = [
       ['generation', envelope(a.got, 'a', 5, { instance: 'elsewhere' })],
-      ['schema', envelope(a.got, 'a', 5, { schemaVersion: 1 })],
       ['order', envelope(a.got, 'a', 2, { schemaVersion: 2 })],
     ];
     for (const [reason, env] of probes) {
@@ -270,7 +295,20 @@ describe('relay: a duplicate is acknowledged only once its row is durable', () =
         expect.objectContaining({ t: 'drop', version: env.version, reason }),
       ]);
     }
+    const stale = envelope(a.got, 'a', 5, { schemaVersion: 1 });
+    const at = a.got.length;
+    a.send(stale);
+    await flush();
+    expect(a.got.slice(at)).toEqual([]);
     expect(heard(a.got, 'a', 4)).toEqual([]);
+    h.gates[0].resolve();
+    await flush();
+    expect(
+      a.got.slice(at).map((m) => [m.t, (m as { reason?: string }).reason]),
+    ).toEqual([
+      ['env', undefined],
+      ['drop', 'schema'],
+    ]);
   });
 
   it("the client's reconnect: hello, the unacked write, the welcome, the write again", async () => {
@@ -332,7 +370,8 @@ describe('relay: what a persistence hook causes is released behind its row', () 
     h.gates[0].resolve();
     await flush();
     let again: ReturnType<typeof h.join> | undefined;
-    h.inside.commit = () => (again = h.join('a', 1));
+    h.inside.commit = () =>
+      (again = h.join('a', 1, undefined, instanceOf(a.got)));
     a.send(envelope(a.got, 'a', 2));
     await flush();
     expect(again?.got).toEqual([]);
@@ -352,7 +391,8 @@ describe('relay: what a persistence hook causes is released behind its row', () 
     const a = h.join('a');
     a.send(envelope(a.got, 'a', 1));
     let again: ReturnType<typeof h.join> | undefined;
-    h.inside.commit = () => (again = h.join('a', 1));
+    h.inside.commit = () =>
+      (again = h.join('a', 1, undefined, instanceOf(a.got)));
     a.send(envelope(a.got, 'a', 2));
     expect(again?.got).toEqual([
       expect.objectContaining({
@@ -433,9 +473,7 @@ describe('relay: cut and refusal rows hold what their hook causes', () => {
     const [, rewelcome] = welcomes(a.got);
     expect(rewelcome.mode).toBe('snapshot');
     if (rewelcome.mode !== 'snapshot') return;
-    expect(rewelcome.receipts).toEqual({
-      a: { [instanceOf([a.got[0]])]: [[1, 1]] },
-    });
+    expect(rewelcome.receipts).toEqual({ a: [[1, 1]] });
   });
 
   it('a gated cut row whose hook lets a member join: that welcome waits for the cut row', async () => {
@@ -946,6 +984,7 @@ describe('relay: disconnect when a room throws on the way out', () => {
           origin: writer,
           proto: MESH_PROTO_VERSION,
           policyVersion: 0,
+          rid: nextRid(),
         });
       return { got, conn, hello };
     };

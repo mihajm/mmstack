@@ -32,16 +32,13 @@ function scripted() {
   return { sent, factory, push: (m: ServerMsg) => deliver?.(m) };
 }
 
-const welcome = (instance: string, seq = 0): ServerMsg => ({
-  t: 'welcome',
-  room: 'r',
-  seq,
-  instance,
-  schemaVersion: 0,
-  peers: [],
-  members: [],
-  mode: 'up-to-date',
-});
+// a seat starts a moment after it is created (its journal loads), and an own write is sent once
+// its record is stored
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  await new Promise<void>((r) => setTimeout(r, 0));
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+};
 
 /**
  * A snapshot welcome: generation `index` (0 = genesis) with its record fields. A cut's own welcome
@@ -54,7 +51,8 @@ const snapshotWelcome = (
   gen: {
     index?: number;
     policy?: 'discard' | 'replay';
-    receipts?: Record<string, Record<string, [number, number][]>>;
+    receipts?: Record<string, [number, number][]>;
+    rid?: number;
   } = {},
 ): ServerMsg => {
   const registers = [
@@ -79,6 +77,11 @@ const snapshotWelcome = (
     room: 'r',
     seq,
     instance,
+    lineage: 'L',
+    // a discard cut replays nothing of the generations before it
+    replayBase: gen.policy === 'discard' && index > 0 ? index : 0,
+    empty: false,
+    ...(gen.rid !== undefined ? { rid: gen.rid } : {}),
     schemaVersion: 0,
     peers: [],
     members: [],
@@ -110,6 +113,8 @@ const hellos = (wire: ReturnType<typeof scripted>) =>
   wire.sent.filter(
     (m): m is Extract<ClientMsg, { t: 'hello' }> => m.t === 'hello',
   );
+const lastRid = (wire: ReturnType<typeof scripted>): number | undefined =>
+  hellos(wire).at(-1)?.rid;
 
 describe('session: the relay answers every envelope it does not echo', () => {
   it('stamps a write with the generation the welcome named, and takes "duplicate" as the acknowledgement', async () => {
@@ -119,9 +124,12 @@ describe('session: the relay answers every envelope it does not echo', () => {
       writer: 'w',
       transport: wire.factory,
     });
-    wire.push(snapshotWelcome('g1', 1, 'init'));
+    await settle();
+    wire.push(snapshotWelcome('g1', 1, 'init', { rid: lastRid(wire) }));
+    await settle();
     expect(a.status()).toBe('live');
     a.setAtPath('title', 'mine');
+    await settle();
     const [env] = sentEnvs(wire);
     expect(env.instance).toBe('g1');
     expect(a.acked()).toBe(false);
@@ -132,6 +140,7 @@ describe('session: the relay answers every envelope it does not echo', () => {
       room: 'r',
       origin: env.origin,
       version: env.version,
+      instance: env.instance,
       reason: 'duplicate',
       seq: 1,
     });
@@ -141,17 +150,20 @@ describe('session: the relay answers every envelope it does not echo', () => {
     a.close();
   });
 
-  it('a "generation" reply keeps the write for the new generation and asks for a fresh snapshot; a migration (discard) then refuses it', async () => {
+  it('a "generation" reply keeps the write for the new generation and asks for a fresh snapshot; a migration (discard) then lists it as not stored', async () => {
     const wire = scripted();
-    const refused: { env: OpEnvelope; reason: string }[] = [];
     const a = agentSeat<Doc>(initial(), {
       room: 'r',
       writer: 'w',
       transport: wire.factory,
-      onRefused: (env, reason) => refused.push({ env, reason }),
     });
-    wire.push(snapshotWelcome('g1', 1, 'init'));
+    const refused = () =>
+      a.unstored().map((u) => ({ env: u.env, reason: u.reason }));
+    await settle();
+    wire.push(snapshotWelcome('g1', 1, 'init', { rid: lastRid(wire) }));
+    await settle();
     a.setAtPath('title', 'stale');
+    await settle();
     const [env] = sentEnvs(wire);
     const barrier = a.whenAcked();
     const hellosBefore = hellos(wire).length;
@@ -160,11 +172,13 @@ describe('session: the relay answers every envelope it does not echo', () => {
       room: 'r',
       origin: env.origin,
       version: env.version,
+      instance: env.instance,
       reason: 'generation',
       seq: 4,
     });
+    await settle();
     // the write is not refused by the reply: it waits for the welcome that names the new generation
-    expect(refused).toEqual([]);
+    expect(refused()).toEqual([]);
     expect(a.acked()).toBe(false);
     // the rehydrate: one more hello, without a sequence, so the relay answers with a snapshot
     const after = hellos(wire);
@@ -172,16 +186,21 @@ describe('session: the relay answers every envelope it does not echo', () => {
     expect(after[after.length - 1].seq).toBeUndefined();
     expect(a.stableSnapshot()).toBeNull(); // the write is still shown until the snapshot lands
     wire.push(
-      snapshotWelcome('g2', 5, 'theirs', { index: 1, policy: 'discard' }),
+      snapshotWelcome('g2', 5, 'theirs', {
+        index: 1,
+        policy: 'discard',
+        rid: lastRid(wire),
+      }),
     );
     await expect(barrier).rejects.toThrow('refused: generation');
-    expect(refused).toEqual([
+    await settle();
+    expect(refused()).toEqual([
       {
         env: expect.objectContaining({ version: env.version }),
         reason: 'generation',
       },
     ]);
-    expect(refused[0].env.ops[0]).toMatchObject({
+    expect(refused()[0].env.ops[0]).toMatchObject({
       kind: 'set',
       path: ['title'],
       next: 'stale',
@@ -191,18 +210,20 @@ describe('session: the relay answers every envelope it does not echo', () => {
     a.close();
   });
 
-  it('a migration welcome (policy discard) refuses the whole unacknowledged tail and replaces the applied state', async () => {
+  it('a migration welcome (policy discard) lists the whole unacknowledged tail as not stored and replaces the applied state', async () => {
     const wire = scripted();
-    const refused: string[] = [];
     const a = agentSeat<Doc>(initial(), {
       room: 'r',
       writer: 'w',
       transport: wire.factory,
-      onRefused: (_env, reason) => refused.push(reason),
     });
-    wire.push(snapshotWelcome('g1', 1, 'init'));
+    const refused = () => a.unstored().map((u) => u.reason);
+    await settle();
+    wire.push(snapshotWelcome('g1', 1, 'init', { rid: lastRid(wire) }));
+    await settle();
     a.setAtPath('title', 'old-gen');
     a.setAtPath('count', 3);
+    await settle();
     const barrier = a.whenAcked();
     expect(sentEnvs(wire).every((e) => e.instance === 'g1')).toBe(true);
     // the cut: the relay re-welcomes under a new nonce with its seed
@@ -210,24 +231,29 @@ describe('session: the relay answers every envelope it does not echo', () => {
       snapshotWelcome('g2', 2, 'fresh', { index: 1, policy: 'discard' }),
     );
     await expect(barrier).rejects.toThrow('refused: generation');
-    expect(refused).toEqual(['generation', 'generation']);
+    await settle();
+    expect(refused()).toEqual(['generation', 'generation']);
     expect(a.snapshot()).toEqual({ title: 'fresh', count: 0 });
     expect(a.acked()).toBe(true); // nothing outstanding: the old tail was classified, not lost silently
     // a write after the cut carries the new generation
     a.setAtPath('title', 'new-gen');
+    await settle();
     const envs = sentEnvs(wire);
     expect(envs[envs.length - 1].instance).toBe('g2');
     a.close();
   });
 
-  it('a settled notice is applied to the fold without changing the value', () => {
+  it('a settled notice is applied to the fold without changing the value', async () => {
     const wire = scripted();
     const a = agentSeat<Doc>(initial(), {
       room: 'r',
       writer: 'w',
       transport: wire.factory,
     });
-    wire.push(welcome('g1'));
+    await settle();
+    // a first boot holds no state of the room: its first welcome is a snapshot
+    wire.push(snapshotWelcome('g1', 0, 'init', { rid: lastRid(wire) }));
+    await settle();
     const remote = (
       origin: string,
       version: number,

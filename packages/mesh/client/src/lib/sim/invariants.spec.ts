@@ -162,4 +162,12 @@ describe('seqDense (invariant 4) — must reject gaps and duplicates', () => {
   it('fails when journal length disagrees with room seq', () => {
     expect(seqDense([env(1, []), env(2, [])], 3).ok).toBe(false);
   });
+
+  it('counts the rows that are not envelopes: a refusal row fills its seq, and may not share one', () => {
+    const refused = (seq: number) => ({ seq });
+    expect(seqDense([env(1, []), env(3, [])], 3, [refused(2)]).ok).toBe(true);
+    expect(seqDense([env(1, []), env(3, [])], 3).ok).toBe(false); // the row's seq is a gap without it
+    expect(seqDense([env(1, []), env(2, [])], 3, [refused(2)]).ok).toBe(false); // shares seq 2
+    expect(seqDense([env(1, [])], 3, [refused(2), refused(2)]).ok).toBe(false);
+  });
 });

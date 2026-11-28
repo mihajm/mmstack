@@ -1,3 +1,4 @@
+import { TestBed } from '@angular/core/testing';
 import { store } from '@mmstack/primitives/core';
 import { v4 as uuidv4 } from 'uuid';
 import { bytes16, type Prng } from './prng';
@@ -66,4 +67,17 @@ export function installRng(r: Prng): () => void {
       }
     }
   };
+}
+
+/**
+ * Let the asynchronous parts of the client run: the boot loads a journal before it says hello,
+ * and every write is stored before it is sent. The journal and the store settle in microtasks
+ * only, so a run of microtask turns (with change detection between them) reaches quiescence
+ * without touching timers, real or fake.
+ */
+export async function settle(turns = 40): Promise<void> {
+  for (let i = 0; i < turns; i++) {
+    await Promise.resolve();
+    TestBed.tick();
+  }
 }

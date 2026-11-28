@@ -341,7 +341,7 @@ const WRITE_OPTIONS: RepOpt[] = [
   { emit: { added: 'leaves' }, policies: [{ path: 'a', merge: replace }] },
   { policies: [{ path: 'l', merge: keyedArray((x) => x) }] },
 ];
-/** Random local writes through every write path a store has, then a restore of one tail. */
+/** Random local writes through every write path a store has, then a restore of one tail and a write over it. */
 function writePaths(seed: number) {
   const rng = rngOf(seed * 7919);
   const opt = WRITE_OPTIONS[seed % WRITE_OPTIONS.length];
@@ -388,6 +388,9 @@ function writePaths(seed: number) {
   const fresh = replica('restored', reps[0].s(), opt);
   const tail = reps[1].out.filter((e) => e.origin === 'o1');
   fresh.sync.restore(tail);
+  // a restore hands nothing to subscribers: the write minted over the restored tail is what is checked
+  fresh.s.set(edit(fresh.s(), rng) as Doc);
+  fresh.sync.flush();
   if (fresh.out.length) kinds.add('restore');
   return { reps, fresh, kinds, minted, option: seed % WRITE_OPTIONS.length };
 }
@@ -523,7 +526,7 @@ describe('opSync stamp batch: the diff contract', () => {
 });
 
 describe('opSync stamp batch: well-formed batches', () => {
-  it('every envelope those write paths send is valid, restored ones included', () => {
+  it('every envelope those write paths send is valid, a write over a restored tail included', () => {
     const failures: string[] = [];
     for (let seed = 1; seed <= 105 && failures.length < 5; seed++) {
       const { reps, fresh } = writePaths(seed);

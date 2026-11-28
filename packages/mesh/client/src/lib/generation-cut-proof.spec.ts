@@ -1,5 +1,6 @@
 import {
   admits as relayAdmits,
+  createRanges,
   createRegisterStore,
   MESH_PROTO_VERSION,
   type Dot,
@@ -22,8 +23,7 @@ import {
 } from '@mmstack/primitives/core';
 import { describe, expect, it } from 'vitest';
 import {
-  owedAfterInstall,
-  owedAfterRefusal,
+  admitLocal,
   readyValue as clientReadyValue,
   trimByReceipts,
   uncoveredCites,
@@ -31,13 +31,11 @@ import {
 } from './generation';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Generation-cut proof — slab S1 of `_mesh-generation-cut-arc.md`, round 9 (charter §9 D-a..D-f,
-// §11 D-a′/D-b′/F-11, §14 closures, §16 R16-1..R16-6: ledger suppression, rehydration owed, ingress
+// Generation-cut proof, round 9: ledger suppression, rehydration owed, ingress
 // consistency, the exact T1 domain, client-declared census readiness, the uniform citation gate;
-// §17 R17-1 honest stamping discipline, R17-2 the out-of-production peer residual; §19 R19-1
-// acknowledged-effect LIVENESS in the ledger, R19-2/R19-3 header corrections; §20 R20-1 retention
-// of the cut source before any discharge; r9: §19 R19-3 positional array merge PROVEN into the T1
-// domain, §22 N8 container step, §24 N6 owed-install pin and the NO-PERSIST replica as default).
+// the honest stamping discipline, the out-of-production peer residual, acknowledged-effect LIVENESS in
+// the ledger, retention of the cut source before any discharge; r9: positional array merge PROVEN into
+// the T1 domain, the N8 container step, the owed-install pin and the NO-PERSIST replica as default.
 // A cut is a DECLARED HISTORY RESET: (T1) the seed preserves the room STRUCTURALLY — every live
 // sibling of every kept register with full identity, dropping only registers no SELECTING fold can
 // observe; (T2) seed, authority reset and tail handling conform to the specification; (T3) no
@@ -49,54 +47,54 @@ import {
 // Ruled physics modeled here: D4′ seed (original dots) with the D-a′ FOLD-INDEPENDENT keep rule and
 // D3″ baselines; D5′ verbatim replay with ONE pre-check per envelope; D-f TWO-REGIME covers with the
 // CUT as boundary (`preCutMax`), frozen seed extent, floored exemption — applied by the relay to
-// EVERY envelope, fresh or replayed (R16-6: one gate, no wire discriminator); D6′ `Applied |
+// EVERY envelope, fresh or replayed (one gate, no wire discriminator); D6′ `Applied |
 // Conflict` with relay refusals landing in Conflict (D-b), journaled (D-b′), REPLIED to every resend
 // (D-b″, a restart resends its outbox) and followed by a durable REHYDRATION OWED until a welcome at
-// or past the refusal installs (R16-2); D7 exact-range receipts keyed by ENVELOPE origin, read by
+// or past the refusal installs; D7 exact-range receipts keyed by ENVELOPE origin, read by
 // the trim as exact MEMBERSHIP of the version in the union over every instance of the origin
-// (R26-1: a replay is receipted under its own instance; an origin's versions never repeat); D9
-// ordering; D-c consensus as a CLIENT-DECLARED ready state (R16-5); D-d welcomes as reorderable
+// (a replay is receipted under its own instance; an origin's versions never repeat); D9
+// ordering; D-c consensus as a CLIENT-DECLARED ready state; D-d welcomes as reorderable
 // messages, atomic installation, a persisted client record (generation fields, owed flag, peer-held
 // set) with crash points; a same-generation snapshot is installed only if it is not older than
 // RELAY-sequenced traffic already delivered, deduplicated echoes included, and peer-held envelopes
-// are re-ingested after it (R16-3); D-e the authored envelope (op list + one bump flag).
-// R17-1 HONEST STAMPING DISCIPLINE: a replica's fresh writes (re-authors included) cite only dots it
+// are re-ingested after it; D-e the authored envelope (op list + one bump flag).
+// HONEST STAMPING DISCIPLINE: a replica's fresh writes (re-authors included) cite only dots it
 // received FROM THE RELAY (welcome or sequenced delta) or its own earlier dots — never a peer-held
 // copy of another origin's dot; it still FOLDS peer copies for display (`Replica.rk` is the view it
-// stamps from). The fact behind it: studio ingests document envelopes from the relay socket only
+// stamps from). The fact behind it: the downstream application ingests document envelopes from the relay socket only
 // (`session.ts` `case 'env'`; `peer-links.ts` carries no envelopes), and mmstack's relay-less
 // `webrtc-mesh` mode has no relay and therefore no cut. So a relay refusal of an honest fresh write
 // is unreachable (`D6-fresh`, asserted); the model's peer channel is an ADVERSARIAL SUPERSET, and
 // n42 lets fresh writes cite it (r6) — refusals then land in Conflict, never divergence.
-// R19-2 (what the gate proves): `covers` is an UPPER BOUND per origin — a greater retained stamp of
+// What the gate proves: `covers` is an UPPER BOUND per origin — a greater retained stamp of
 // the same origin covers a smaller one — not exact admission evidence for the cited dot. The
 // `T3-resurrect` argument rests on origin FIFO (an honest later envelope cannot overtake an
-// unadmitted earlier one of its origin, A1), honest provenance (R17-1) and exact receipts (D7).
+// unadmitted earlier one of its origin, A1), honest provenance and exact receipts (D7).
 //
 // Subjects are the REAL relay register store and the REAL client fold (selecting configurations:
 // default, one custom per-path selecting fold; residual configurations: `preserve`, a custom
-// synthesizing fold). Every oracle is verifier-owned: the D-f covers oracle, the structural T1
+// synthesizing fold). Every oracle is independent of the subjects: the D-f covers oracle, the structural T1
 // oracle, the T3 acknowledged-effect ledger (retention, expected LIVENESS and suppression, own
 // liveness over the checkpoint) and the delivered-history / owed-rehydration records read plain data; none calls the
 // store's `covers` or `maxEpoch`, a fold or a materializer.
 //
-// NON-COVERAGE and PRECONDITIONS (declared; post-green review reads source against this list):
+// NON-COVERAGE and PRECONDITIONS (declared; a review reads source against this list):
 // - transport loss beyond A1 (per-origin FIFO, in-order resend); the ghost writer is the only A1
 //   violator and writes into whatever generation is current (excluded from `T3-resurrect`);
 //   successful acknowledgments reach the author as the relay's answer to its own send, used ONLY for
-//   its ready declaration (R16-5) — trimming uses receipts in welcomes alone (every ack lost = the
+//   its ready declaration — trimming uses receipts in welcomes alone (every ack lost = the
 //   worst case for D7); refusals are replies, delivered synchronously, repeated on every resend;
 //   ready declarations are synchronous messages (a delayed or false one = n39's dishonest case);
 // - a delivery to a replica is a RELAY delta (sequenced) iff the relay had admitted the envelope
 //   when it was delivered, else a PEER copy (unsequenced); welcomes are reorderable (more adversarial
 //   than one FIFO relay socket; the end-of-run drain uses FIFO after one overtaking round);
-// - CLIENT RECORD (r9, charter §24 ruled = the real client): NO registers and NO sequence knowledge —
+// - CLIENT RECORD (r9, as in the real client): NO registers and NO sequence knowledge —
 //   tail (outbox, replay cursor, intents), conflicts, owed snapshot, generation fields, admission
 //   evidence, emission floors; a restart re-applies its pending writes, shows no compared view and
 //   replays nothing until a welcome installs (asked for without seq, outbox resent first). The old
 //   persisting replica is a variant (`persistRegisters`), swept too. r9's `T3-recrash` (a replay on
 //   the wire + a crash before its record + a second cut ⇒ the original entry escaped the (origin,
-//   instance, version) trim and was admitted twice) is CLOSED by R26-1 and ASSERTED (r9.1); n45
+//   instance, version) trim and was admitted twice) is CLOSED by the receipt trim and ASSERTED (r9.1); n45
 //   restores the per-instance trim;
 // - storage-adapter atomicity: the relay journal/checkpoint and the client record are persisted
 //   atomically per unit (S4 owns the adapter); client crash points are modeled at the record
@@ -104,14 +102,14 @@ import {
 //   relay refusal and the persisted Conflict), not inside an adapter;
 // - the conflict UI; the user's choice between discard and re-author is a coin flip;
 // - the census LIFECYCLE above the declared flag: countdowns, thresholds, per-threshold defaults,
-//   agent auto-votes, lobby-vs-gain for joiners (studio half, charter §9 D-c);
+//   agent auto-votes, lobby-vs-gain for joiners (the downstream application's half of D-c);
 // - policy-version / authority-table changes across generations (`canBump` is constant per run);
 // - clock skew beyond HLC well-formedness (one global harness clock);
-// - OUT-OF-PRODUCTION RESIDUAL (R17-2): a THIRD party never learns of a refusal (refusals are replies
+// - OUT-OF-PRODUCTION RESIDUAL: a THIRD party never learns of a refusal (refusals are replies
 //   to the author), so a peer copy of a refused envelope stays held until its origin's later
 //   admission shows it skipped, or the next cut — `peerRefusedRetained`, REPORTED, never asserted.
 //   Production relay rooms carry no peer copies of document ops; refusal broadcast is not modeled
-//   (named future, charter §17);
+//   (a named future);
 // - the application store: fold deltas are CONSUMED and counted per fold lifetime and intent
 //   (T3-apply counts actual ingest invocations), not applied to an application store;
 // - a client learns first stamps from every envelope it ingests (welcome, relay delta, peer copy,
@@ -121,11 +119,11 @@ import {
 //   step end, never waiting for quiescence; the RELATIVE and SOFT budgets and their scheduler
 //   (quiet-commit detection, `MESH_*` defaults) are NOT modeled — the fixed hard budget is the oracle
 //   of the hard path only;
-// - T1 DOMAIN (charter §16 R16-4, ruled; widened by r9): T1 is a THEOREM for a ROOTED room whose
+// - T1 DOMAIN (widened by r9): T1 is a THEOREM for a ROOTED room whose
 //   ROOT register holds a live `set` folded by a SELECTING fold (a CONTRIBUTING root), SELECTING
 //   folds (the output at a path is one live sibling's kind and value, or abstention) or the
 //   POSITIONAL ARRAY fold everywhere else, and arrays as UNIT values (no register below an array
-//   path). POSITIONAL ARRAY MERGE: PROVEN r9 (charter §19 R19-3) — the real `positional` merge,
+//   path). POSITIONAL ARRAY MERGE: PROVEN r9 — the real `positional` merge,
 //   folded by the real fold (`mergeFold(positional)` via a policy; `noPolicyFold` by default), is
 //   PATH-CLOSED (L1: every key/index of its output is held by a live `set` sibling value at the
 //   register; the ancestor `prev` decides, never contributes), so no register D-a′ drops lies inside
@@ -137,11 +135,11 @@ import {
 //   custom synthesizing folds — `T1-residual`), an abstaining root (vivification lost), index-mode
 //   registers below arrays (`T1-index`: the contrast, reported; 0 departures so far — the lemmas
 //   cover them too).
-//   STUDIO (R19-3): (1) rooms configure `policies: []`, so every path incl. the root folds by the
+//   DOWNSTREAM APPLICATION: (1) rooms configure `policies: []`, so every path incl. the root folds by the
 //   default fold — SELECTING, except that an array-valued winner folds POSITIONALLY (`noPolicyFold`,
 //   op-sync.ts:763–771) — now in the domain; (2) the sync layer diffs arrays as UNITS by default
 //   (`arrays: 'unit'`): no register below an array path; (3) every room starts from a genesis/
-//   migration root `set` (S2 asserts it at boot). So studio's default configuration is in the domain
+//   migration root `set` (S2 asserts it at boot). So the application's default configuration is in the domain
 //   for every register (S5's fold-domain assertion: no policy beyond the defaults);
 // - VALUE/PATH DOMAIN: plain JSON values (r9: array-valued writes of scalars, records and nested
 //   arrays with `prev` as the sync layer's diff carries it, on a second rng stream; index-mode runs
@@ -154,17 +152,46 @@ import {
 //   register, pinned); every envelope the harness puts on the wire passes `validateEnvelope`
 //   (class `wire`);
 // - ROOTED rooms: the genesis carries a root register (the migration document); rootless
-//   vivification (OPEN-2) is pinned, not covered;
+//   vivification is pinned, not covered;
 // - MIGRATION / ROLLBACK scope: their seeds are a SUPPLIED value (the source's default-fold
 //   materialization, or the selected historical snapshot), minted as one root sibling; no schema
 //   transformation is verified and preservation is relative to the selected source, default fold
 //   only; the T3 ledger treats such a cut as discharging every acknowledged op (declared loss).
+//
+// THE JOURNALED CLIENT (protocol 6). Where it and the text above differ, this part wins; this file now
+// models:
+// - receipts on the wire are flat: one set of exact version ranges per origin for the lineage. The
+//   model's per-instance split is its own bookkeeping only (`T3-recrash`);
+//   `receiptsWire` hands the real `trimByReceipts` the union, the trim the file's own rule states;
+// - one origin per journal: a reboot continues its origin and its version counter;
+// - a restart sends nothing before its welcome; the welcome's install resends the outbox;
+// - the client record holds no admission evidence: a restart takes it from its welcome.
+// RETIRED parts (each rule is proven where named):
+// - the pin of a restart that resends before its welcome, on the persisting
+//   replica, with the seq-keyed owed flag. The reboot rule: `session-journal.model.spec.ts`, law
+//   `beforeWelcome` and its mutant "a reboot sends before its welcome"; the refusal debt:
+//   `session-handshake.model.spec.ts`, laws [laterAnswer] and [debtEnds], pins "an immediate refusal,
+//   then an unprompted cut welcome, then the answer" and "two debts, and the answer to a hello sent
+//   between them";
+// - the `recordNoAdmission` neuter: its subject, admission evidence in the client record, is gone;
+//   the record without it is the base now, asserted clean by the pin of that name.
+// - the N6 pin ("an install BELOW the owed seq must not clear `rehydrateOwed`") and the `owedClears`
+//   neuter: they pinned the real `owedAfterInstall`, which the client no longer has; its snapshot
+//   debt is by request id, proven in `session-handshake.model.spec.ts`, laws [laterAnswer]
+//   and [debtEnds].
+// THE MODEL'S DEBT: `owedAfterRefusal` and `owedAfterInstall` below are the model's own abstraction
+// of the snapshot debt (by seq), kept so its schedules run; they are not the client's rule, which
+// is proven in `session-handshake.model.spec.ts`, laws [laterAnswer] and [debtEnds].
+// REAL functions called here: `admitLocal`, `uncoveredCites`, `trimByReceipts`, `welcomeVerdict`,
+// `readyValue`.
+// D6′ identity (per seed): the seeds with a residual refusal are the seeds failing
+// `D6-residual`; the restart rule reaches one seed more than once, so occurrences are reported only.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// ─── D5′ + D-f COVERS ORACLE (verifier-owned; written from the charter prose first) ──────────
+// ─── D5′ + D-f COVERS ORACLE (written from the prose of the rule first) ──────────
 //
-// Charter D5′: every cite of a replayed envelope must be COVERED by the installed state, else the
-// whole envelope is a CONFLICT. Charter D-f: a cited dot (o, h) with h ≤ preCutMax[o] (the highest
+// D5′: every cite of a replayed envelope must be COVERED by the installed state, else the
+// whole envelope is a CONFLICT. D-f: a cited dot (o, h) with h ≤ preCutMax[o] (the highest
 // stamp the room held from o before the cut) is PRE-CUT and is covered iff the FROZEN SEED EXTENT
 // (per path, per origin, the highest retained stamp) reaches it — nothing else answers for it. A
 // dot above preCutMax[o] is NEW-GENERATION: covered iff the generation's own registers (siblings
@@ -371,7 +398,7 @@ const mulberry32 = (seed: number): (() => number) => {
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null;
 /**
- * PRESENCE-PRESERVING canonical form (verifier-owned): a present `undefined` is not an absent key,
+ * PRESENCE-PRESERVING canonical form: a present `undefined` is not an absent key,
  * an array hole is not an `undefined` slot, key order is ignored. JSON hides both distinctions.
  */
 const pcanon = (x: unknown): string => {
@@ -434,7 +461,7 @@ const rootSibling = (
   value,
 });
 
-// ─── fold configurations (§14 T1 SCOPE: selecting = theorem, synthesizing = declared residual) ─
+// ─── fold configurations (T1 SCOPE: selecting = theorem, synthesizing = declared residual) ─
 
 type FoldCfg =
   | 'default'
@@ -450,7 +477,7 @@ const RESIDUAL_CFGS: readonly FoldCfg[] = ['preserve', 'synth'];
 const FOLD_CFGS: readonly FoldCfg[] = [...SELECTING_CFGS, ...RESIDUAL_CFGS];
 /**
  * A custom per-path fold selecting the LOWEST sibling of the top epoch (epoch outermost, as the
- * FoldFn contract requires) — a SELECTING fold, the one astra's A2 counterexample needs. Depth 1.
+ * FoldFn contract requires) — a SELECTING fold, the one the A2 counterexample needs. Depth 1.
  */
 const loserFold: FoldFn = (siblings) => {
   const top = Math.max(...siblings.map((s) => s.epoch));
@@ -462,7 +489,7 @@ const loserFold: FoldFn = (siblings) => {
     : { kind: pick.kind };
 };
 /**
- * A custom SYNTHESIZING fold (astra's re-audit counterexample 3): pure and epoch-respecting, it
+ * A custom SYNTHESIZING fold (re-audit counterexample 3): pure and epoch-respecting, it
  * turns a LONE clear into a delete (a kind no live sibling has); otherwise the default winner.
  */
 const clearToDeleteFold: FoldFn = (siblings) => {
@@ -475,7 +502,7 @@ const clearToDeleteFold: FoldFn = (siblings) => {
 };
 const DEPTHS = [['*'], ['*', '*'], ['*', '*', '*']];
 /**
- * n44 (r9): a NON-path-closed array merge — the merged side's ancestor `prev` (astra's re-audit merge
+ * n44 (r9): a NON-path-closed array merge — the merged side's ancestor `prev` (the re-audit merge
  * = ancestor, restricted to arrays): it can hold an index or key neither live side holds.
  */
 const ancestorMerge: MergeFn = (ancestor, mine) =>
@@ -507,12 +534,12 @@ const materializeRegs = (
   return f.materialize();
 };
 
-// ─── STRUCTURAL T1 ORACLE (verifier-owned, D-a′) ────────────────────────────
+// ─── STRUCTURAL T1 ORACLE (D-a′) ────────────────────────────
 //
-// Charter D-a′ (§11, ruled 2026-11-07): the seed preserves every live sibling of every kept register
+// D-a′: the seed preserves every live sibling of every kept register
 // with FULL identity (kind, value, writer, epoch, prev, dot); a register is DROPPABLE iff set-free ∧
-// at most ONE live non-clear sibling (two concurrent tombstones are a fold-visible fact: F-8) ∧ no
-// live-set descendant ∧ — only when it holds a live DELETE (a clear masks nothing: F-12) — no live
+// at most ONE live non-clear sibling (two concurrent tombstones are a fold-visible fact) ∧ no
+// live-set descendant ∧ — only when it holds a live DELETE (a clear masks nothing) — no live
 // `set` sibling at any proper ancestor whose value contains the path. Every other register is kept.
 // The oracle reads plain records with its own liveness and containment.
 
@@ -607,9 +634,9 @@ function oStructural(
   return out;
 }
 
-// ─── POSITIONAL ARRAYS: the PATH-CLOSURE oracle over the REAL fold (r9, charter §19 R19-3) ────
+// ─── POSITIONAL ARRAYS: the PATH-CLOSURE oracle over the REAL fold (r9) ────
 //
-// Charter §19 R19-3 (Miha, 2026-11-07): PROVE positional array merge T1-safe and admit it into the
+// r9: PROVE positional array merge T1-safe and admit it into the
 // domain. The argument: positional merge is PATH-CLOSED — every key/index its output holds at a
 // register is held by some LIVE `set` sibling value at that register (slot by slot it takes `mine`,
 // `theirs`, or a record merge over the keys of `mine` ∪ `theirs`; the ancestor `prev` only DECIDES,
@@ -618,7 +645,7 @@ function oStructural(
 // dropping it cannot change the materialization. The FOLD is the real one: `positional` from
 // primitives, folded by the real `createConvergingApply` (`mergeFold` is not exported, so an
 // explicit `{ merge: positional }` policy reaches it; the no-policy default reaches `noPolicyFold`,
-// studio's configuration). The verifier owns only the path enumeration and the comparisons:
+// the downstream application's configuration). The verifier owns only the path enumeration and the comparisons:
 //   L1 PATH-CLOSED: own-key paths of the fold output ⊆ ∪ own-key paths of the live `set` values.
 //   L2 PROTECTION: no register D-a′ drops with a live delete lies inside any ancestor's fold output.
 // Both are checked at every reaper/consensus cut (class `positional-closure`); the theorem they
@@ -829,9 +856,9 @@ describe('generation cut: the positional path-closure oracle on its own (r9)', (
   });
 });
 
-// ─── T3 ACKNOWLEDGED-EFFECT LEDGER (verifier-owned; charter §14) ────────────
+// ─── T3 ACKNOWLEDGED-EFFECT LEDGER ────────────
 //
-// Charter §14: per acknowledged envelope, per op, record (path, dot, kind, value, cites). After every
+// Per acknowledged envelope, per op, record (path, dot, kind, value, cites). After every
 // cut and every recovery (and every step) each record must be (i) RETAINED as a sibling at its path
 // with that full identity, or (ii) SUPERSEDED by a later acknowledged op the ledger saw CITING it at
 // that path (a cite of (o, h′) with h′ ≥ h: the per-origin watermark the oracle uses everywhere), or
@@ -840,9 +867,9 @@ describe('generation cut: the positional path-closure oracle on its own (r9)', (
 // acknowledged op of the SAME origin at the path with a higher stamp REPLACES it (an origin sees
 // its own writes); (v) a minted seed (migration / rollback) discharges everything (declared loss).
 // An envelope's dot holds one sibling per path (the wire forbids duplicate paths, class `wire`).
-// R19-1 adds EXPECTED LIVENESS: an undischarged record's present sibling must be live unless a
+// The ledger adds EXPECTED LIVENESS: an undischarged record's present sibling must be live unless a
 // current-generation mark requires its suppression, and a cut never discharges a hidden record.
-// R20-1 adds RETENTION BEFORE DISCHARGE: a cut never discharges a record whose sibling is absent or
+// It adds RETENTION BEFORE DISCHARGE: a cut never discharges a record whose sibling is absent or
 // altered in the cut source (retention is checked over the source before `lCut`, not only after).
 // The ledger reads plain records and the store's CHECKPOINT; it never asks `covers` or `maxEpoch`.
 
@@ -860,12 +887,12 @@ type Ledger = {
   readonly byKey: Map<string, LRec[]>;
   /**
    * Per path, per origin, the highest stamp an acknowledged op of THIS generation CITED (a cite may
-   * precede the op it cites). R16-1: each is also an expected SUPPRESSION effect.
+   * precede the op it cites). Each is also an expected SUPPRESSION effect.
    */
   readonly marks: Map<string, Map<string, OStamp>>;
   /**
    * The cites acknowledged in EARLIER generations since the last minted seed. D4′ drops every
-   * watermark at a cut (ruled), so they are not asserted as watermarks; a dot they cite must still
+   * watermark at a cut, so they are not asserted as watermarks; a dot they cite must still
    * never come back LIVE in a later generation (class `T3-resurrect`).
    */
   readonly oldMarks: Map<string, Map<string, OStamp>>;
@@ -928,13 +955,13 @@ function lAck(l: Ledger, env: OpEnvelope): void {
 }
 
 /**
- * R19-1 EXPECTED LIVENESS (verifier-owned; charter §19): every undischarged record whose sibling is
+ * EXPECTED LIVENESS: every undischarged record whose sibling is
  * PRESENT with full identity (`lMissing`'s job otherwise) must be LIVE by the oracle's own `oLive`,
  * unless a mark of the CURRENT generation requires its suppression (`marks[path][origin]` ≥ its
  * stamp). Present-but-hidden without a justifying mark = an acknowledged effect silently masked (an
- * unjustified watermark: astra audit #4 Q3). Under `lAck` a mark at or above a record's stamp also
+ * unjustified watermark: the Q3 pin). Under `lAck` a mark at or above a record's stamp also
  * discharges it as `superseded`, so for an undischarged record the mark clause is a guard that
- * never fires in the driver (counted); it is kept as ruled.
+ * never fires in the driver (counted); it is kept as the rule.
  */
 function lHiddenRecs(
   l: Ledger,
@@ -968,11 +995,10 @@ function lHidden(l: Ledger, regs: readonly RegisterCheckpoint[]): string[] {
 
 /**
  * A cut: a minted seed discharges everything; a reaper seed discharges what D-a′ drops — but never a
- * record whose sibling is HIDDEN in the cut source without a justifying mark (R19-1: corruption is
- * not a structural discharge) nor one whose sibling is ABSENT or ALTERED in the source (R20-1: a
+ * record whose sibling is HIDDEN in the cut source without a justifying mark (corruption is
+ * not a structural discharge) nor one whose sibling is ABSENT or ALTERED in the source (a
  * register lost after the last check is not droppable, it is lost); each such record is returned
- * (class `ledger-discharge`) and stays undischarged. `unchecked` = the r7 ledger (the Q3 and audit
- * #5 pins' demonstration of the gaps). The
+ * (class `ledger-discharge`) and stays undischarged. `unchecked` = the r7 ledger (the demonstration of the gaps in the Q3 pin and the retention pin). The
  * generation's cites stop being watermark obligations (D4′ drops every watermark) and move to
  * `oldMarks` (a minted seed clears them: nothing of the old history can be cited or come back).
  */
@@ -985,9 +1011,9 @@ function lCut(
   const kept = minted ? new Map() : oKept(src);
   const unfit = new Map<LRec, string>();
   if (!minted && !unchecked) {
-    for (const x of lMissingRecs(l, src)) unfit.set(x.rec, x.why); // R20-1 retention
+    for (const x of lMissingRecs(l, src)) unfit.set(x.rec, x.why); // retention
     for (const x of lHiddenRecs(l, src))
-      if (!x.justified) unfit.set(x.rec, x.why); // R19-1
+      if (!x.justified) unfit.set(x.rec, x.why); // hidden
   }
   const refused: string[] = [];
   for (const r of l.recs) {
@@ -1008,7 +1034,7 @@ function lCut(
 }
 
 /**
- * R16-1 SUPPRESSION (verifier-owned): every acknowledged cite (o, h) at p suppresses o's siblings at
+ * SUPPRESSION: every acknowledged cite (o, h) at p suppresses o's siblings at
  * p up to h — none of them may be LIVE by the verifier's OWN liveness over the checkpoint (`oLive`:
  * above its origin's watermark). Present-and-marked or gone both pass; the store's `covers` is never
  * asked. `skip` excludes origins outside A1 (the ghost writes stale stamps on purpose).
@@ -1124,7 +1150,7 @@ describe('generation cut: the T3 ledger on its own', () => {
       lMissing(l, [{ path: ['x'], siblings: [sib('A', 20, 'a')], water: {} }]),
     ).toEqual([]);
   });
-  it('R16-1: an acked cite must SUPPRESS — the cited sibling under its watermark or gone passes; live again fails; a cut moves the cites to the old marks', () => {
+  it('an acked cite must SUPPRESS — the cited sibling under its watermark or gone passes; live again fails; a cut moves the cites to the old marks', () => {
     const l = newLedger();
     lAck(l, env('A', 10, [{ ...set(['x'], 1), epoch: 5 } as SyncOp]));
     lAck(
@@ -1182,7 +1208,7 @@ describe('generation cut: the T3 ledger on its own', () => {
     lCut(l, src, true);
     expect(lMissing(l, [])).toEqual([]);
   });
-  it('R19-1: an acked sibling present but HIDDEN with no justifying mark fails `lHidden` (retention and suppression pass it); a justifying mark passes; `lCut` refuses to discharge a hidden record as dropped', () => {
+  it('an acked sibling present but HIDDEN with no justifying mark fails `lHidden` (retention and suppression pass it); a justifying mark passes; `lCut` refuses to discharge a hidden record as dropped', () => {
     const l = newLedger();
     lAck(l, env('A', 10, [set(['x'], 1)]));
     const a = sib('A', 10, 1);
@@ -1223,7 +1249,7 @@ describe('generation cut: the T3 ledger on its own', () => {
     expect(l.recs[0].done).toBeUndefined();
     expect(lMissing(l, [])).toEqual(['g0:A#1@["x"]: absent']); // and the seed's loss is named
   });
-  it('R20-1: `lCut` refuses to discharge a record whose sibling is ABSENT or ALTERED in the cut source (the R19-1 hidden check alone passes both; the r7 cut discharged them)', () => {
+  it('`lCut` refuses to discharge a record whose sibling is ABSENT or ALTERED in the cut source (the hidden check alone passes both; the r7 cut discharged them)', () => {
     const mk = () => {
       const l = newLedger();
       lAck(l, env('A', 10, [set(['x'], 1)]));
@@ -1250,10 +1276,10 @@ describe('generation cut: the T3 ledger on its own', () => {
       [absent, 'absent'],
       [altered, 'holds '],
     ] as const) {
-      expect(lHidden(mk(), src)).toEqual([]); // not hidden: R19-1 alone would discharge it
+      expect(lHidden(mk(), src)).toEqual([]); // not hidden: the hidden check alone would discharge it
       const r7 = mk();
       expect(lCut(r7, src, false, true)).toEqual([]);
-      expect(r7.recs[0].done).toBe('dropped'); // the gap (astra audit #5)
+      expect(r7.recs[0].done).toBe('dropped'); // the gap the retention check closes
       const l = mk();
       const refused = lCut(l, src, false);
       expect(refused).toHaveLength(1);
@@ -1299,9 +1325,9 @@ type SeedRule = {
   readonly materializerKeep?: boolean;
   /** n16: the seed does not carry the retained registers' epoch baselines. */
   readonly noSeedBaselines?: boolean;
-  /** n28: r4's literal D-a — drop a set-free register even with ≥ 2 live non-clear siblings (F-8). */
+  /** n28: r4's literal D-a — drop a set-free register even with ≥ 2 live non-clear siblings. */
   readonly dropMultiLive?: boolean;
-  /** n29: r4's literal D-a — the containment clause keeps a CLEAR-only register too (F-12). */
+  /** n29: r4's literal D-a — the containment clause keeps a CLEAR-only register too. */
   readonly clearMasks?: boolean;
 };
 
@@ -1381,7 +1407,7 @@ function reaperSeed(
 ): RegisterCheckpoint[] {
   const st = createRegisterStore();
   st.load(source);
-  // S2: the ruled seed IS the real store's `compactionSeed()`; the harness rule below runs only
+  // S2: the seed IS the real store's `compactionSeed()`; the harness rule below runs only
   // for the seed-rule neuters (each a deliberate departure the real store does not offer)
   if (!SEED_NEUTERS.some((k) => rule[k])) return st.compactionSeed();
   const all = liveRegs(source, st, rule.keepCovered);
@@ -1448,7 +1474,7 @@ type Gen = {
   /** The registers the seed came from: the relay's C store at the cut, or a rollback snapshot. */
   readonly source: readonly RegisterCheckpoint[];
   readonly seed: readonly RegisterCheckpoint[];
-  /** F-2: the FROZEN SEED EXTENT — per path, per origin, the highest retained stamp. */
+  /** The FROZEN SEED EXTENT — per path, per origin, the highest retained stamp. */
   readonly extent: Extent;
   /** D-f: per origin, the highest stamp the room held before the cut (incl. this seed's dots). */
   readonly preCutMax: StampTable;
@@ -1483,7 +1509,7 @@ const raise = (t: Record<string, Hlc>, o: string, h: Hlc): void => {
 
 type Admission = {
   settled: Record<string, Hlc>;
-  /** F-2 exemption floor: the first stamp admitted from each origin in THIS generation. */
+  /** Exemption floor: the first stamp admitted from each origin in THIS generation. */
   first: Record<string, Hlc>;
   nextVersion: Map<string, number>;
   admitted: Set<string>;
@@ -1513,7 +1539,7 @@ const maxOf = (r: Admission, origin: string): number => {
 
 /**
  * C5 admission: duplicate and below-max refused. Settled follows the contiguous admitted prefix of
- * THIS generation and a hole stops it (F-2 obligation i); `bridge` (n15) jumps holes. `first` is
+ * THIS generation and a hole stops it (obligation i); `bridge` (n15) jumps holes. `first` is
  * the first SUCCESSFULLY admitted envelope of the origin in this generation (an old-HLC verbatim
  * replay included).
  */
@@ -1528,6 +1554,31 @@ const admit = (r: Admission, e: OpEnvelope, bridge = false): boolean => {
     r.settled[e.origin] = e.hlc;
   }
   return true;
+};
+
+/**
+ * Below-max delivery: the replica's admission verdict is the REAL `admitLocal` (the session's), over the replica's
+ * evidence as the client keeps it (the origin's exact admitted versions as ranges). The harness's
+ * own C5 `admit` still records the evidence and is the differential oracle (class `admitLocal`).
+ */
+const clientView = (r: Admission, origin: string) => {
+  const versions: number[] = [];
+  for (const key of r.admitted) {
+    const at = key.lastIndexOf('#');
+    if (key.slice(0, at) === origin) versions.push(Number(key.slice(at + 1)));
+  }
+  versions.sort((a, b) => a - b);
+  const ranges: [number, number][] = [];
+  for (const v of versions) {
+    const last = ranges[ranges.length - 1];
+    if (last && v === last[1] + 1) last[1] = v;
+    else ranges.push([v, v]);
+  }
+  return {
+    ranges: new Map(ranges.length ? [[origin, createRanges(ranges)]] : []),
+    settled: new Map<string, Hlc>(),
+    firstStamps: new Map<string, Hlc>(),
+  };
 };
 
 /** D7: per ENVELOPE origin, per generation, the exact admitted version set (and its maximum). */
@@ -1566,7 +1617,7 @@ const receiptsCanon = (r: Receipts): string =>
 type JournalEntry =
   | { readonly kind: 'env'; readonly env: OpEnvelope }
   | { readonly kind: 'cut'; readonly gen: Gen }
-  /** F-9: a refusal is durable — a late duplicate of a refused envelope is refused again (D-b″: replied again). */
+  /** A refusal is durable — a late duplicate of a refused envelope is refused again (D-b″: replied again). */
   | {
       readonly kind: 'refuse';
       readonly key: string;
@@ -1583,7 +1634,7 @@ type RelayCore = {
   preCutMax: StampTable;
   /** The highest stamp per origin the room has ever held (admitted or seeded): preCutMax at the next cut. */
   everMax: Record<string, Hlc>;
-  /** F-9: envelopes of this generation the relay refused (journaled), with the refusal's cause. */
+  /** Envelopes of this generation the relay refused (journaled), with the refusal's cause. */
   refused: Map<string, ConflictCause>;
   /** n3′: keep the whole baseline table across the cut. */
   carryBaselines?: boolean;
@@ -1601,7 +1652,7 @@ type RelayCore = {
 /** The data-loss neuters' victims: every envelope whose version is 3 mod 4. */
 const victim = (e: OpEnvelope): boolean => e.version % 4 === 3;
 /**
- * n43 / R19-1 (a retention defect, never the register code — `settle`/`load` raise water only from
+ * n43 (a retention defect, never the register code — `settle`/`load` raise water only from
  * cites): water[origin] at `path` raised to `hlc` on every given store, the sibling left in place.
  */
 const excessWater = (
@@ -1614,7 +1665,7 @@ const excessWater = (
     s.load([{ path, siblings: [], water: { [origin]: hlc } }]);
 };
 
-/** n43c / R20-1 (a retention defect): the register at `path` removed whole from every given store. */
+/** n43c (a retention defect): the register at `path` removed whole from every given store. */
 const dropRegister = (stores: readonly Store[], path: readonly Key[]) => {
   for (const s of stores) {
     const rest = s
@@ -1698,7 +1749,7 @@ function applyEntry(core: RelayCore, entry: JournalEntry): boolean {
 }
 
 /**
- * The RULED covers (charter §9 D-f, used by the client pre-check AND the relay tripwire): a cited
+ * The SPECIFIED covers (D-f, used by the client pre-check AND the relay tripwire): a cited
  * dot at or below preCutMax[origin] is pre-cut — the frozen seed extent alone answers; above it,
  * the store's live covers ∨ the settled exemption floored at the cited origin's first stamp of this
  * generation (no floor ⇒ no exemption). S2: a THIN WRAPPER over the real relay's `admits`
@@ -1795,7 +1846,7 @@ function clientCovered(
   ).length;
 }
 /**
- * n45 (the pre-R26-1 trim, r9's FINDING): an entry is trimmed iff its version is in the receipts of
+ * n45 (the pre-receipt-union trim, an r9 finding): an entry is trimmed iff its version is in the receipts of
  * its origin under the instance it was AUTHORED in — a replay receipted under its own (newer)
  * instance escapes it. Same shape and order as the real `trimByReceipts`.
  */
@@ -1819,29 +1870,40 @@ function trimPerInstance<T extends TailEntry>(
     ).push(t);
   return { trimmed, keep };
 }
-/** The wire shape of the harness receipts (exact admitted versions as ranges), for the real trim. */
-const receiptsWire = (
-  r: Receipts,
-): Record<string, Record<string, [number, number][]>> => {
-  const out: Record<string, Record<string, [number, number][]>> = {};
+/**
+ * The wire shape of the harness receipts, for the real trim: protocol 6
+ * carries one set of exact version ranges per origin for the lineage, the union over every instance.
+ * The per-instance split above is the model's own bookkeeping (`through`, the
+ * `T3-recrash` detector); the wire never carries it.
+ */
+const receiptsWire = (r: Receipts): Record<string, [number, number][]> => {
+  const out: Record<string, [number, number][]> = {};
   for (const [o, m] of r) {
-    out[o] = {};
-    for (const [i, x] of m) {
-      const ranges: [number, number][] = [];
-      for (const v of [...x.versions].sort((a, b) => a - b)) {
-        const last = ranges[ranges.length - 1];
-        if (last && v === last[1] + 1) last[1] = v;
-        else ranges.push([v, v]);
-      }
-      out[o][i] = ranges;
+    const union = new Set<number>();
+    for (const x of m.values()) for (const v of x.versions) union.add(v);
+    const ranges: [number, number][] = [];
+    for (const v of [...union].sort((a, b) => a - b)) {
+      const last = ranges[ranges.length - 1];
+      if (last && v === last[1] + 1) last[1] = v;
+      else ranges.push([v, v]);
     }
+    out[o] = ranges;
   }
   return out;
 };
 
+/** The model's own snapshot debt (see the header): a refusal owes a snapshot at or past its seq. */
+const owedAfterRefusal = (owed: number | undefined, seq: number): number =>
+  Math.max(owed ?? 0, seq);
+/** The model's own snapshot debt: an install at or past the owed seq completes it. */
+const owedAfterInstall = (
+  owed: number | undefined,
+  seq: number,
+): number | undefined => (owed !== undefined && seq >= owed ? undefined : owed);
+
 // ─── the world ───────────────────────────────────────────────────────────────
 
-/** Neuters (teeth) and pin variants. The default is the charter as ruled. */
+/** Neuters (teeth) and pin variants. The default is the specification. */
 type Variant = SeedRule &
   CoversMode & {
     readonly noReceipts?: boolean; // n2
@@ -1867,8 +1929,8 @@ type Variant = SeedRule &
     readonly recordNoGen?: boolean; // n33: the client record omits the generation record fields
     readonly acceptOlderSnapshot?: boolean; // n34: install a same-generation snapshot older than ingested traffic
     readonly noReplicaDedup?: boolean; // n35: a replica re-ingests a duplicate delivery of the same envelope
-    readonly trimByMax?: boolean; // F-5 pin: trim by admittedThrough
-    readonly noScenarios?: boolean; // the driver without the F-2a / F-4 / F-7 scenario steps
+    readonly trimByMax?: boolean; // pin: trim by admittedThrough
+    readonly noScenarios?: boolean; // the driver without the extent, carry and newer-sibling scenario steps
     readonly cfg?: FoldCfg; // force the replicas' fold configuration
     readonly residual?: boolean; // replicas pick SYNTHESIZING folds (the declared T1 residual sweep)
     readonly omitIngest?: boolean; // n31: data loss — admitted, receipted, journaled, NOT ingested
@@ -1877,7 +1939,6 @@ type Variant = SeedRule &
     readonly ungatedFresh?: boolean; // n40: r5's harness-only discrimination — fresh writes skip the gate
     readonly dedupBeforeSeq?: boolean; // n38: a deduplicated relay echo returns before seq knowledge advances (r5)
     readonly noPeerRetain?: boolean; // n38b: peer-held envelopes are not re-ingested after a snapshot install
-    readonly owedClears?: boolean; // N6 (S3 neuter): an install clears `rehydrateOwed` whatever its seq
     readonly noOwed?: boolean; // n37: no durable rehydration-owed flag (a rejected rehydrate is never retried)
     readonly dishonestReady?: boolean; // n39: member C declares ready whenever pressed, tail or not
     readonly silentFill?: boolean; // n41: the ready flag is not re-sent when the outbox fills
@@ -1889,8 +1950,10 @@ type Variant = SeedRule &
     readonly noArrays?: boolean; // the driver without the r9 steps (the r8.1 generator)
     readonly noN8Step?: boolean; // the driver without the N8 container step (what the model reached before r9)
     readonly persistRegisters?: boolean; // r9: the OLD replica — its record also holds registers, seq knowledge and peer-held envelopes
-    readonly trimPerInstance?: boolean; // n45: the pre-R26-1 trim — exact membership per (origin, instance, version)
-    readonly r7Ledger?: boolean; // R19-1 off: the r7 ledger (retention + suppression only) — the Q3 pin's gap
+    readonly trimPerInstance?: boolean; // n45: the pre-receipt-union trim — exact membership per (origin, instance, version)
+    readonly r7Ledger?: boolean; // off: the r7 ledger (retention + suppression only) — the Q3 pin's gap
+    readonly reorder?: boolean; // a transport that delivers one origin's relay-sequenced envelopes out of order
+    readonly gapDrops?: boolean; // neuter: a below-max relay delivery is dropped silently (no snapshot owed)
   };
 
 /** The intent unit (D-e): one authored ENVELOPE — its raw op list and one bump flag. */
@@ -1915,7 +1978,7 @@ type ConflictCause =
 type Conflict = { readonly entry: TailEntry; readonly cause: ConflictCause };
 /**
  * D-d: a welcome is a MESSAGE — queued, reorderable, duplicable. It carries the generation record
- * (§12 P-1, §14): the CUT's own welcome carries the immutable `seed`; every later welcome of the
+ * (P-1): the CUT's own welcome carries the immutable `seed`; every later welcome of the
  * generation carries the CURRENT registers; all carry the immutable record fields (extent,
  * preCutMax, policy, index) and the first stamps / receipts as of their seq.
  */
@@ -1931,7 +1994,7 @@ type Welcome = {
   readonly admission: Admission;
   readonly receipts: Receipts;
 };
-/** The generation record fields the client keeps in its durable record (§14): never read from history. */
+/** The generation record fields the client keeps in its durable record: never read from history. */
 type GenRecord = {
   readonly index: number;
   readonly policy: Policy;
@@ -1952,13 +2015,13 @@ type Replica = {
   u: Fold;
   c: Fold;
   /**
-   * R17-1 the RELAY-KNOWN view the replica stamps from: loaded from the installed welcome, fed its own
+   * The RELAY-KNOWN view the replica stamps from: loaded from the installed welcome, fed its own
    * envelopes and every RELAY-delivered envelope it admitted (deduplicated echoes included), never a
    * peer copy. Fresh writes cite only what it holds (n42 stamps from `u`, peer copies included).
    */
   rk: Fold;
   /**
-   * §12 P-2: the client's own RegisterStore for `covers` — loaded from the installed welcome, fed every
+   * P-2: the client's own RegisterStore for `covers` — loaded from the installed welcome, fed every
    * envelope the folds ingest, settled with the C twin. The pre-check reads it (never a fold API).
    */
   cov: Store;
@@ -1982,22 +2045,22 @@ type Replica = {
   /** Set by a reload: the outbox may hold envelopes refused before the crash, until the next resend. */
   resendOwed: boolean;
   /**
-   * r9 (charter §24, the real client): false from a restart of the NO-PERSIST replica until a welcome
+   * r9 (as in the real client): false from a restart of the NO-PERSIST replica until a welcome
    * installs — it holds no registers (only its own pending writes re-applied), so it shows no view
    * the properties compare, and its replay waits for the install (D9). Memory only.
    */
   installed: boolean;
   /**
-   * §14 welcome order + R16-3: the highest relay seq of a RELAY-delivered envelope of this generation,
+   * Welcome order: the highest relay seq of a RELAY-delivered envelope of this generation,
    * ingested or deduplicated (the property checks the verifier's own delivered history instead).
    */
   maxSeq: number;
-  /** R16-3: peer-copied (unsequenced) envelopes of this generation not yet echoed by the relay. */
+  /** Peer-copied (unsequenced) envelopes of this generation not yet echoed by the relay. */
   peerHeld: Map<string, OpEnvelope>;
-  /** R16-2: the relay seq of the last refusal whose rehydration is still owed (durable). */
+  /** The relay seq of the last refusal whose rehydration is still owed (durable). */
   rehydrateOwed?: number;
   /**
-   * R16-5: own envelopes the client KNOWS the relay admitted — the relay's answers to its own sends
+   * Own envelopes the client KNOWS the relay admitted — the relay's answers to its own sends
    * and the admission sets of installed welcomes. Memory only; feeds the ready declaration ONLY
    * (trimming stays receipt-only, D7's worst case).
    */
@@ -2068,21 +2131,23 @@ type World = {
   readonly refused: Set<string>;
   readonly outcomes: Map<string, Outcome>;
   readonly dots: { instance: string; path: readonly Key[]; dot: Dot }[];
-  /** T3: the verifier-owned acknowledged-effect LEDGER (records per acked op; discharges). */
+  /** T3: the acknowledged-effect LEDGER (records per acked op; discharges). */
   readonly ledger: Ledger;
   /** The oracle's own record of every dot the room has held (admitted or seeded), for its preCutMax. */
   readonly held: OCite[];
   readonly disk: Map<string, ClientRecord>;
-  /** VERIFIER: per replica, the envelopes it ingested by PEER copy and has not seen echoed (R16-3). */
+  /** VERIFIER: per replica, the envelopes it ingested by PEER copy and has not seen echoed. */
   readonly peerIngested: Map<string, Set<string>>;
   /** VERIFIER: per replica, every RELAY-delivered envelope (ingested or deduplicated) — the delivered history. */
   readonly relayDelivered: Map<string, Set<string>>;
+  /** Below-max delivery (an oracle): relay-delivered envelopes a replica did not admit, gkey → relay seq; cleared once held. */
+  readonly gapLost: Map<string, Map<string, number>>;
   /**
-   * VERIFIER (R16-2): per replica, the refusals it was told of (author replies) whose rehydration has
+   * VERIFIER: per replica, the refusals it was told of (author replies) whose rehydration has
    * not completed — an install with seq ≥ the refusal's seq completes one. Independent of the flag.
    */
   readonly owedTruth: Map<string, Map<string, number>>;
-  /** RELAY state (R16-5): each connected member's DECLARED ready flag and the instance it was declared in. */
+  /** RELAY state: each connected member's DECLARED ready flag and the instance it was declared in. */
   readonly declared: Map<string, { ready: boolean; instance: string }>;
   /** VERIFIER: intents a (dishonest) census member still held when its consensus cut fired (n39). */
   readonly leaked: Set<string>;
@@ -2202,6 +2267,7 @@ function createWorld(
     disk: new Map(),
     peerIngested: new Map(),
     relayDelivered: new Map(),
+    gapLost: new Map(),
     owedTruth: new Map(),
     declared: new Map(),
     leaked: new Set(),
@@ -2252,6 +2318,7 @@ function createWorld(
     });
     w.peerIngested.set(id, new Set());
     w.relayDelivered.set(id, new Set());
+    w.gapLost.set(id, new Map());
     w.owedTruth.set(id, new Map());
     w.owner.set(id, id);
     w.authored.set(id, []);
@@ -2274,7 +2341,7 @@ function persist(w: World, rep: Replica): void {
     o[x.kind] += 1;
   }
   rep.pending = [];
-  // r9 (charter §24 RULED, the real client's `SessionRecord`): the record holds NO registers and NO
+  // r9 (as in the real client's `SessionRecord`): the record holds NO registers and NO
   // sequence knowledge — the tail (outbox + replay cursor, intents), conflicts, the owed snapshot,
   // the generation fields and admission evidence, the emission floors; `persistRegisters` = the old
   // replica (registers, seq, peer-held envelopes too)
@@ -2297,7 +2364,8 @@ function persist(w: World, rep: Replica): void {
       floorsU: rep.u.emissionFloors(),
       floorsC: rep.c.emissionFloors(),
       floorsK: rep.rk.emissionFloors(),
-      admission: rep.admission,
+      // admission evidence is not folded; a restart takes it from its welcome
+      admission: full ? rep.admission : newAdmission(),
       tail: rep.tail,
       rebase: rep.rebase,
       version: rep.version,
@@ -2305,15 +2373,16 @@ function persist(w: World, rep: Replica): void {
       unresolved: rep.unresolved,
       maxSeq: full ? rep.maxSeq : 0,
       peerHeld: full ? rep.peerHeld : new Map(),
-      rehydrateOwed: rep.rehydrateOwed,
+      // the real record holds no owed snapshot; a restart asks for a snapshot anyway
+      rehydrateOwed: full ? rep.rehydrateOwed : undefined,
     }),
   );
 }
 
 /**
  * A crash: the replica comes back from its persisted record ALONE (memory is gone; messages in
- * transit to it are lost, so it asks for a fresh welcome). `reboot` mints a NEW origin; the old
- * origin's persisted tail is resent as it is (receipts are keyed by ENVELOPE origin).
+ * transit to it are lost, so it asks for a fresh welcome). A `reboot` continues the record's origin
+ * and its version counter (one origin per journal).
  */
 function reload(w: World, rep: Replica, reboot = false): void {
   const d = structuredClone(w.disk.get(rep.id) as ClientRecord);
@@ -2321,9 +2390,6 @@ function reload(w: World, rep: Replica, reboot = false): void {
   rep.origin = d.origin;
   if (reboot) {
     rep.boots += 1;
-    rep.origin = `${rep.id}~${rep.boots}`;
-    w.owner.set(rep.origin, rep.id);
-    w.authored.set(rep.origin, []);
     count(w, 'reboots');
   }
   const mk = (
@@ -2345,7 +2411,7 @@ function reload(w: World, rep: Replica, reboot = false): void {
   rep.admission = d.admission;
   rep.tail = d.tail;
   rep.rebase = d.rebase;
-  rep.version = reboot ? 0 : d.version;
+  rep.version = d.version;
   rep.intents = d.intents;
   rep.unresolved = d.unresolved;
   rep.applied = new Map(); // rebuilt folds: a new fold lifetime
@@ -2356,10 +2422,15 @@ function reload(w: World, rep: Replica, reboot = false): void {
   if (!rep.installed) {
     // r9 NO-PERSIST restart: no registers, no seq (hello without seq); the pending writes of the
     // record's generation are re-applied over the empty folds; unsequenced peer copies are gone with
-    // the memory (production relay rooms carry none, charter §17), so the verifier forgets them too
+    // the memory (production relay rooms carry none), so the verifier forgets them too
     (w.peerIngested.get(rep.id) as Set<string>).clear();
+    (w.gapLost.get(rep.id) as Map<string, number>).clear();
+    // the evidence starts empty; the re-applied own writes join it as an own mint does
     for (const t of rep.tail)
-      if (t.instance === rep.instance) ingestApply(w, rep, t.env, true);
+      if (t.instance === rep.instance) {
+        repAdmit(w, rep, t.env);
+        ingestApply(w, rep, t.env, true);
+      }
     count(w, 'restartsNoRegisters');
   }
   rep.inbox = [];
@@ -2369,11 +2440,8 @@ function reload(w: World, rep: Replica, reboot = false): void {
   declare(w, rep);
   rep.resendOwed = true;
   postWelcome(w, rep);
-  // D-b″ + R16-2: a restart RESENDS its outbox with its hello — a refusal whose Conflict (and owed
-  // flag) did not persist before the crash is replied again at once, never left to a welcome that
-  // may itself be rejected as older than traffic
-  for (const t of [...rep.tail])
-    if (t.instance === rep.instance && rep.tail.includes(t)) toRelay(w, t.env);
+  // a reboot sends nothing before its welcome; the welcome's install resends
+  // the outbox (D-b″: a refusal whose Conflict did not persist is replied again then)
   if (rep.rebase) count(w, 'reloadMidReplay');
   count(w, 'crashes');
   persist(w, rep);
@@ -2422,7 +2490,7 @@ function ingestApply(
   rep: Replica,
   e: OpEnvelope,
   local: boolean,
-  relayKnown = local, // R17-1: own envelopes and relay deliveries feed the stamping view; peer copies never
+  relayKnown = local, // own envelopes and relay deliveries feed the stamping view; peer copies never
 ): void {
   const opt = local ? { local: true } : undefined;
   const deltas = rep.u.ingest(e, opt);
@@ -2479,16 +2547,16 @@ function put(
       path: op.path,
       dot: { origin: env.origin, hlc: env.hlc },
     });
-  admit(rep.admission, env);
+  repAdmit(w, rep, env);
   ingestApply(w, rep, env, true);
-  if (!w.variant.silentFill) declare(w, rep); // the outbox filled: not ready (R16-5)
+  if (!w.variant.silentFill) declare(w, rep); // the outbox filled: not ready
   return entry;
 }
 
 /**
  * D6-engine, PER CITE: every cite an engine verb emits is covered by the oracle over its own view.
  * A cite of a dot that THIS generation admitted (or this replica applied) yet sits at or below its
- * origin's preCutMax — a replayed refused-hole op — is the D-f residual, classed `D6-residual` (F-11).
+ * origin's preCutMax — a replayed refused-hole op — is the D-f residual, classed `D6-residual`.
  */
 /** The dots of every envelope `admitted` names in generation `instance`, as `origin@p.l`. */
 function generationDots(
@@ -2522,7 +2590,7 @@ function engineCheck(
 }
 
 /**
- * R17-1, verifier-owned: every cite of a fresh write names a dot the ROOM held (seeded or admitted
+ * Every cite of a fresh write names a dot the ROOM held (seeded or admitted
  * by the relay, `held`) or one of the author's own dots — never peer-only evidence.
  */
 function disciplineCheck(w: World, rep: Replica, ops: readonly SyncOp[]): void {
@@ -2542,6 +2610,16 @@ function disciplineCheck(w: World, rep: Replica, ops: readonly SyncOp[]): void {
       );
     }
 }
+
+/**
+ * Below-max delivery: the world clock as an HLC with a logical counter: three ticks share one physical part, so
+ * consecutive writes (of one origin or of several) repeat `p` and differ in `l`. Lexicographic order
+ * follows the clock, so causality is unchanged; two origins never mint an identical stamp.
+ */
+const stampAt = (clock: number): Hlc => ({
+  p: Math.floor(clock / 3) + 1,
+  l: clock % 3,
+});
 
 /** Author one intent (an op LIST + one bump flag) from the replica's own fold. Refused while a rebase runs (D9). */
 function author(
@@ -2569,7 +2647,7 @@ function author(
     bump: !!opt.bump,
     reauthorOf: opt.reauthorOf,
   };
-  // R17-1 HONEST STAMPING: cite only what the relay delivered (welcome, sequenced delta) or own dots —
+  // HONEST STAMPING: cite only what the relay delivered (welcome, sequenced delta) or own dots —
   // the replica still FOLDS peer copies for display, it never cites them; n42 stamps from the full view
   let ops = (w.variant.citePeer ? rep.u : rep.rk).stamp(raws, {
     bump: intent.bump,
@@ -2585,7 +2663,7 @@ function author(
     origin: rep.origin,
     writer: rep.id,
     version: rep.version,
-    hlc: { p: w.clock, l: 0 },
+    hlc: stampAt(w.clock),
     ops,
   };
   engineCheck(w, rep, env, opt.reauthorOf ? 'reauthor' : 'fresh');
@@ -2606,6 +2684,8 @@ function classify(
   if (w.leaked.has(t.intent.id)) count(w, `censusLeak:${kind}`); // n39: counted, never hidden
 }
 
+const dotKey = (origin: string, hlc: OStamp): string =>
+  `${origin}@${hlc.p}.${hlc.l}`;
 const selfCite = (e: OpEnvelope, c: Dot): boolean =>
   c.origin === e.origin && compareHlc(c.hlc, e.hlc) === 0;
 const modeOf = (w: World): CoversMode => ({
@@ -2651,13 +2731,13 @@ function toRelay(w: World, e: OpEnvelope, first = true): RelayAnswer {
   }
   const was = r.refused.get(keyOfEnv(e));
   if (was && !w.variant.forgetRefusals) {
-    // F-9: refused stays refused. D-b″: every resend is ANSWERED with the same `drop` (idempotent), so an
+    // Refused stays refused. D-b″: every resend is ANSWERED with the same `drop` (idempotent), so an
     // author that crashed before persisting its Conflict learns it now; n30 = the silent fast path
     if (!w.variant.silentRefusals) reply(w, e, was);
     return was === 'refused-epoch' ? 'epoch-bump' : 'unknown-citation';
   }
   const intent = w.envIntent.get(gkey(e));
-  // statistics / classification ONLY (R16-6): the admission path below never reads them
+  // statistics / classification ONLY: the admission path below never reads them
   const kind = w.replayed.has(gkey(e))
     ? 'replay'
     : intent?.reauthorOf
@@ -2677,12 +2757,12 @@ function toRelay(w: World, e: OpEnvelope, first = true): RelayAnswer {
       return 'epoch-bump';
     }
   }
-  // R16-6 UNIFORM GATE: the ruled covers rule on EVERY envelope (fresh, replayed, re-authored —
+  // UNIFORM GATE: the specified covers rule on EVERY envelope (fresh, replayed, re-authored —
   // no wire discriminator); per cite, against the oracle over the relay's own generation view.
   // n40 restores r5's harness-only discrimination (fresh writes unverified)
   const view = relayOracleView(w);
   let refuse = false;
-  // the F-11 route at the relay (RULED 2026-11-07, "note only"): every refused cite names a dot THIS
+  // the ghost route at the relay (an accepted residual, "note only"): every refused cite names a dot THIS
   // generation admitted at or below its origin's preCutMax — a stale-stamped hole filler landed after
   // the cut (an A1 violator: one origin's stamps ran backwards). The two-regime rule reads the dot as
   // pre-cut and the frozen extent lacks it; the honest author lands a Conflict. The same residual the
@@ -2723,7 +2803,7 @@ function toRelay(w: World, e: OpEnvelope, first = true): RelayAnswer {
       fail(
         w,
         'D6-residual',
-        `${gkey(e)} (${kind}) refused at the relay: it cites a dot this generation admitted below its origin's preCutMax (F-11)`,
+        `${gkey(e)} (${kind}) refused at the relay: it cites a dot this generation admitted below its origin's preCutMax (the ghost route)`,
       );
     } else {
       freshRefused(w, e, kind, 'unknown-citation');
@@ -2732,7 +2812,7 @@ function toRelay(w: World, e: OpEnvelope, first = true): RelayAnswer {
     return 'unknown-citation';
   }
   if (kind !== 'fresh' && !w.canBump(e.writer)) {
-    // F-4 reach: an unauthorized replay admitted only because the seed carried a retained baseline
+    // Reach: an unauthorized replay admitted only because the seed carried a retained baseline
     const regs = r.c.checkpoint();
     const decided = e.ops.some((op) => {
       const reg = regs.find((x) => pathKey(x.path) === pathKey(op.path));
@@ -2770,7 +2850,7 @@ function toRelay(w: World, e: OpEnvelope, first = true): RelayAnswer {
 }
 
 /**
- * R17-1 D6′ STRENGTHENED: a relay refusal of an honest FRESH write (fresh or re-authored) is
+ * D6′ STRENGTHENED: a relay refusal of an honest FRESH write (fresh or re-authored) is
  * unreachable. Under n42 (peer-held cites) it is reached and must still land in Conflict.
  */
 function freshRefused(
@@ -2784,7 +2864,7 @@ function freshRefused(
   fail(w, 'D6-fresh', `${gkey(e)} (${kind}) refused at the relay (${why})`);
 }
 
-/** The relay's positive answer reaches the author (R16-5 readiness only; D7 trims by receipts alone). */
+/** The relay's positive answer reaches the author (readiness only; D7 trims by receipts alone). */
 function acked(w: World, e: OpEnvelope): void {
   const o = ownerOf(w, e.origin);
   if (!o || o.instance !== e.instance) return;
@@ -2792,7 +2872,7 @@ function acked(w: World, e: OpEnvelope): void {
   declare(w, o); // the outbox may have emptied
 }
 
-/** D-b: the relay journals the refusal (F-9) and replies `drop`; the author records a Conflict. */
+/** D-b: the relay journals the refusal and replies `drop`; the author records a Conflict. */
 function drop(w: World, e: OpEnvelope, cause: ConflictCause): void {
   const row: JournalEntry = { kind: 'refuse', key: keyOfEnv(e), cause };
   applyEntry(w.relay, row);
@@ -2820,20 +2900,38 @@ function reply(w: World, e: OpEnvelope, cause: ConflictCause): void {
   rep.unresolved.push({ entry: t, cause });
   classify(w, rep, t, 'conflicts');
   count(w, 'refusalConflicts');
-  declare(w, rep); // a Conflict classified (R16-5)
+  declare(w, rep); // a Conflict classified
   if (w.refused.has(gkey(e)) && rep.resendOwed) count(w, 'refusalRelearned'); // learned on resend after a crash
-  // R16-2: rehydration is OWED (durable with the record) until a welcome with seq ≥ this one installs
+  // Rehydration is OWED (durable with the record) until a welcome with seq ≥ this one installs
   const seq = w.journal.length;
   (w.owedTruth.get(rep.id) as Map<string, number>).set(gkey(e), seq);
   if (!w.variant.noOwed)
-    rep.rehydrateOwed = owedAfterRefusal(rep.rehydrateOwed, seq); // S3: the session's
+    rep.rehydrateOwed = owedAfterRefusal(rep.rehydrateOwed, seq); // the model's own debt
   postWelcome(w, rep); // the refusal rehydrates: a same-generation welcome drops the refused op locally
+}
+
+/** Below-max delivery: every replica-side admission decision is the REAL `admitLocal`, checked against the harness C5. */
+function repAdmit(
+  w: World,
+  rep: Replica,
+  e: OpEnvelope,
+): ReturnType<typeof admitLocal> {
+  const real = admitLocal(clientView(rep.admission, e.origin), e);
+  const held = rep.admission.admitted.has(keyOfEnv(e));
+  const mine = admit(rep.admission, e);
+  if ((real === 'admitted') !== mine || (real === 'duplicate') !== held)
+    fail(
+      w,
+      'admitLocal',
+      `${rep.id}: admitLocal ${real}, C5 ${mine} (held ${held}) for ${gkey(e)}`,
+    );
+  return real;
 }
 
 /**
  * Replica ingress: a RELAY delta (sequenced: the relay admitted the envelope, the delivery carries
  * its seq) or a PEER copy (unsequenced: the relay has not admitted it). D10 fences any other
- * generation. R16-3: sequence knowledge (`maxSeq`, `seen`) advances on EVERY relay-delivered
+ * generation. Sequence knowledge (`maxSeq`, `seen`) advances on EVERY relay-delivered
  * envelope of this generation, ingested or deduplicated (n38: only when ingested — r5); a peer copy
  * is retained (`peerHeld`) until its relay echo arrives or it is fenced.
  */
@@ -2861,10 +2959,26 @@ function toReplica(
     echoed.delete(gkey(e));
     if (!w.variant.dedupBeforeSeq) learnSeq();
   }
-  if (!admit(rep.admission, e) && !w.variant.noReplicaDedup) {
+  const verdict = repAdmit(w, rep, e);
+  if (verdict !== 'admitted' && !w.variant.noReplicaDedup) {
     if (relayed) count(w, 'echoDeduplicated');
-    // R17-1: the relay echo of an envelope the replica already holds (a peer copy) makes it relay-known
+    // The relay echo of an envelope the replica already holds (a peer copy) makes it relay-known
     if (relayed && rep.admission.admitted.has(keyOfEnv(e))) rep.rk.ingest(e);
+    else if (relayed) {
+      // below-max delivery (an oracle): a relay delivery the replica does not hold and refused — below its origin's
+      // held maximum, so the feed broke per-origin order
+      (w.gapLost.get(rep.id) as Map<string, number>).set(
+        gkey(e),
+        seq as number,
+      );
+      count(w, 'gapDeliveries');
+      // the session's rule: a below-max relay delivery owes a snapshot at its seq
+      if (verdict === 'below-max' && !w.variant.gapDrops) {
+        rep.rehydrateOwed = owedAfterRefusal(rep.rehydrateOwed, seq as number);
+        count(w, 'gapResync');
+        postWelcome(w, rep);
+      }
+    }
     return 'dup';
   }
   if (e.instance !== rep.instance)
@@ -2927,7 +3041,7 @@ function deliverWelcome(
     msg,
   );
   const newer = verdict === 'newer';
-  // R16-2: a rejected welcome while a rehydration is owed is RE-REQUESTED (hello without seq)
+  // A rejected welcome while a rehydration is owed is RE-REQUESTED (hello without seq)
   const retry = (): void => {
     // r9: a restarted no-persist replica keeps asking until a welcome installs (one hello per burst)
     if (rep.rehydrateOwed === undefined && rep.installed) return;
@@ -2938,7 +3052,7 @@ function deliverWelcome(
     count(w, 'welcomeStale');
     return retry();
   }
-  // §14: a same-generation snapshot OLDER than traffic already ingested would replace it — ignored
+  // a same-generation snapshot OLDER than traffic already ingested would replace it — ignored
   if (verdict === 'older-than-traffic' && !w.variant.acceptOlderSnapshot) {
     count(w, 'welcomeOlderThanTraffic');
     return retry();
@@ -3001,8 +3115,8 @@ function deliverWelcome(
     preCutMax: msg.preCutMax,
   };
   rep.admission = cloneAdmission(msg.admission);
-  for (const t of own) admit(rep.admission, t.env);
-  // R16-3: peer-held envelopes of this generation the snapshot has not admitted are RE-INGESTED
+  for (const t of own) repAdmit(w, rep, t.env);
+  // Peer-held envelopes of this generation the snapshot has not admitted are RE-INGESTED
   // through the same ingress (idempotent); those of another generation are fenced and dropped. The
   // ingress's C5 rule refuses one below its origin's admitted maximum: under A1 (per-origin FIFO) the
   // relay admitted a later version of that origin and not this one, i.e. refused it — dropped too
@@ -3013,23 +3127,23 @@ function deliverWelcome(
     }
     if (rep.admission.admitted.has(keyOfEnv(e)) || w.variant.noPeerRetain)
       continue;
-    if (!admit(rep.admission, e)) {
+    if (repAdmit(w, rep, e) !== 'admitted') {
       rep.peerHeld.delete(k);
       count(w, 'peerOrderDropped');
       continue;
     }
     ingestApply(w, rep, e, false);
     count(w, 'peerReingested');
-    if (w.refused.has(k)) count(w, 'peerRefusedRetained'); // a refusal its holder cannot learn (finding)
+    if (w.refused.has(k)) count(w, 'peerRefusedRetained'); // a refusal its holder cannot learn (residual)
   }
   if (w.variant.nonAtomicInstall) persist(w, rep);
   if (crashAt === 2) return reload(w, rep);
   // stage 3: a newer generation trims the outbox by the receipt chain and applies the tail policy
   if (newer) {
     if (wasRebase) count(w, 'cutDuringReplay');
-    // S3 + R26-1 (charter §26): the REAL trim (the session's `trimByReceipts`: version order, exact
+    // S3: the REAL trim (the session's `trimByReceipts`: version order, exact
     // membership of the version in the UNION over every instance of its origin's receipts); the
-    // harness keeps only the hole count and the n2 / F-5 / n45 variants
+    // harness keeps only the hole count and the n2 / n45 variants and the by-maximum pin
     const prior = [...rep.tail, ...(rep.rebase?.remaining ?? [])].filter(
       (t) => t.instance !== msg.instance,
     );
@@ -3039,15 +3153,14 @@ function deliverWelcome(
           prior,
           w.variant.noReceipts ? {} : receiptsWire(msg.receipts),
         );
-    // R26-1: a version held by ANY instance of its origin's receipts was admitted
+    // A version held by ANY instance of its origin's receipts was admitted
     const heldAnywhere = (t: TailEntry): boolean =>
       !w.variant.noReceipts &&
       [...(msg.receipts.get(t.env.origin)?.values() ?? [])].some((x) =>
         x.versions.has(t.version),
       );
-    const pending = [...real.trimmed, ...real.keep].sort(
-      (a, b) => a.version - b.version || (a.env.origin < b.env.origin ? -1 : 1),
-    );
+    // causal replay order: the replay runs in the order the REAL trim returns (never re-sorted here)
+    const pending = [...real.trimmed, ...real.keep];
     const trimmedByReal = new Set(real.trimmed);
     rep.tail = rep.tail.filter((t) => t.instance === msg.instance);
     const keep: TailEntry[] = [];
@@ -3079,11 +3192,11 @@ function deliverWelcome(
       }
       keep.push(t);
     }
-    // `T3-recrash` (r9 finding, closed by R26-1; ASSERTED since r9.1): an entry the receipt trim
+    // `T3-recrash` (an r9 finding, closed by the receipt-union trim; ASSERTED since r9.1): an entry the receipt trim
     // KEEPS although its intent was already admitted — its replay reached the wire before a crash
     // lost the replayed outbox entry, was admitted under the replay's generation, and the record
     // still holds the ORIGINAL entry of an earlier generation. The detector stays as a counter
-    // (`recrashKept`); under the ruled trim it is empty, under n45 it is the first line to fire
+    // (`recrashKept`); under the real trim it is empty, under n45 it is the first line to fire
     for (const t of keep) {
       if (!outcomeOf(w, t.intent.id).admitted || w.variant.noReceipts) continue;
       // exactly this path: the receipt chain names the SAME (origin, version) under a later instance
@@ -3112,6 +3225,12 @@ function deliverWelcome(
       rep.rebase = undefined;
     } else {
       rep.rebase = keep.length ? { remaining: keep } : undefined;
+      const dots = new Set(keep.map((t) => dotKey(t.env.origin, t.env.hlc)));
+      for (const t of keep)
+        for (const op of t.env.ops)
+          for (const c of op.cites ?? [])
+            if (c.origin !== t.env.origin && dots.has(dotKey(c.origin, c.hlc)))
+              count(w, 'replayCrossCites');
     }
     rep.pressed = false;
   }
@@ -3144,7 +3263,7 @@ function deliverWelcome(
   if (newer) {
     rep.maxSeq = 0;
   }
-  // §14 + R16-3 against the DELIVERED history (a verifier record, never the subject's state): every
+  // Against the DELIVERED history (a verifier record, never the subject's state): every
   // relay-delivered envelope of this generation — ingested or deduplicated — survives the install
   const lost = [...(w.relayDelivered.get(rep.id) as Set<string>)]
     .filter((g) => g.startsWith(`${msg.instance}:`))
@@ -3156,7 +3275,7 @@ function deliverWelcome(
       'welcome-order',
       `${rep.id} installed ${msg.instance}@${msg.seq} and lost ingested ${lost}`,
     );
-  // R16-3 against the delivered history (verifier record): a peer copy not yet echoed survives the install
+  // Against the delivered history (verifier record): a peer copy not yet echoed survives the install
   const peers = w.peerIngested.get(rep.id) as Set<string>;
   for (const g of [...peers]) {
     if (!g.startsWith(`${msg.instance}:`)) {
@@ -3174,7 +3293,7 @@ function deliverWelcome(
       );
   }
   // D-b″ holds within a generation: once the relay has cut, the old generation's refusals are gone
-  // and the envelope's fate is its replay (the across-cut F-11 route, reported as `refusalAcrossCut`)
+  // and the envelope's fate is its replay (the across-cut ghost route, reported as `refusalAcrossCut`)
   for (const t of own) {
     if (!w.refused.has(gkey(t.env))) continue;
     if (w.relay.instance !== msg.instance) count(w, 'refusalAcrossCut');
@@ -3185,15 +3304,12 @@ function deliverWelcome(
         `${rep.id} re-applied refused ${gkey(t.env)} as a pending own write`,
       );
   }
-  // R16-2: an installed welcome at or past the owed refusal completes the rehydration
+  // An installed welcome at or past the owed refusal completes the rehydration
   const wasOwed = rep.rehydrateOwed;
-  // S3: the session's; N6 (`owedClears`) = the S3 neuter, an install clears the flag whatever its seq
-  rep.rehydrateOwed = w.variant.owedClears
-    ? undefined
-    : owedAfterInstall(rep.rehydrateOwed, msg.seq);
+  rep.rehydrateOwed = owedAfterInstall(rep.rehydrateOwed, msg.seq); // the model's own debt
   if (wasOwed !== undefined && rep.rehydrateOwed === undefined)
     count(w, 'rehydrateCompleted');
-  // charter §24 (D-S3-5, R16-2 "keeps requesting"): an install BELOW the owed seq does not complete
+  // an install BELOW the owed seq does not complete
   // the rehydration — the client asks for a snapshot again
   if (rep.rehydrateOwed !== undefined && msg.seq < rep.rehydrateOwed) {
     count(w, 'owedReasked');
@@ -3201,7 +3317,7 @@ function deliverWelcome(
   }
   const owed = w.owedTruth.get(rep.id) as Map<string, number>;
   for (const [g, q] of [...owed]) if (msg.seq >= q) owed.delete(g);
-  // R16-5: the welcome's admission set tells the client which own envelopes the relay admitted
+  // The welcome's admission set tells the client which own envelopes the relay admitted
   if (newer) rep.acked = new Set();
   for (const t of rep.tail)
     if (
@@ -3225,14 +3341,14 @@ function learn(w: World, rep: Replica): void {
 
 /**
  * One D5′ decision, one ENVELOPE per call (D-e), in version order (D9). The procedure runs the
- * ruled `admits` over the replica's compacted fold (the REAL `RegisterStore.covers`); the oracle
+ * specified `admits` over the replica's compacted fold (the REAL `RegisterStore.covers`); the oracle
  * reads only its own records. Stages, each a crash point: 1 dequeue, 2 outbox (wire), 3 local
  * ingest, 4 classification. The record persists at the end of the driver step (atomic); n19
  * persists after every stage.
  */
 function replayStep(w: World, rep: Replica, crashAt?: number): void {
   replayOne(w, rep, crashAt);
-  declare(w, rep); // the replay may have finished (R16-5)
+  declare(w, rep); // the replay may have finished
 }
 function replayOne(w: World, rep: Replica, crashAt?: number): void {
   const rb = rep.rebase;
@@ -3265,8 +3381,8 @@ function replayOne(w: World, rep: Replica, crashAt?: number): void {
         );
   // S3: the REAL client pre-check (the session's `uncoveredCites` over the maintained store)
   const covered = clientCovered(st, ctx, env, modeOf(w));
-  // reach counters: a cite held ONLY by the frozen extent (F-2a); a pre-cut cite of a dropped dot
-  // whose origin wrote again at the path in this generation (F-7)
+  // reach counters: a cite held ONLY by the frozen extent; a pre-cut cite of a dropped dot
+  // whose origin wrote again at the path in this generation
   const g = genOf(w, rep.instance);
   for (const op of env.ops) {
     for (const c of op.cites ?? []) {
@@ -3287,7 +3403,21 @@ function replayOne(w: World, rep: Replica, crashAt?: number): void {
       `${t.intent.id} ${gkey(env)}: procedure ${covered ? 'apply' : 'conflict'}, oracle ${verdict}; cites ${JSON.stringify(env.ops.map((o) => [o.path, o.cites]))}`,
     );
   }
-  const authorized = !t.intent.bump || w.canBump(rep.id); // OPEN-5: a revoked bump is surfaced
+  if (!covered && !w.variant.noPrecheck) {
+    // causal replay order (an oracle): the replay order extends the cite relation inside the tail — an
+    // uncovered cite never names an entry still queued behind this one in the same replay
+    const later = new Set(
+      rb.remaining.map((x) => dotKey(x.env.origin, x.env.hlc)),
+    );
+    for (const c of oUncovered(oracleView(w, rep), env))
+      if (later.has(dotKey(c.origin, c.hlc)))
+        fail(
+          w,
+          'replay-order',
+          `${rep.id} classifies ${gkey(env)} uncovered before the cited ${c.origin}@${c.hlc.p}.${c.hlc.l} replays`,
+        );
+  }
+  const authorized = !t.intent.bump || w.canBump(rep.id); // a revoked bump is surfaced
   if ((!covered && !w.variant.noPrecheck) || !authorized) {
     rep.unresolved.push({
       entry: t,
@@ -3320,7 +3450,7 @@ function replayOne(w: World, rep: Replica, crashAt?: number): void {
     });
   if (stage(2)) return;
   // stage 3: local ingest
-  admit(rep.admission, env);
+  repAdmit(w, rep, env);
   ingestApply(w, rep, env, true);
   if (stage(3)) return;
   count(w, 'applied');
@@ -3347,9 +3477,9 @@ function resolve(w: World, rep: Replica, reauthor: boolean): void {
 }
 
 /**
- * T3 (verifier-owned): every undischarged acknowledged op is retained with full identity in `store`
- * and LIVE there unless a current mark requires its suppression (R19-1), and every acknowledged cite
- * of this generation SUPPRESSES what it cites (R16-1); a dot cited in an earlier generation never
+ * T3: every undischarged acknowledged op is retained with full identity in `store`
+ * and LIVE there unless a current mark requires its suppression, and every acknowledged cite
+ * of this generation SUPPRESSES what it cites; a dot cited in an earlier generation never
  * comes back live (`T3-resurrect`; the ghost is outside A1).
  */
 function ledgerCheck(w: World, store: Store, label: string): void {
@@ -3412,7 +3542,7 @@ function cut(
       count(w, 'excessAtCut');
     }
   }
-  // n43c (audit #5): at the same point, REMOVE the newest acked (non-instance) live `set`'s register
+  // n43c: at the same point, REMOVE the newest acked (non-instance) live `set`'s register
   let gone: { path: readonly Key[]; dot: Dot } | undefined;
   if (w.variant.dropRegisterAtCut && keeps) {
     for (const r of w.relay.c.checkpoint()) {
@@ -3490,9 +3620,9 @@ function cut(
     const before = pcanon(materializeRegs(src, cfg));
     const after = pcanon(materializeRegs(seed, cfg));
     if (before !== after) {
-      // F-8: under `preserve`, concurrent live tombstones of a set-free register render as a conflict
-      // VALUE; a departure the ruled multi-live clause repairs exactly is classed `T1-preserve` (n28).
-      // Any other departure under a SYNTHESIZING fold is the declared residual (§14): reported only.
+      // Under `preserve`, concurrent live tombstones of a set-free register render as a conflict
+      // VALUE; a departure the specified multi-live clause repairs exactly is classed `T1-preserve` (n28).
+      // Any other departure under a SYNTHESIZING fold is the declared residual: reported only.
       const residual = RESIDUAL_CFGS.includes(cfg);
       const f8 =
         keeps &&
@@ -3557,7 +3687,7 @@ function cut(
   };
   w.gens.push(gen);
   const entry: JournalEntry = { kind: 'cut', gen };
-  // R20-1: retention over the captured source right before any discharge (a loss after the last check)
+  // Retention over the captured source right before any discharge (a loss after the last check)
   if (!w.variant.r7Ledger) {
     const lost = lMissing(w.ledger, pre);
     if (lost.length)
@@ -3568,14 +3698,14 @@ function cut(
       );
   }
   // a reaper cut drops exactly what D-a′ drops from the relay's store — never a hidden, absent or
-  // altered acked effect (R19-1, R20-1)
+  // altered acked effect
   for (const m of lCut(w.ledger, pre, !keeps, w.variant.r7Ledger))
     fail(w, 'ledger-discharge', `${instance} (${reason}): ${m}`);
   const h = hid;
   if (h) {
     const at = seed.find((r) => pathKey(r.path) === pathKey(h.path));
     if (!at?.siblings.some((x) => dotEq(x, h.dot))) count(w, 'excessSeedOmits'); // n43b: the loss being caught — the seed omits the hidden value
-    // astra's case: D-a′ DROPS the register (the r7 ledger discharged it silently); a KEPT register
+    // the discriminating case: D-a′ DROPS the register (the r7 ledger discharged it silently); a KEPT register
     // loses the sibling from the seed and the r7 retention check already named it after the cut
     count(w, oKept(src).has(oPathKey(h.path)) ? 'excessKept' : 'excessDropped');
   }
@@ -3598,7 +3728,7 @@ function cut(
         path: r.path,
         dot: { origin: s.origin, hlc: s.hlc },
       });
-  w.declared.clear(); // the relay resets every declaration (R16-5)
+  w.declared.clear(); // the relay resets every declaration
   for (const rep of w.replicas.values()) {
     rep.pressed = false; // a new generation starts with nobody pressed
     postWelcome(w, rep, seed); // the cut's own welcome carries the immutable seed
@@ -3608,7 +3738,7 @@ function cut(
 }
 
 /**
- * D-c consensus as a READY STATE, R16-5: readiness is CLIENT-DECLARED. A client's honest value is
+ * D-c consensus as a READY STATE: readiness is CLIENT-DECLARED. A client's honest value is
  * pressed ∧ connected ∧ no replay running ∧ every own outbox envelope KNOWN admitted (its `acked`);
  * it re-sends `compact { ready }` (with its instance) whenever that value changes — press/unpress,
  * outbox fills/empties, a Conflict classified, an installation, a restart. The relay's predicate
@@ -3728,6 +3858,24 @@ function observe(w: World): void {
         'converge',
         `${r.id} on ${r.instance} materializes ${mu}, its generation's op set gives ${mr}`,
       );
+    // below-max delivery (an oracle): a relay delivery the replica refused below its origin's maximum is either
+    // held by now, fenced with its generation, or a snapshot is owed that will repair the view
+    const gaps = w.gapLost.get(r.id) as Map<string, number>;
+    for (const [g, q] of [...gaps]) {
+      if (
+        !g.startsWith(`${r.instance}:`) ||
+        r.admission.admitted.has(g.slice(r.instance.length + 1))
+      ) {
+        gaps.delete(g);
+        continue;
+      }
+      if (r.installed && r.rehydrateOwed === undefined)
+        fail(
+          w,
+          'gap',
+          `${r.id} lost relay delivery ${g} (seq ${q}); no snapshot owed`,
+        );
+    }
     // a refused envelope may sit in an outbox only between a crash and the next resend (D-b″)
     for (const t of r.tail)
       if (
@@ -3740,7 +3888,7 @@ function observe(w: World): void {
           'D6-drop',
           `${r.id} still holds refused ${gkey(t.env)} in its outbox`,
         );
-    // R16-5: an honest client's declaration is its current ready value (every change was re-sent)
+    // An honest client's declaration is its current ready value (every change was re-sent)
     if (r.connected && !(w.variant.dishonestReady && r.id === 'C')) {
       const d = w.declared.get(r.id);
       if (!!d?.ready !== readyValue(w, r) || (d && d.instance !== r.instance))
@@ -3750,17 +3898,17 @@ function observe(w: World): void {
           `${r.id} declared ${JSON.stringify(d)}, its ready value is ${readyValue(w, r)}`,
         );
     }
-    // R16-2 D6-visible: once no rehydration is owed for it, no OWN refused envelope is in the
+    // D6-visible: once no rehydration is owed for it, no OWN refused envelope is in the
     // replica's view (the op set its materialization equals, `converge`) — compared against the
     // relay's refusals of that generation, never the client's flag
     // (within a generation, like D-b″: once the relay has cut, the refusal is gone and the envelope's
-    // fate is its replay — the accepted across-cut F-11 route)
+    // fate is its replay — the accepted across-cut ghost route)
     const owed = w.owedTruth.get(r.id) as Map<string, number>;
     for (const k of r.admission.admitted) {
       const g = `${r.instance}:${k}`;
       if (!w.refused.has(g) || owed.has(g) || relay.instance !== r.instance)
         continue;
-      if (ownerOf(w, k.split('#')[0])?.id !== r.id) continue; // a third party's copy: the R16-3 finding
+      if (ownerOf(w, k.split('#')[0])?.id !== r.id) continue; // a third party's copy
       fail(
         w,
         'D6-visible',
@@ -3797,7 +3945,7 @@ function observe(w: World): void {
   }
   // admission answers are compared for dots the room HELD in this generation (seeded or admitted):
   // a refused dot can still carry a supersession mark injected by an unverified fresh write, and that
-  // mark's collection changes `covers` (F-10, inside the declared fresh-write non-coverage)
+  // mark's collection changes `covers` (inside the declared fresh-write non-coverage)
   const heldNow = new Set(
     gen.seed.flatMap((r) =>
       r.siblings.map((s) => `${s.origin}@${s.hlc.p}.${s.hlc.l}`),
@@ -3879,8 +4027,19 @@ function observe(w: World): void {
   }
 }
 
-/** R16-2 liveness: every owed rehydration has completed (called after a drain under continuous traffic). */
+/** Liveness: every owed rehydration has completed (called after a drain under continuous traffic). */
 function owedCheck(w: World): void {
+  for (const r of w.replicas.values())
+    for (const [g, q] of w.gapLost.get(r.id) as Map<string, number>)
+      if (
+        g.startsWith(`${r.instance}:`) &&
+        !r.admission.admitted.has(g.slice(r.instance.length + 1))
+      )
+        fail(
+          w,
+          'gap',
+          `${r.id} never recovered relay delivery ${g} (seq ${q})`,
+        );
   for (const [id, owed] of w.owedTruth)
     for (const [g, q] of owed)
       fail(
@@ -4031,14 +4190,14 @@ const CONTAINERS: readonly string[] = [
 
 /**
  * Classes that record an ACCEPTED residual — they never stop a run and are reported, not asserted:
- * `D6-residual` (F-11, ruled 2026-11-07), `T1-residual` (§14 T1 SCOPE: synthesizing folds) and
+ * `D6-residual` (the ghost route), `T1-residual` (T1 SCOPE: synthesizing folds) and
  * `T1-index` (r9: a positional-fold departure in a source holding INDEX-mode registers below an
  * array — outside the domain, where arrays are UNIT values; the contrast to `T1-positional`).
  */
 const FINDINGS = new Set(['D6-residual', 'T1-residual', 'T1-index']);
 /**
- * Classes the ADVERSARIAL peer channel (n42) is expected to break: honest stamping (R17-1) holds them
- * at 0 in the base. `peerRefusedRetained` (R17-2) is a COUNTER, never a class: an OUT-OF-PRODUCTION
+ * Classes the ADVERSARIAL peer channel (n42) is expected to break: honest stamping holds them
+ * at 0 in the base. `peerRefusedRetained` is a COUNTER, never a class: an OUT-OF-PRODUCTION
  * residual (no peer copies of document ops in relay rooms), reported in base and n42, never asserted.
  */
 const PEER_CHANNEL: readonly string[] = ['D6-fresh', 'stamp-discipline'];
@@ -4052,7 +4211,7 @@ function run(
   const rnd = mulberry32(seed);
   const ids = ['A', 'B', 'C'];
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)];
-  // the base runs SELECTING folds only (the theorem's domain; studio rooms configure none); the
+  // the base runs SELECTING folds only (the theorem's domain; the downstream application's rooms configure none); the
   // residual sweep runs synthesizing ones. Each replica picks its own configuration.
   const w = createWorld(ids, variant, (writer) => writer !== 'C'); // C never had bump authority
   for (const rep of w.replicas.values()) {
@@ -4124,7 +4283,7 @@ function run(
   // ─── r9: array-valued writes and the N8 container step, on a SECOND rng stream ───
   // The main stream draws exactly as before; `ra` decides only the r9 steps. INDEX-mode runs (30%)
   // also emit per-slot ops below the array paths (`diffOps` with `arrays: 'index'`: same length ⇒
-  // per-index descent) — the out-of-domain contrast; every other run is UNIT mode (studio's default).
+  // per-index descent) — the out-of-domain contrast; every other run is UNIT mode (the downstream application's default).
   const ra = mulberry32(seed + 0x51ed27);
   const pickA = <T>(xs: readonly T[]): T => xs[Math.floor(ra() * xs.length)];
   const indexRun = ra() < 0.3;
@@ -4270,8 +4429,8 @@ function run(
     count(w, 'scenarioPositional');
   };
   /**
-   * N8 (charter §22): a container `set` over a path that holds a lone descendant tombstone. The
-   * transcriber's schedule: root `{d:{}}` (a migration mints it from `d = {}`), `delete d.e`
+   * N8: a container `set` over a path that holds a lone descendant tombstone. The
+   * schedule: root `{d:{}}` (a migration mints it from `d = {}`), `delete d.e`
    * (droppable: nothing contains it), then a writer that never saw the delete sets `d = {e:1}` — no
    * expansion clear reaches d.e, its delete stays live and is now contained: the counter must
    * reclassify a DESCENDANT of the written path (class `count` compares it with the full scan).
@@ -4297,7 +4456,30 @@ function run(
     count(w, 'scenarioN8');
   };
 
+  // below-max delivery: a transport that swaps two consecutive relay-sequenced envelopes of one origin for one
+  // replica, on a THIRD rng stream (the main and r9 streams draw exactly as before)
+  const ro = mulberry32(seed + 0x0e4de2);
+  const reorderStep = (): void => {
+    const rep = reps()[Math.floor(ro() * 3)];
+    const froms = [...w.authored.keys()].filter(
+      (o) => w.owner.get(o) !== rep.id,
+    );
+    if (!froms.length) return;
+    const from = froms[Math.floor(ro() * froms.length)];
+    const key = `${from}>${rep.id}`;
+    const i = cursor.get(key) ?? 0;
+    const queue = w.authored.get(from) as OpEnvelope[];
+    const [a, b] = [queue[i], queue[i + 1]];
+    const sequenced = (e?: OpEnvelope): boolean =>
+      !!e && e.instance === rep.instance && w.seqOf.has(gkey(e));
+    if (!sequenced(a) || !sequenced(b)) return;
+    toReplica(w, b, rep);
+    toReplica(w, a, rep);
+    cursor.set(key, i + 2);
+    count(w, 'reorders');
+  };
   for (let step = 0; step < steps; step++) {
+    if (variant.reorder && ro() < 0.15) reorderStep();
     if (!variant.noArrays) {
       const arrays = ra() < 0.15;
       if (arrays) arrayStep();
@@ -4342,7 +4524,7 @@ function run(
         ghostVersion > ghostEntry && ghostStale < ghostEntry - 1 && rnd() < 0.3;
       w.clock += 1;
       const v = stale ? ++ghostStale : ++ghostVersion;
-      const hlc = stale ? { p: 1 + ghostStale, l: 0 } : { p: w.clock, l: 0 };
+      const hlc = stale ? { p: 1 + ghostStale, l: 0 } : stampAt(w.clock);
       const env: OpEnvelope = {
         proto: MESH_PROTO_VERSION,
         instance: w.relay.instance,
@@ -4382,9 +4564,10 @@ function run(
         else toReplica(w, dup, to);
       }
     } else if (r < 0.47) {
-      // a reconnect: one replica resends its whole outbox to the relay, in order
+      // a reconnect: one replica resends its whole outbox to the relay, in order; after a restart
+      // only once its welcome installed
       const rep = pick(reps());
-      for (const t of [...rep.tail]) toRelay(w, t.env);
+      if (rep.installed) for (const t of [...rep.tail]) toRelay(w, t.env);
     } else if (r < 0.57) {
       const busy = reps().filter((x) => x.rebase);
       if (busy.length) replayStep(w, pick(busy));
@@ -4440,7 +4623,7 @@ function run(
           t.instance === w.relay.instance &&
           !w.relay.admission.admitted.has(keyOfEnv(t.env)),
       );
-      if (open.length && k < 0.25) {
+      if (open.length && k < 0.25 && rep.installed) {
         const ans = toRelay(w, open[0].env);
         if (ans === 'unknown-citation' || ans === 'epoch-bump') {
           count(w, 'crashAfterRefusal');
@@ -4458,7 +4641,7 @@ function run(
       else reload(w, rep);
       if (rnd() < 0.3) reloadRelayStores(w);
     } else if (r < 0.85) {
-      reload(w, pick(reps()), true); // a reboot: a NEW origin, the old origin's outbox resent
+      reload(w, pick(reps()), true); // a reboot: the same origin, nothing sent before its welcome
     } else if (r < 0.875) {
       const rep = pick(reps());
       rep.connected = !rep.connected; // a member leaves or (re)joins, not ready (P-5)
@@ -4473,7 +4656,8 @@ function run(
           .concat(reps().slice(0, 0)),
       );
       if (rep?.connected) {
-        for (const t of [...rep.tail]) toRelay(w, t.env);
+        if (rep.installed) for (const t of [...rep.tail]) toRelay(w, t.env); // C7
+
         rep.pressed = true;
         declare(w, rep);
         count(w, 'presses');
@@ -4486,7 +4670,7 @@ function run(
     } else if (r < 0.935 || variant.noScenarios) {
       snapshots.push(w.relay.c.checkpoint());
     } else if (r < 0.95) {
-      // F-2a shape: O writes p, X sees it and holds a write citing it; a cut seeds p with O's dot;
+      // Shape: O writes p, X sees it and holds a write citing it; a cut seeds p with O's dot;
       // Y supersedes it, O settles past it, the relay collects; X learns later
       const [o, x, y] = shuffled(ids);
       const p = pick(PATHS) as Key[];
@@ -4504,7 +4688,7 @@ function run(
         count(w, 'scenarioF2a');
       }
     } else if (r < 0.962) {
-      // F-4 shape: an owner bumps p, C (no authority) sees it and holds a carry; the owner rewrites p
+      // Carry shape: an owner bumps p, C (no authority) sees it and holds a carry; the owner rewrites p
       // at a non-carrying epoch 0; a cut keeps only the newer sibling and the baseline
       const o = pick(['A', 'B']);
       const p = pick(PATHS) as Key[];
@@ -4528,7 +4712,7 @@ function run(
         count(w, 'scenarioF4');
       }
     } else if (r < 0.975) {
-      // F-7 shape: O1 seen by X; Y supersedes it before the cut; X holds a write citing O1; after the
+      // Shape: O1 seen by X; Y supersedes it before the cut; X holds a write citing O1; after the
       // cut O writes p again and Y supersedes that; X learns later
       const [o, x, y] = shuffled(ids);
       const p = pick(PATHS) as Key[];
@@ -4610,8 +4794,8 @@ function run(
       return w;
     }
   }
-  // R16-2 liveness DRAIN under continuous traffic: each round a fresh write by a replica that owes
-  // nothing reaches everyone; in round 0 it OVERTAKES the queued welcomes (astra's race: a rehydrate
+  // Liveness DRAIN under continuous traffic: each round a fresh write by a replica that owes
+  // nothing reaches everyone; in round 0 it OVERTAKES the queued welcomes (the overtaking race: a rehydrate
   // older than traffic is rejected), afterwards one relay socket orders them (FIFO: queued welcomes first)
   const traffic = (): void => {
     const free = reps().filter(
@@ -4648,6 +4832,7 @@ type Sweep = {
 };
 const sweeps = new Map<string, Sweep>();
 const REACH = [
+  'freshRefusedResidual',
   'reachF2a',
   'reachF4',
   'reachF7',
@@ -4743,11 +4928,14 @@ const ALL = [
   'peer-retain',
   'wire',
   'count',
+  'admitLocal',
+  'gap',
+  'replay-order',
 ];
 
-describe('generation cut: properties (r9: positional arrays in the T1 domain, the NO-PERSIST replica as default; r8 §19 ledger liveness; §17 honest stamping on top of §16, §14, D-a′/D-b′ and D-a..D-f)', () => {
+describe('generation cut: properties (r9: positional arrays in the T1 domain, the NO-PERSIST replica as default; r8 ledger liveness; honest stamping on top of D-a′/D-b′ and D-a..D-f)', () => {
   const s = (): Sweep => sweep('base', {}, SEEDS, STEPS);
-  it('T1 STRUCTURAL (verifier-owned, D-a′) + differential under every SELECTING fold (default, custom selecting) with presence-preserving equality', () => {
+  it('T1 STRUCTURAL (D-a′) + differential under every SELECTING fold (default, custom selecting) with presence-preserving equality', () => {
     // scope: the seed vs its source at every reaper/consensus cut; migration/rollback = supplied value,
     // default-fold differential only. Synthesizing folds are the declared residual (next property).
     clean(s(), 'T1', 'T1-diff');
@@ -4755,8 +4943,8 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
       1000,
     );
   }, 300_000);
-  it('T1-POSITIONAL (r9, charter §19 R19-3 — PROVEN): the REAL positional fold is PATH-CLOSED (L1: every key/index of its output is held by a live sibling value) and never covers a tombstone D-a′ drops (L2); materialization under it is identical before/after every reaper/consensus cut (asserted, unit-mode arrays); INDEX-mode registers below arrays are the reported contrast', () => {
-    // scope: array-valued registers written as units (studio's `arrays: 'unit'`) with `prev` as the
+  it('T1-POSITIONAL (r9, PROVEN): the REAL positional fold is PATH-CLOSED (L1: every key/index of its output is held by a live sibling value) and never covers a tombstone D-a′ drops (L2); materialization under it is identical before/after every reaper/consensus cut (asserted, unit-mode arrays); INDEX-mode registers below arrays are the reported contrast', () => {
+    // scope: array-valued registers written as units (the downstream application's `arrays: 'unit'`) with `prev` as the
     // sync layer carries it, under the explicit `positional` policy AND the no-policy default
     // (`noPolicyFold`, whose departures are `T1-diff`); index-mode sources are `T1-index` (reported)
     clean(s(), 'T1-positional', 'positional-closure', 'T1-diff', 'T1');
@@ -4765,7 +4953,7 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
     expect(N(s(), 'posSynth')).toBeGreaterThan(0);
     expect(N(s(), 'cutsUnitArrays')).toBeGreaterThan(0);
   }, 300_000);
-  it('T1 RESIDUAL (§14, declared, REPORTED not asserted): synthesizing folds (`preserve`, clear→delete) may un-mask at a cut; replicas running them keep every other property', () => {
+  it('T1 RESIDUAL (declared, REPORTED not asserted): synthesizing folds (`preserve`, clear→delete) may un-mask at a cut; replicas running them keep every other property', () => {
     const r = sweep('residual', { residual: true }, 300, STEPS);
     clean(r, ...ALL); // every asserted class, incl. T1 structural and the selecting differential
     neuterLog['T1-residual (base, 600 seeds)'] =
@@ -4773,12 +4961,23 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
     neuterLog['T1-residual (residual replicas, 300 seeds)'] =
       `${r.failing.get('T1-residual') ?? 0} seeds, ${N(r, 'v:T1-residual')} cuts`;
   }, 300_000);
-  it('D-a′ (F-8, F-12 ruled): `preserve` sees no departure (T1-preserve empty, every class empty); both new clauses decide registers at random', () => {
+  it('D-a′: `preserve` sees no departure (T1-preserve empty, every class empty); both new clauses decide registers at random', () => {
     clean(s(), ...ALL); // T1-preserve empty, and every other class with it
     neuterLog['d-a′ reach'] =
       `keptMultiLive ${N(s(), 'keptMultiLive')} (${N(s(), 'seeds:keptMultiLive')} seeds), droppedClearMasked ${N(s(), 'droppedClearMasked')} (${N(s(), 'seeds:droppedClearMasked')} seeds)`;
-    expect(N(s(), 'seeds:keptMultiLive')).toBeGreaterThanOrEqual(5); // natural rate (r4 13, r5 8 seeds); pinned F-8
+    expect(N(s(), 'seeds:keptMultiLive')).toBeGreaterThanOrEqual(5); // natural rate (r4 13, r5 8 seeds); pinned
     expect(N(s(), 'seeds:droppedClearMasked')).toBeGreaterThanOrEqual(20);
+  }, 300_000);
+  it('causal replay order: the replay order extends the cite relation inside the tail; every replica admission decision is the real admitLocal', () => {
+    clean(s(), 'replay-order', 'admitLocal', 'gap');
+    neuterLog['reach:replayCrossCites'] = String(N(s(), 'replayCrossCites'));
+  }, 300_000);
+  it('below-max delivery: a transport that delivers one origin out of order costs a snapshot, never an envelope; every class stays clean', () => {
+    const r = sweep('reorder', { reorder: true }, 300, STEPS);
+    clean(r, ...ALL);
+    expect(N(r, 'reorders')).toBeGreaterThan(100);
+    expect(N(r, 'gapDeliveries')).toBeGreaterThan(50);
+    expect(N(r, 'gapResync')).toBe(N(r, 'gapDeliveries'));
   }, 300_000);
   it('T2a: every replay pre-check equals the D-f oracle, both directions (the final outcome may still be a Conflict by authority or relay refusal)', () => {
     clean(s(), 'T2a', 'T2a-gc', 'precut');
@@ -4790,7 +4989,7 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
     clean(s(), 'T2b');
     expect(N(s(), 'seeds:reachF4')).toBeGreaterThanOrEqual(20);
   }, 300_000);
-  it('T2c fence + D-d welcomes (§14): no other-generation ingest; stale and older-than-traffic welcomes ignored; welcome content = the cut record; every envelope wire-valid; replicas equal their generation op set', () => {
+  it('T2c fence + D-d welcomes: no other-generation ingest; stale and older-than-traffic welcomes ignored; welcome content = the cut record; every envelope wire-valid; replicas equal their generation op set', () => {
     clean(
       s(),
       'T2c',
@@ -4800,13 +4999,13 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
       'peer-retain',
       'wire',
     );
-    expect(N(s(), 'echoDeduplicated')).toBeGreaterThan(100); // R16-3: deduplicated echoes advance seq
+    expect(N(s(), 'echoDeduplicated')).toBeGreaterThan(100); // deduplicated echoes advance seq
     expect(N(s(), 'peerReingested')).toBeGreaterThan(20); // and peer copies survive snapshot installs
     expect(N(s(), 'welcomeOlderThanTraffic')).toBeGreaterThan(5);
     expect(N(s(), 'seeds:welcomeStale')).toBeGreaterThan(100);
     expect(N(s(), 'installSame')).toBeGreaterThan(100);
   }, 300_000);
-  it('D6′ (D-b, D-b″, R17-1): per-cite engine coverage; HONEST STAMPING — no fresh write cites peer-only evidence and none is ever refused (D6-fresh, asserted 0); every relay refusal is justified and lands in Conflict; the tripwire misses nothing (the refusal machinery at random: n42)', () => {
+  it('D6′ (D-b, D-b″): per-cite engine coverage; HONEST STAMPING — no fresh write cites peer-only evidence and none is ever refused (D6-fresh, asserted 0); every relay refusal is justified and lands in Conflict; the tripwire misses nothing (the refusal machinery at random: n42)', () => {
     clean(
       s(),
       'D6-engine',
@@ -4818,25 +5017,29 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
       'stamp-discipline',
       'tripwire',
     );
-    expect(N(s(), 'freshRefused')).toBe(0); // R17-1: unreachable, 0 in 600 seeds
-    // R16-6: ONE gate for every envelope — fresh, re-authored and replayed writes all pass through it
+    expect(N(s(), 'freshRefused')).toBe(0); // unreachable, 0 in 600 seeds
+    // ONE gate for every envelope — fresh, re-authored and replayed writes all pass through it
     expect(N(s(), 'gate:fresh')).toBeGreaterThan(5000);
     expect(N(s(), 'gate:reauthor')).toBeGreaterThan(50);
     expect(N(s(), 'gate:replay')).toBeGreaterThan(1000);
     expect(N(s(), 'peerCopies')).toBeGreaterThan(1000); // replicas still FOLD peer copies, never cite them
-    // the accepted F-11 residual (RULED 2026-11-07; REPORTED, never asserted — see FINDINGS) has two
-    // routes: a LOST refusal reply, which the ruled driver never loses (`ignoreDrop` is a variant;
+    // the accepted ghost-route residual (REPORTED, never asserted — see FINDINGS) has two
+    // routes: a LOST refusal reply, which the specified driver never loses (`ignoreDrop` is a variant;
     // carried by its pin), and the ghost's stale-stamped hole filler admitted after a cut (an A1
     // violator: one origin's stamps ran backwards), which the base sweep reaches once budget cuts
-    // are frequent (D11 counts lone clears, 2026-11-08). Either way the author lands a Conflict.
-    expect(N(s(), 'freshRefusedResidual')).toBe(
+    // are frequent (D11 counts lone clears). Either way the author lands a Conflict.
+    // per seed: `failing` counts seeds, so the identity counts seeds too
+    expect(N(s(), 'seeds:freshRefusedResidual')).toBe(
       s().failing.get('D6-residual') ?? 0,
+    );
+    expect(N(s(), 'freshRefusedResidual')).toBeGreaterThanOrEqual(
+      N(s(), 'seeds:freshRefusedResidual'),
     );
     expect(N(s(), 'reauthorAdmitted')).toBeGreaterThan(20);
     neuterLog['D6-fresh (base, 600 seeds)'] =
-      `${s().failing.get('D6-fresh') ?? 0} seeds; D6-residual (F-11 ghost route, reported) ${s().failing.get('D6-residual') ?? 0} seeds / ${N(s(), 'freshRefusedResidual')} refusals; relay refusals of any kind ${N(s(), 'relayRefusals')}; peerRefusedRetained ${N(s(), 'peerRefusedRetained')} (R17-2 out-of-production residual, reported)`;
+      `${s().failing.get('D6-fresh') ?? 0} seeds; D6-residual (the ghost route, reported) ${s().failing.get('D6-residual') ?? 0} seeds / ${N(s(), 'freshRefusedResidual')} refusals; relay refusals of any kind ${N(s(), 'relayRefusals')}; peerRefusedRetained ${N(s(), 'peerRefusedRetained')} (an out-of-production residual, reported)`;
   }, 300_000);
-  it('T3: verifier-owned ledger of acknowledged EFFECTS (live, before/after every cut, every recovery); never twice at the relay; one application invocation per intent per fold lifetime; never lost across crash points and reboots', () => {
+  it('T3: ledger of acknowledged EFFECTS (live, before/after every cut, every recovery); never twice at the relay; one application invocation per intent per fold lifetime; never lost across crash points and reboots', () => {
     clean(
       s(),
       'T3',
@@ -4869,7 +5072,7 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
   it('compaction within each generation: U/C twins unobservable (materialization, stamps, maxEpoch, admission answers)', () => {
     clean(s(), 'compaction');
   }, 300_000);
-  it('r9 REPLICA VARIANTS (charter §24): the base runs the NO-PERSIST replica (no registers, no seq knowledge; a restart re-applies its pending writes, asks for a snapshot without seq and resends its outbox first); the OLD persisting replica, 600 seeds, keeps every asserted class empty too; `T3-recrash` (R26-1, r9.1) asserted in both', () => {
+  it('r9 REPLICA VARIANTS: the base runs the NO-PERSIST replica (no registers, no seq knowledge, no admission evidence; a restart continues its origin, re-applies its pending writes, asks for a snapshot without seq and sends nothing before that welcome installs); the OLD persisting replica, 600 seeds, keeps every asserted class empty too; `T3-recrash` asserted in both', () => {
     const p = sweep(
       'persisting replica',
       { persistRegisters: true },
@@ -4890,7 +5093,7 @@ describe('generation cut: properties (r9: positional arrays in the T1 domain, th
 describe('generation cut: teeth (each neuter observable at random)', () => {
   const T = 150;
   const look = (cls: string) => (c: string) => c === cls;
-  // r7 (R17-1): honest stamping leaves NO relay refusal at random (0 in 600 base seeds), so every
+  // r7: honest stamping leaves NO relay refusal at random (0 in 600 base seeds), so every
   // neuter of the refusal path (n23, n25, n30, n37) and n40 (whose early cite names a peer-held dot)
   // rides the ADVERSARIAL channel `citePeer` (n42); alone each is 0/600 — stated in the log
   const teeth: [string, Variant, string, ((c: string) => boolean)?][] = [
@@ -4908,7 +5111,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
     ],
     ['n5′ seed keeps covered siblings', { keepCovered: true }, 'T1'],
     [
-      'n6′ seed drops set-free registers over a live descendant (the seed departs from D-a′; the semantic cost is citability, pinned F-6)',
+      'n6′ seed drops set-free registers over a live descendant (the seed departs from D-a′; the semantic cost is citability, pinned)',
       { noDescendantRule: true },
       'T1',
     ],
@@ -4988,7 +5191,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       'converge',
       look('converge'),
     ],
-    // n27 (the relay forgets refusals, D-b′ off) is PINNED (D-b′ RULED pin): 2/600 before the r5 driver
+    // n27 (the relay forgets refusals, D-b′ off) is PINNED (the D-b′ pin): 2/600 before the r5 driver
     // change, 0/600 after (the wire-valid multi-op filter shifted the RNG) — it needs a network
     // duplicate of a refused envelope redelivered AFTER the relay acquired the missing evidence
     [
@@ -5011,7 +5214,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
     ],
     // n33 (the client record omits the generation record fields) is PINNED: 0/1200 at random — it needs
     // a reload mid-replay, a replay step BEFORE the requested welcome re-installs the fields, and a cite
-    // answered only by the extent (F-2a) or wrongly by a newer same-origin sibling (F-7)
+    // answered only by the extent or wrongly by a newer same-origin sibling
     [
       'n34 a same-generation snapshot older than ingested traffic is installed',
       { acceptOlderSnapshot: true },
@@ -5048,7 +5251,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       'D6-live',
       look('D6-live'),
     ],
-    // n38 (a deduplicated relay echo teaches no seq — r5 order) is PINNED (R16-3 Q4 pin): 2/600 at
+    // n38 (a deduplicated relay echo teaches no seq — r5 order) is PINNED (the Q4 pin): 2/600 at
     // random before the per-commit budget shifted the RNG, 0/600 after — it needs a peer copy, its
     // deduplicated echo, AND a same-generation snapshot queued in between delivered with no later
     // relay-sequenced ingress to that replica
@@ -5059,7 +5262,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       look('peer-retain'),
     ],
     [
-      'n41 the ready flag is not re-sent when the outbox fills (astra: press, write, the census completes)',
+      'n41 the ready flag is not re-sent when the outbox fills (press, write, the census completes)',
       { silentFill: true },
       'consensus',
       look('consensus'),
@@ -5095,7 +5298,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       look('ledger-discharge'),
     ],
     [
-      'n45 the pre-R26-1 trim: exact membership per (origin, instance, version) — a replay receipted under its own instance escapes it after a crash and a second cut',
+      'n45 the pre-receipt-union trim: exact membership per (origin, instance, version) — a replay receipted under its own instance escapes it after a crash and a second cut',
       { trimPerInstance: true },
       'T3-recrash',
       look('T3-recrash'),
@@ -5121,7 +5324,25 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
         `${x.failing.get(cls) ?? 0}/${seeds}: ${observed(x, cls)}`;
     }, 120_000);
   }
-  it('n9: the ruled relay tripwire catches EVERY uncovered replayed cite (per cite)', () => {
+  it('below-max delivery neuter: a below-max relay delivery dropped silently (no snapshot owed) loses the envelope for good ⇒ `gap`', () => {
+    const r = sweep(
+      'gapDrops',
+      { reorder: true, gapDrops: true },
+      300,
+      STEPS,
+      () => false,
+    );
+    neuterLog['below-max delivery dropped silently'] = observed(r, 'gap');
+  }, 300_000);
+  it('record without admission evidence: the client record holds none; a rebooted replica takes it from its welcome and, under one origin with nothing sent before that welcome, stamps no uncovered cite (`D6-engine` clean over the base seeds, reboots reached)', () => {
+    const r = sweep('base', {}, SEEDS, STEPS);
+    clean(r, 'D6-engine');
+    expect(N(r, 'seeds:reboots')).toBeGreaterThan(100);
+    expect(N(r, 'restartsNoRegisters')).toBeGreaterThan(1000);
+    neuterLog['record without admission evidence'] =
+      `record (no admission evidence): reboots in ${N(r, 'seeds:reboots')}/${SEEDS} seeds, D6-engine ${r.failing.get('D6-engine') ?? 0}`;
+  }, 300_000);
+  it('n9: the specified relay tripwire catches EVERY uncovered replayed cite (per cite)', () => {
     const x = sweep(
       'n9 no pre-check',
       { noPrecheck: true },
@@ -5135,7 +5356,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
     neuterLog['n9 tripwire'] =
       `caught ${N(x, 'tripwireCaught')} missed ${N(x, 'tripwireMiss')}`;
   }, 120_000);
-  it("n39 (R16-5): a DISHONEST ready (C declares ready with a tail) ⇒ consensus cuts fire anyway, C's tail replays under D5′ and its conflicts are COUNTED; convergence, T1, T2, T3 and every other class stay intact", () => {
+  it("n39: a DISHONEST ready (C declares ready with a tail) ⇒ consensus cuts fire anyway, C's tail replays under D5′ and its conflicts are COUNTED; convergence, T1, T2, T3 and every other class stay intact", () => {
     const x = sweep(
       'n39 dishonest ready',
       { dishonestReady: true },
@@ -5148,7 +5369,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       `consensus ${x.failing.get('consensus') ?? 0}/300 seeds (leaked intents ${N(x, 'censusLeaked')}: conflicts ${N(x, 'censusLeak:conflicts')}, replayed and admitted otherwise); ${observed(x, 'consensus')}`;
     expect(N(x, 'censusLeaked')).toBeGreaterThan(0);
   }, 120_000);
-  it('n42 (R17-1): fresh writes cite PEER-HELD dots (r6 stamping) ⇒ D6-fresh fails at random; every such refusal is REPLIED, lands in Conflict and is rehydrated (also across crashes); convergence, T1, T2, T3 and every other class stay intact — the adversarial channel degrades to conflicts, never divergence', () => {
+  it('n42: fresh writes cite PEER-HELD dots (r6 stamping) ⇒ D6-fresh fails at random; every such refusal is REPLIED, lands in Conflict and is rehydrated (also across crashes); convergence, T1, T2, T3 and every other class stay intact — the adversarial channel degrades to conflicts, never divergence', () => {
     const x = sweep(
       'n42 cite peer-held dots',
       { citePeer: true },
@@ -5159,20 +5380,20 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
     clean(x, ...ALL.filter((c) => !PEER_CHANNEL.includes(c)));
     // D6-residual is REPORTED (FINDINGS): the ghost route reaches it here as in base
     observed(x, 'stamp-discipline');
-    // the refusal machinery (D-b, D-b″, R16-2) at random lives here since R17-1 (r6 asserted it in base)
+    // the refusal machinery (D-b, D-b″) at random lives here since honest stamping (r6 asserted it in base)
     expect(N(x, 'refusalConflicts')).toBe(
       N(x, 'refusalReplies') - N(x, 'refusalDuplicates'),
     );
     expect(N(x, 'seeds:refusalConflicts')).toBeGreaterThan(50);
     expect(N(x, 'seeds:crashAfterRefusal')).toBeGreaterThan(20); // D-b″ crash point reached
     expect(N(x, 'seeds:refusalRelearned')).toBeGreaterThan(20); // and the refusal re-learned on resend
-    expect(N(x, 'rehydrateRetries')).toBeGreaterThan(5); // R16-2: rejected rehydrates were re-requested
+    expect(N(x, 'rehydrateRetries')).toBeGreaterThan(5); // rejected rehydrates were re-requested
     expect(N(x, 'rehydrateCompleted')).toBeGreaterThan(100);
     expect(N(x, 'gateRefused:fresh')).toBeLessThan(N(x, 'gate:fresh') / 10);
     neuterLog['n42 cite peer-held dots'] =
       `D6-fresh ${x.failing.get('D6-fresh') ?? 0}/${SEEDS} seeds (${N(x, 'freshRefused')} fresh refusals, every one a Conflict: replies ${N(x, 'refusalReplies')} = conflicts ${N(x, 'refusalConflicts')} + duplicates ${N(x, 'refusalDuplicates')}); peerRefusedRetained ${N(x, 'peerRefusedRetained')} (R17-2, reported); ${observed(x, 'D6-fresh')}`;
   }, 300_000);
-  it('n43b under the r7 ledger (R19-1 off): the hidden effect is discharged as `dropped` and the seed omits it — what every other class sees at random (astra audit #4 Q3: the gap, reported)', () => {
+  it('n43b under the r7 ledger (the liveness check off): the hidden effect is discharged as `dropped` and the seed omits it — what every other class sees at random (the Q3 gap, reported)', () => {
     const on = sweep(
       'n43b excess watermark just before a reaper/consensus cut, after the last check — the cut must not discharge the hidden effect',
       { excessWatermarkAtCut: true },
@@ -5201,12 +5422,12 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       )
         silent += 1;
     }
-    expect(failing['ledger-discharge'] ?? 0).toBe(0); // R19-1 off: never named as a discharge
+    expect(failing['ledger-discharge'] ?? 0).toBe(0); // off: never named as a discharge
     expect(silent).toBeGreaterThan(0);
     neuterLog['n43b r7 ledger'] =
-      `R19-1 on: hidden at ${N(on, 'excessAtCut')} cuts (dropped register ${N(on, 'excessDropped')}, kept ${N(on, 'excessKept')}), seed omits ${N(on, 'excessSeedOmits')}; R19-1 off: ${dropped}/${T} seeds hid a dropped register, ${silent} of them fail NO class; classes failing ${JSON.stringify(failing)}`;
+      `the liveness check on: hidden at ${N(on, 'excessAtCut')} cuts (dropped register ${N(on, 'excessDropped')}, kept ${N(on, 'excessKept')}), seed omits ${N(on, 'excessSeedOmits')}; the liveness check off: ${dropped}/${T} seeds hid a dropped register, ${silent} of them fail NO class; classes failing ${JSON.stringify(failing)}`;
   }, 120_000);
-  it('n43c (R20-1, astra audit #5): the removed register is named on the cut SOURCE (`ledger`) and its records are refused discharge (`ledger-discharge`); the seed omits every removed value; under the r7 ledger nothing names the discharge', () => {
+  it('n43c: the removed register is named on the cut SOURCE (`ledger`) and its records are refused discharge (`ledger-discharge`); the seed omits every removed value; under the r7 ledger nothing names the discharge', () => {
     const on = sweep(
       'n43c register removed just before a reaper/consensus cut, after the last check (both twins; admission, receipts, ledger kept) — the cut must not discharge the lost effect',
       { dropRegisterAtCut: true },
@@ -5228,9 +5449,9 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
       hit += 1;
       if (![...w.violations.keys()].some((c) => !FINDINGS.has(c))) silent += 1;
     }
-    expect(failing['ledger-discharge'] ?? 0).toBe(0); // R20-1 off: never named as a discharge
+    expect(failing['ledger-discharge'] ?? 0).toBe(0); // off: never named as a discharge
     neuterLog['n43c'] =
-      `R20-1 on: ledger ${on.failing.get('ledger') ?? 0}/${T}, ledger-discharge ${on.failing.get('ledger-discharge') ?? 0}/${T}; removed at ${N(on, 'dropAtCut')} cuts, seed omits ${N(on, 'dropSeedOmits')}; r7 ledger: ${hit}/${T} seeds removed a register, ${silent} of them fail NO class; classes failing ${JSON.stringify(failing)}`;
+      `the retention check on: ledger ${on.failing.get('ledger') ?? 0}/${T}, ledger-discharge ${on.failing.get('ledger-discharge') ?? 0}/${T}; removed at ${N(on, 'dropAtCut')} cuts, seed omits ${N(on, 'dropSeedOmits')}; r7 ledger: ${hit}/${T} seeds removed a register, ${silent} of them fail NO class; classes failing ${JSON.stringify(failing)}`;
   }, 120_000);
   it('n44 (r9): under a non-path-closed array merge L1 fails at random (600 seeds, never stopping); the materialization departure it enables needs a dropped index-mode delete inside the invented key — PINNED (oracle unit test "n44 shape"), reported here', () => {
     // reason: a T1 departure needs two live array sets whose `prev` holds a key at a slot neither
@@ -5254,7 +5475,7 @@ describe('generation cut: teeth (each neuter observable at random)', () => {
   it('report', { timeout: 300_000 }, () => {
     const before = sweep('r4-no-scenarios', { noScenarios: true }, 200, STEPS);
     neuterLog['reach-without-scenarios'] =
-      `F-2a ${N(before, 'seeds:reachF2a')} F-4 ${N(before, 'seeds:reachF4')} F-7 ${N(before, 'seeds:reachF7')} refusals ${N(before, 'seeds:refusalConflicts')} (of 200 seeds)`;
+      `a cite held only by the frozen extent ${N(before, 'seeds:reachF2a')}, a replay admitted on a retained baseline ${N(before, 'seeds:reachF4')}, a pre-cut cite of a dropped dot ${N(before, 'seeds:reachF7')}, refusals ${N(before, 'seeds:refusalConflicts')} (of 200 seeds)`;
     const counts = Object.fromEntries(
       [...sweeps].map(([k, v]) => [
         k,
@@ -5345,8 +5566,8 @@ const outcome = (w: World, id: string): Outcome => {
   return outcomeOf(w, id);
 };
 
-describe('generation cut: pinned — authority and replay (Q1–Q4, F-4)', () => {
-  it('Q1: astra epoch carry AGREES with U (retained epoch 5); Miha epoch schedule still splits U and C (clear-only register dropped with its baseline)', () => {
+describe('generation cut: pinned — authority and replay (Q1–Q4)', () => {
+  it('Q1: the epoch carry AGREES with U (retained epoch 5); a clear-only register schedule still splits U and C (dropped with its baseline)', () => {
     const a = W({}, owner);
     for (let i = 0; i < 5; i++)
       copyTo(a, committed(a, 'A', setOp(['x'], i), { bump: true }), 'B');
@@ -5483,7 +5704,7 @@ describe('generation cut: pinned — authority and replay (Q1–Q4, F-4)', () =>
     okWorld(w);
   });
 
-  it('F-4 (D3″): a carry covered by EXTENT replays at 5 and is ADMITTED; n16 (no baselines) ⇒ the relay refuses it ⇒ Conflict', () => {
+  it('D3″: a carry covered by EXTENT replays at 5 and is ADMITTED; n16 (no baselines) ⇒ the relay refuses it ⇒ Conflict', () => {
     for (const noSeedBaselines of [false, true]) {
       const w = W({ noSeedBaselines }, owner);
       for (let i = 0; i < 5; i++)
@@ -5511,8 +5732,8 @@ describe('generation cut: pinned — authority and replay (Q1–Q4, F-4)', () =>
   });
 });
 
-describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-12, OPEN-2, domain)', () => {
-  it('F-1: a delete masking a key of an ancestor value is KEPT ⇒ T1 exact; n12 resurrects it', () => {
+describe('generation cut: pinned — the seed and T1 (D-a′, domain)', () => {
+  it('a delete masking a key of an ancestor value is KEPT ⇒ T1 exact; n12 resurrects it', () => {
     for (const dropEffectTombstones of [false, true]) {
       const w = W({ dropEffectTombstones });
       committed(w, 'A', delOp(['d', 'e', 'f']));
@@ -5531,7 +5752,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     }
   });
 
-  it('F-1 residue + F-12 RULED (D-a′): a container re-set clears the kept tombstone, settle collects it, the next cut DROPS the clear-only register; n29 (literal D-a) keeps one register per contained path that never cleans', () => {
+  it('D-a′, residue: a container re-set clears the kept tombstone, settle collects it, the next cut DROPS the clear-only register; n29 (literal D-a) keeps one register per contained path that never cleans', () => {
     const atDEF = (g: Gen): RegisterCheckpoint | undefined =>
       g.seed.find((r) => pathKey(r.path) === pathKey(['d', 'e', 'f']));
     for (const clearMasks of [false, true]) {
@@ -5580,7 +5801,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     }
   });
 
-  it("D-a (astra's static counterexample): ancestor sets {} (default winner) and {k:1} + child delete k — the winner-based rule drops it and the custom fold resurrects k; D-a′ keeps it", () => {
+  it('D-a (a static counterexample): ancestor sets {} (default winner) and {k:1} + child delete k — the winner-based rule drops it and the custom fold resurrects k; D-a′ keeps it', () => {
     for (const materializerKeep of [false, true]) {
       const w = W({ materializerKeep });
       committed(w, 'A', setOp(['k'], { k: 1 })); // the default-fold LOSER (lower stamp)
@@ -5609,7 +5830,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     }
   });
 
-  it('F-8 RULED (D-a′): two concurrent deletes of a never-set key render under `preserve` as a conflict VALUE; the register is KEPT; n28 (literal D-a) drops it ⇒ T1-preserve', () => {
+  it('D-a′: two concurrent deletes of a never-set key render under `preserve` as a conflict VALUE; the register is KEPT; n28 (literal D-a) drops it ⇒ T1-preserve', () => {
     for (const dropMultiLive of [false, true]) {
       const w = W({ dropMultiLive });
       committed(w, 'A', delOp(['k']));
@@ -5635,7 +5856,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     }
   });
 
-  // §14 T1 SCOPE: astra's three static counterexamples, executed — each a DEMONSTRATION of the
+  // T1 SCOPE: three static counterexamples, executed — each a DEMONSTRATION of the
   // declared residual (synthesizing folds), with structural T1 and every selecting fold exact.
   const matWith = (
     regs: readonly RegisterCheckpoint[],
@@ -5654,7 +5875,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
       );
     return g;
   };
-  it('T1 RESIDUAL demo 1 (astra re-audit): a merge fold reading `prev` (merge = ancestor) synthesizes k.x; the dropped `delete k.x` un-masks it', () => {
+  it('T1 RESIDUAL demo 1 (re-audit): a merge fold reading `prev` (merge = ancestor) synthesizes k.x; the dropped `delete k.x` un-masks it', () => {
     const w = W();
     committed(w, 'A', { kind: 'set', path: ['k'], next: {}, prev: { x: 1 } }); // the lower-ranked set
     committed(w, 'B', setOp(['k'], {})); // concurrent, same epoch, the winner
@@ -5677,7 +5898,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     okWorld(w);
   });
 
-  it('T1 RESIDUAL demo 2 (astra re-audit): shipped `preserve` synthesizes `siblings` for two concurrent `{}` sets; the dropped `delete k.siblings` un-masks it', () => {
+  it('T1 RESIDUAL demo 2 (re-audit): shipped `preserve` synthesizes `siblings` for two concurrent `{}` sets; the dropped `delete k.siblings` un-masks it', () => {
     const w = W();
     committed(w, 'A', setOp(['k'], {}));
     committed(w, 'B', setOp(['k'], {}));
@@ -5700,7 +5921,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     okWorld(w);
   });
 
-  it('T1 RESIDUAL demo 3 (astra re-audit): a custom fold turning a lone clear into a delete; the dropped clear-only register un-masks `a`', () => {
+  it('T1 RESIDUAL demo 3 (re-audit): a custom fold turning a lone clear into a delete; the dropped clear-only register un-masks `a`', () => {
     const w = W();
     committed(w, 'A', clearOp(['a']));
     expect(
@@ -5721,8 +5942,8 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     okWorld(w);
   });
 
-  // R16-4 T1 DOMAIN: two OUT-OF-DOMAIN demonstrations (labeled residual, like the synthesizing pins)
-  it('R16-4 OUT OF DOMAIN (astra audit #3 Q5): an ABSTAINING root fold (the root register exists, its fold returns `clear`) — before the cut a lone `delete z.x` vivifies `{z:{}}`; D-a′ drops it (no contributing root value contains z.x) and after the cut the room is `undefined`', () => {
+  // T1 DOMAIN: two OUT-OF-DOMAIN demonstrations (labeled residual, like the synthesizing pins)
+  it('OUT OF DOMAIN (Q5): an ABSTAINING root fold (the root register exists, its fold returns `clear`) — before the cut a lone `delete z.x` vivifies `{z:{}}`; D-a′ drops it (no contributing root value contains z.x) and after the cut the room is `undefined`', () => {
     const w = W();
     committed(w, 'A', delOp(['z', 'x']));
     const abstain = {
@@ -5740,7 +5961,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     okWorld(w);
   });
 
-  it('R16-4 positional demo (r9: PREMISE MOVED — positional merge is now IN the domain, proven path-closed; the index-mode register below the array stays out): `policies: []` merges concurrent array sets POSITIONALLY into a value no live sibling holds; the seed keeps the array register whole and the materialization is exact', () => {
+  it('positional demo (r9: PREMISE MOVED — positional merge is now IN the domain, proven path-closed; the index-mode register below the array stays out): `policies: []` merges concurrent array sets POSITIONALLY into a value no live sibling holds; the seed keeps the array register whole and the materialization is exact', () => {
     const anc = ['a', 'b'];
     const arr = (origin: string, p: number, value: unknown): SyncSibling => ({
       kind: 'set',
@@ -5825,7 +6046,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     expect(oPathKey([1])).toBe(oPathKey(['1']));
   });
 
-  it('PATH ENCODING precondition (§14): the store joins String(segment) with the unit separator — the real validateEnvelope rejects a separator in a segment, a duplicate path, and (S2) an empty segment, whose register would collide with the root', () => {
+  it('PATH ENCODING precondition: the store joins String(segment) with the unit separator — the real validateEnvelope rejects a separator in a segment, a duplicate path, and (S2) an empty segment, whose register would collide with the root', () => {
     const env = (path: Key[], extra: Key[][] = []): OpEnvelope => ({
       proto: MESH_PROTO_VERSION,
       instance: 'g0',
@@ -5863,7 +6084,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     ).toEqual(['A', 'g0']);
   });
 
-  it('F-6: the live-descendant clause is never T1-load-bearing under D-a′; it keeps the tombstone CITABLE so a re-create over a hidden edit applies', () => {
+  it('the live-descendant clause is never T1-load-bearing under D-a′; it keeps the tombstone CITABLE so a re-create over a hidden edit applies', () => {
     for (const noDescendantRule of [false, true]) {
       const w = W({ noDescendantRule });
       committed(w, 'A', setOp(['k', 'c'], 1));
@@ -5886,7 +6107,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
     }
   });
 
-  it('OPEN-2 (remains; S2 verifies real rooms hold a root): in a ROOTLESS room a delete under an absent parent vivifies `{b:{}}`; the seed cannot', () => {
+  it('in a ROOTLESS room (remains open; S2 verifies real rooms hold a root) a delete under an absent parent vivifies `{b:{}}`; the seed cannot', () => {
     const w = W({}, undefined, true);
     committed(w, 'A', delOp(['b', 'c']));
     expect(materializeRegs(w.relay.c.checkpoint())).toEqual({ b: {} });
@@ -5897,7 +6118,7 @@ describe('generation cut: pinned — the seed and T1 (D-a′, F-1, F-6, F-8, F-1
   });
 });
 
-describe('generation cut: pinned — budget (Q5, F-3)', () => {
+describe('generation cut: pinned — budget (Q5)', () => {
   it('Q5: continuous deletes of fresh keys vs the hard budget — within budget, cuts keep coming; document-key deletes never count', () => {
     const w = W();
     for (let round = 0; round < 60; round++) {
@@ -5920,7 +6141,7 @@ describe('generation cut: pinned — budget (Q5, F-3)', () => {
     expect(loneTombstones(doc.relay.c).length).toBe(3);
   });
 
-  it('F-3: tombstones kept by the live-descendant clause are not counted ⇒ no storm; n17 (the old metric) storms', () => {
+  it('tombstones kept by the live-descendant clause are not counted ⇒ no storm; n17 (the old metric) storms', () => {
     for (const countAllLone of [false, true]) {
       const w = W({ countAllLone });
       committed(w, 'A', setOp(['b', 'c'], 1));
@@ -5936,7 +6157,7 @@ describe('generation cut: pinned — budget (Q5, F-3)', () => {
   });
 });
 
-describe('generation cut: pinned — N8 (r9, charter §22)', () => {
+describe('generation cut: pinned — N8 (r9)', () => {
   it('N8: a container `set` over a path holding a lone descendant tombstone — root `{d:{}}` (minted), `delete d.e` (droppable), a writer that never saw it sets `d = {e:1}` (no expansion clear reaches d.e) ⇒ the delete is now contained and the MAINTAINED count reclassifies the descendant (1 → 0), equal to the full scan', () => {
     const w = W();
     committed(w, 'A', setOp(['d'], {}));
@@ -5962,15 +6183,15 @@ describe('generation cut: pinned — N8 (r9, charter §22)', () => {
   });
 });
 
-describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
-  it('F-2a: the frozen extent covers a seed dot the generation superseded AND collected; n14 without it is GC-sensitive', () => {
+describe('generation cut: pinned — covers (D-f)', () => {
+  it('the frozen extent covers a seed dot the generation superseded AND collected; n14 without it is GC-sensitive', () => {
     for (const noExtent of [false, true]) {
       const w = W({ noExtent });
       copyTo(w, committed(w, 'A', setOp(['x'], 1)), 'C');
       author(w, 'C', setOp(['x'], 'c'));
       cut(w, 'reaper', 'replay');
       learn(w, R(w, 'B'));
-      // R16-6: B's FRESH write citing the seed dot passes the same gate — which, without the extent,
+      // B's FRESH write citing the seed dot passes the same gate — which, without the extent,
       // refuses it too (premise moved in r6: the supersession is then never admitted)
       const tb = author(w, 'B', setOp(['x'], 'b')) as TailEntry;
       expect(toRelay(w, tb.env)).toBe(
@@ -5993,7 +6214,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
     }
   });
 
-  it('§14 client record: the pre-check after a RELOAD reads the extent from the client record ALONE; n33 (record without the generation fields) ⇒ the F-2a replay conflicts (T2a-gc) — r9 (premise moved): with the persisting replica; the NO-PERSIST replica replays only after a welcome re-installs the fields, so n33 cannot bite there', () => {
+  it('client record: the pre-check after a RELOAD reads the extent from the client record ALONE; n33 (record without the generation fields) ⇒ the extent replay conflicts (T2a-gc) — r9 (premise moved): with the persisting replica; the NO-PERSIST replica replays only after a welcome re-installs the fields, so n33 cannot bite there', () => {
     for (const persistRegisters of [true, false])
       for (const recordNoGen of [false, true]) {
         const w = W({ recordNoGen, persistRegisters });
@@ -6027,7 +6248,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
       }
   });
 
-  it('F-2b under D-f: a dropped old dot is PRE-CUT ⇒ only the extent answers ⇒ conflict, with or without the floor (n11′ bites only on new-generation dots)', () => {
+  it('under D-f: a dropped old dot is PRE-CUT ⇒ only the extent answers ⇒ conflict, with or without the floor (n11′ bites only on new-generation dots)', () => {
     for (const unflooredExempt of [false, true]) {
       const w = W({ unflooredExempt });
       copyTo(w, committed(w, 'A', setOp(['x'], 1)), 'B', 'C');
@@ -6045,7 +6266,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
     }
   });
 
-  it('F-7 (r3.1) under D-f: a pre-cut dot covered only by a NEWER same-origin sibling of the generation conflicts, collected or not', () => {
+  it('under D-f (r3.1): a pre-cut dot covered only by a NEWER same-origin sibling of the generation conflicts, collected or not', () => {
     for (const settle of [false, true]) {
       const w = W();
       copyTo(w, committed(w, 'C', setOp(['x'], 'c1')), 'A', 'B');
@@ -6064,7 +6285,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
     }
   });
 
-  it('D-f KILLED boundary (first stamp of the generation) is ORDER-DEPENDENT: a replayed refused hole lowers the first stamp and a dropped dot covered by a newer sibling APPLIES; without the hole it conflicts; the ruled preCutMax conflicts both ways', () => {
+  it('D-f KILLED boundary (first stamp of the generation) is ORDER-DEPENDENT: a replayed refused hole lowers the first stamp and a dropped dot covered by a newer sibling APPLIES; without the hole it conflicts; the specified preCutMax conflicts both ways', () => {
     const schedule = (
       firstStampBoundary: boolean,
       withHole: boolean,
@@ -6100,11 +6321,11 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
       /procedure apply, oracle conflict/,
     );
     expect(R(schedule(true, false), 'A').unresolved.length).toBe(1); // killed boundary, no hole: conflicts
-    expect(R(schedule(false, true), 'A').unresolved.length).toBe(1); // ruled: conflicts
+    expect(R(schedule(false, true), 'A').unresolved.length).toBe(1); // specified: conflicts
     expect(R(schedule(false, false), 'A').unresolved.length).toBe(1);
   });
 
-  it('ACCEPTED RESIDUAL (F-11, ruled 2026-11-07) — D-f conservative residual: a replayed hole op is admitted in the new generation, yet a later cite of it is judged by the seed extent ⇒ false conflict (surfaced) — and a fresh write citing it trips D6-residual (F-11)', () => {
+  it('ACCEPTED RESIDUAL — D-f conservative residual: a replayed hole op is admitted in the new generation, yet a later cite of it is judged by the seed extent ⇒ false conflict (surfaced) — and a fresh write citing it trips D6-residual', () => {
     const w = W({ ignoreDrop: true, citePeer: true }, owner); // r7: the hole is an n42 carry of a peer-held bump
     const a1 = author(w, 'A', setOp(['x'], 1), { bump: true }) as TailEntry;
     copyTo(w, a1, 'C');
@@ -6128,7 +6349,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
     );
   });
 
-  it('F-5: receipts are exact RANGES — a hole whose refusal reply was lost is kept; the by-maximum reading LOSES it', () => {
+  it('receipts are exact RANGES — a hole whose refusal reply was lost is kept; the by-maximum reading LOSES it', () => {
     for (const trimByMax of [false, true]) {
       const w = W({ trimByMax, ignoreDrop: true, citePeer: true }, owner); // r7: the hole via n42
       const bump = author(w, 'A', setOp(['x'], 1), { bump: true }) as TailEntry;
@@ -6150,7 +6371,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
     }
   });
 
-  it('F-2 obligation (i): settled never bridges a hole — bridging lets a skipped (conflicted) version be exempt (n15)', () => {
+  it('obligation (i): settled never bridges a hole — bridging lets a skipped (conflicted) version be exempt (n15)', () => {
     for (const bridgeHoles of [false, true]) {
       const w = W({ bridgeHoles, citePeer: true }); // r7: C builds on A#2 by PEER copy only under n42
       copyTo(w, committed(w, 'B', setOp(['z'], 1)), 'A');
@@ -6179,7 +6400,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
     }
   });
 
-  it('F-2 obligation (ii): recovery persists the extent and the floors, SEPARATELY observable (n13a, n13b)', () => {
+  it('obligation (ii): recovery persists the extent and the floors, SEPARATELY observable (n13a, n13b)', () => {
     for (const v of [
       {},
       { checkpointNoExtent: true },
@@ -6203,7 +6424,7 @@ describe('generation cut: pinned — covers (D-f, F-2, F-5, F-7)', () => {
   });
 });
 
-describe('generation cut: pinned — protocol (Q6, D10, kill target, OPEN-1/3/4/5, FINDING-3)', () => {
+describe('generation cut: pinned — protocol (Q6, D10, kill target)', () => {
   it('Q6: a relay crash after the cut recovers whole from the pre-cut OR the post-cut checkpoint and becomes THE relay; a mix refuses to boot', () => {
     for (const when of ['pre', 'post'] as const) {
       const w = W();
@@ -6284,7 +6505,7 @@ describe('generation cut: pinned — protocol (Q6, D10, kill target, OPEN-1/3/4/
     }
   });
 
-  it('OPEN-1/3/4 dissolved: an offline create applies; an untouched path replays across 1, 2 and 5 cuts; two pending writes on one path both apply', () => {
+  it('an offline create applies; an untouched path replays across 1, 2 and 5 cuts; two pending writes on one path both apply', () => {
     const create = W();
     author(create, 'A', setOp(['z'], 'new'));
     cut(create, 'reaper', 'replay');
@@ -6306,7 +6527,7 @@ describe('generation cut: pinned — protocol (Q6, D10, kill target, OPEN-1/3/4/
     }
   });
 
-  it('FINDING-3 (accepted residual): a re-create citing a dropped tombstone ⇒ CONFLICT; re-author (the raw LIST) writes it again, admitted', () => {
+  it('accepted residual: a re-create citing a dropped tombstone ⇒ CONFLICT; re-author (the raw LIST) writes it again, admitted', () => {
     const w = W();
     copyTo(w, committed(w, 'A', setOp(['z'], 1)), 'B');
     copyTo(w, committed(w, 'B', delOp(['z'])), 'A');
@@ -6323,7 +6544,7 @@ describe('generation cut: pinned — protocol (Q6, D10, kill target, OPEN-1/3/4/
     okWorld(w);
   });
 
-  it('OPEN-5 (remains): a bump intent without authority, pending across the cut, is surfaced as a conflict', () => {
+  it('a bump intent without authority, pending across the cut, is surfaced as a conflict (remains open)', () => {
     const w = W({}, owner);
     committed(w, 'A', setOp(['x'], 1));
     author(w, 'B', setOp(['x'], 'b'), { bump: true });
@@ -6335,8 +6556,8 @@ describe('generation cut: pinned — protocol (Q6, D10, kill target, OPEN-1/3/4/
   });
 });
 
-describe('generation cut: pinned — the T3 ledger (§14)', () => {
-  it("astra's discriminating schedule: A's first epoch-0 `set x` admitted but NOT ingested ⇒ the ledger fails at once; the r4 proxy (covers ∨ first ≤ h ≤ settled) passed it", () => {
+describe('generation cut: pinned — the T3 ledger', () => {
+  it("the discriminating schedule: A's first epoch-0 `set x` admitted but NOT ingested ⇒ the ledger fails at once; the r4 proxy (covers ∨ first ≤ h ≤ settled) passed it", () => {
     for (const omitIngest of [false, true]) {
       const w = W({ omitIngest });
       for (let i = 1; i <= 3; i++) committed(w, 'A', setOp([`x${i}`], i)); // A#3 is the victim
@@ -6358,7 +6579,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
     }
   });
 
-  it("R16-1 (astra audit #3 Q2): A's acked `set x=1` at epoch 5, B's acked epoch-0 `set x=2` citing A ⇒ x=2; n36 loses B's watermark (sibling + accounting kept) ⇒ A is live again and wins (x=1) — the SUPPRESSION check names it, retention alone would pass", () => {
+  it("Q2: A's acked `set x=1` at epoch 5, B's acked epoch-0 `set x=2` citing A ⇒ x=2; n36 loses B's watermark (sibling + accounting kept) ⇒ A is live again and wins (x=1) — the SUPPRESSION check names it, retention alone would pass", () => {
     for (const dropWater of [false, true]) {
       const w = W({ dropWater }, owner);
       for (let i = 5; i >= 1; i--)
@@ -6380,13 +6601,13 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
       } else {
         expect(relayValue(w, ['x'])).toBe(1); // the acknowledged supersession is gone
         expect(w.violations.get('ledger')).toMatch(
-          /acked supersession.*A@\d+\.0 live/,
+          /acked supersession.*A@\d+\.\d+ live/,
         );
       }
     }
   });
 
-  it("R19-1 (astra audit #4 Q3, 5 steps): A's sole acked `set x=1` (no cites); a retention defect raises water[A] = A's stamp at x on BOTH twins (sibling + accounting kept); x disappears; retention and both suppression checks pass; the cut drops x, the seed omits it — under the r7 ledger the record is discharged `dropped` and EVERY class stays silent (A's acked write is gone from A's own screen); R19-1 names it before the cut (`ledger`) and refuses the discharge (`ledger-discharge`)", () => {
+  it("Q3, 5 steps: A's sole acked `set x=1` (no cites); a retention defect raises water[A] = A's stamp at x on BOTH twins (sibling + accounting kept); x disappears; retention and both suppression checks pass; the cut drops x, the seed omits it — under the r7 ledger the record is discharged `dropped` and EVERY class stays silent (A's acked write is gone from A's own screen); the liveness check names it before the cut (`ledger`) and refuses the discharge (`ledger-discharge`)", () => {
     for (const r7Ledger of [true, false]) {
       const w = W({ r7Ledger });
       const a = committed(w, 'A', setOp(['x'], 1)); // 1. acknowledged, no citations
@@ -6404,7 +6625,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
       expect(lSuppress(w.ledger.oldMarks, regs)).toEqual([]);
       expect(lHidden(w.ledger, regs)).toEqual([
         'g0:A#1@["x"]: acked effect hidden under water A@' +
-          `${a.env.hlc.p}.0, no acked cite requires it`,
+          `${a.env.hlc.p}.${a.env.hlc.l}, no acked cite requires it`,
       ]);
       sync(w);
       observe(w); // the twins agree: every differential check is silent
@@ -6422,7 +6643,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
         expect(rec.done).toBe('dropped'); // corruption accepted as a structural discharge
         learn(w, R(w, 'A'));
         expect(lookup(R(w, 'A').u.materialize(), ['x']).found).toBe(false); // gone from its author too
-        okWorld(w); // every class silent: the gap R19-1 closes
+        okWorld(w); // every class silent: the gap the liveness check closes
       } else {
         expect(rec.done).toBeUndefined();
         expect(w.violations.get('ledger-discharge')).toMatch(
@@ -6435,7 +6656,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
     }
   });
 
-  it("R20-1 (astra audit #5, 4 steps): A's sole acked `set x=1` (no cites); the pre-cut check passes; at n43b's point (after that check, before the source is read) the WHOLE register x is removed from both twins (admission, receipts, ledger kept); the R19-1 hidden check skips the absent sibling, D-a′ has no x, so an unchecked discharge marks the record `dropped` and every invoked check passes — the ruled cut names the loss on the source (`ledger`) and refuses the discharge (`ledger-discharge`)", () => {
+  it("Retention, 4 steps: A's sole acked `set x=1` (no cites); the pre-cut check passes; at n43b's point (after that check, before the source is read) the WHOLE register x is removed from both twins (admission, receipts, ledger kept); the hidden check skips the absent sibling, D-a′ has no x, so an unchecked discharge marks the record `dropped` and every invoked check passes — the specified cut names the loss on the source (`ledger`) and refuses the discharge (`ledger-discharge`)", () => {
     for (const r7Ledger of [true, false]) {
       const w = W({ dropRegisterAtCut: true, r7Ledger });
       const a = committed(w, 'A', setOp(['x'], 1)); // 1. acknowledged, no citations
@@ -6480,7 +6701,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
     }
   });
 
-  it('R16-6 × R16-1 (r7: premise moved — the early cite needs the adversarial channel): a supersession acked BEFORE the op it cites is lost at the cut when that op replays verbatim — an HONEST writer never cites the pending peer copy (R17-1), the uniform gate refuses it when one does (n42 ⇒ D6-fresh, a Conflict), and only both off together (n42 + n40) lose it ⇒ T3-resurrect', () => {
+  it('r7, premise moved — the early cite needs the adversarial channel: a supersession acked BEFORE the op it cites is lost at the cut when that op replays verbatim — an HONEST writer never cites the pending peer copy, the uniform gate refuses it when one does (n42 ⇒ D6-fresh, a Conflict), and only both off together (n42 + n40) lose it ⇒ T3-resurrect', () => {
     for (const [citePeer, ungatedFresh] of [
       [false, false],
       [true, false],
@@ -6493,7 +6714,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
         lower: atEpoch(0),
       }) as TailEntry;
       const cited = tb.env.ops[0].cites?.some((c) => c.origin === 'A') ?? false;
-      expect(cited).toBe(citePeer); // R17-1: B folds A's peer copy (x=1 on screen) but cites only relay-known dots
+      expect(cited).toBe(citePeer); // B folds A's peer copy (x=1 on screen) but cites only relay-known dots
       expect(toRelay(w, tb.env)).toBe(
         citePeer && !ungatedFresh ? 'unknown-citation' : 'admitted',
       );
@@ -6517,7 +6738,7 @@ describe('generation cut: pinned — the T3 ledger (§14)', () => {
         expect(beyondPeer(w)).toEqual({});
       } else {
         expect(relayValue(w, ['x'])).toBe(1); // A@epoch 1 is live again and beats B's acked write
-        expect(w.violations.get('T3-resurrect')).toMatch(/A@\d+\.0 live/);
+        expect(w.violations.get('T3-resurrect')).toMatch(/A@\d+\.\d+ live/);
       }
     }
   });
@@ -6573,7 +6794,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it("D-d (astra's post-green bug): a crash during installation — ATOMIC ⇒ nothing half-installed; n18 ⇒ new registers + old outbox", () => {
+  it('D-d: a crash during installation — ATOMIC ⇒ nothing half-installed; n18 ⇒ new registers + old outbox', () => {
     for (const nonAtomicInstall of [false, true]) {
       const w = W({ nonAtomicInstall });
       committed(w, 'A', setOp(['x'], 1));
@@ -6619,26 +6840,25 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it('reboot: a NEW origin resends the OLD origin persisted outbox; receipts are found by ENVELOPE origin', () => {
+  it('reboot: a reboot continues its origin and version counter and sends nothing before its welcome; across a cut the receipts trim the admitted entry and the rest replays once', () => {
     const w = W();
     committed(w, 'A', setOp(['x'], 1)); // acked, ack lost
     author(w, 'A', setOp(['y'], 2)); // pending
     sync(w);
-    reload(w, R(w, 'A'), true); // the restart resends the OLD origin's outbox (A#1 duplicate, A#2 admitted)
-    expect(R(w, 'A').origin).toBe('A~1');
-    expect(w.relay.admission.admitted.has('A#2')).toBe(true); // r6: resent at the restart (premise moved)
-    author(w, 'A', setOp(['z'], 3)); // the new boot writes under its own origin
+    expect(w.relay.admission.admitted.has('A#2')).toBe(false);
+    reload(w, R(w, 'A'), true);
+    expect(R(w, 'A').origin).toBe('A');
+    expect(w.relay.admission.admitted.has('A#2')).toBe(false); // C7: nothing before its welcome
+    author(w, 'A', setOp(['z'], 3)); // before any welcome, on the same origin
+    expect(lastTail(w, 'A').env.version).toBe(3); // the counter continues
     cut(w, 'reaper', 'replay');
     learn(w, R(w, 'A'));
     replayAll(w, 'A');
-    expect(
-      R(w, 'A')
-        .tail.map((t) => keyOfEnv(t.env))
-        .sort(),
-    ).toEqual(['A~1#1']); // A#1 and A#2 trimmed by the OLD origin's receipt
-    expect(flush(w, 'A')).toEqual(['admitted']);
-    expect(outcome(w, 'A:1').trimmed).toBe(1);
-    expect(outcome(w, 'A:2')).toMatchObject({ admitted: 1, trimmed: 1 });
+    flush(w, 'A');
+    sync(w);
+    expect(outcome(w, 'A:1')).toMatchObject({ admitted: 1, trimmed: 1 }); // by its receipt
+    expect(outcome(w, 'A:2').admitted).toBe(1);
+    expect(outcome(w, 'A:3').admitted).toBe(1);
     okWorld(w);
   });
 
@@ -6669,7 +6889,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it('D-b′ RULED (F-9): a refusal is DURABLE (journaled `refuse` rows) — a late duplicate of a refused envelope is refused again; n27 admits it after the Conflict', () => {
+  it('D-b′: a refusal is DURABLE (journaled `refuse` rows) — a late duplicate of a refused envelope is refused again; n27 admits it after the Conflict', () => {
     for (const forgetRefusals of [false, true]) {
       const w = W({ forgetRefusals, citePeer: true }); // r7: as the D-b pin, through n42
       const ty = author(w, 'B', setOp(['x'], 'y')) as TailEntry;
@@ -6700,7 +6920,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it("D-b″ (astra's refusal crash): outbox persisted → the relay journals a refusal → the author crashes before persisting its Conflict → restart resends in the SAME generation ⇒ the refusal is replied again ⇒ Conflict + rehydrate; n30 (silent) ⇒ the refused edit stays pending and visible", () => {
+  it('D-b″ (a refusal crash): outbox persisted → the relay journals a refusal → the author crashes before persisting its Conflict → restart resends in the SAME generation ⇒ the refusal is replied again ⇒ Conflict + rehydrate; n30 (silent) ⇒ the refused edit stays pending and visible', () => {
     for (const silentRefusals of [false, true]) {
       // r7 (premise moved): C's carry of A's PEER-held bump is the adversarial channel (n42); an honest
       // C stamps from its relay-known view and is admitted (the last assertion below)
@@ -6710,11 +6930,11 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
       const c1 = author(w, 'C', setOp(['x'], 'c')) as TailEntry; // carries A's epoch 1 (n42)
       sync(w); // 1. the author's outbox is persisted
       expect(toRelay(w, c1.env)).toBe('epoch-bump'); // 2. the relay journals the refusal (and replies)
-      // 3. crash before the Conflict persisted; 4. the restart RESENDS its outbox with its hello (r6:
-      // the resend moved from the welcome install into the restart — premise moved, same verdicts)
+      // 3. crash before the Conflict persisted; 4. the restart sends nothing before its welcome
+      // (the resend moved back to the welcome install, same verdicts)
       reload(w, R(w, 'C'));
-      expect(R(w, 'C').unresolved.length).toBe(silentRefusals ? 0 : 1);
-      deliverWelcome(w, R(w, 'C'), R(w, 'C').inbox.length - 1); // the same-generation welcome
+      expect(R(w, 'C').unresolved.length).toBe(0);
+      deliverWelcome(w, R(w, 'C'), R(w, 'C').inbox.length - 1); // the same-generation welcome resends
       while (R(w, 'C').inbox.length) deliverWelcome(w, R(w, 'C'), 0);
       sync(w);
       observe(w);
@@ -6743,7 +6963,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
         );
       }
     }
-    // R17-1 honest: the same schedule without n42 — C cites nothing it did not get from the relay
+    // Honest: the same schedule without n42 — C cites nothing it did not get from the relay
     const h = W({}, owner);
     const ha = author(h, 'A', setOp(['x'], 1), { bump: true }) as TailEntry;
     copyTo(h, ha, 'C');
@@ -6753,94 +6973,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     okWorld(h);
   });
 
-  it("R16-2 (astra audit #3 Q3): refusal, crash before the Conflict persists, resend (refusal replied again ⇒ Conflict + rehydrate requested at s), an unrelated relay-admitted write reaches C at s+1, every queued welcome is rejected as older — the OWED flag re-requests and the edit is retracted; n37 (no flag) ⇒ x='c' stays on screen forever", () => {
-    for (const noOwed of [false, true]) {
-      // r7 (premise moved): the refusal is reached through the adversarial channel (n42), as in D-b″
-      // r9 (premise moved): the PERSISTING replica — the schedule needs C's screen to survive the
-      // crash; a no-persist restart shows nothing until a welcome installs (N6 pin: the owed rider)
-      const w = W({ noOwed, citePeer: true, persistRegisters: true }, owner);
-      const a1 = author(w, 'A', setOp(['x'], 1), { bump: true }) as TailEntry; // not yet at the relay
-      copyTo(w, a1, 'C');
-      const c1 = author(w, 'C', setOp(['x'], 'c')) as TailEntry; // carries A's epoch 1 (n42)
-      sync(w); // 1. C's optimistic x='c' is persisted
-      expect(toRelay(w, c1.env)).toBe('epoch-bump'); // 2. the relay refuses ...
-      reload(w, R(w, 'C')); // ... C crashes before the Conflict persists; 3. the restart resends ⇒ replied again
-      expect(R(w, 'C').unresolved.map((x) => x.cause)).toEqual([
-        'refused-epoch',
-      ]);
-      expect(R(w, 'C').rehydrateOwed).toBe(
-        noOwed ? undefined : w.journal.length,
-      );
-      const b = committed(w, 'B', setOp(['y'], 'b')); // 4. an unrelated write admitted at s+1 ...
-      expect(toReplica(w, b.env, R(w, 'C'))).toBe('ok'); // ... reaches C first (relay-sequenced)
-      while (R(w, 'C').inbox.length) deliverWelcome(w, R(w, 'C'), 0); // 5. every queued welcome
-      sync(w);
-      observe(w);
-      owedCheck(w); // 6. the room is quiet
-      const shown = lookup(R(w, 'C').u.materialize(), ['x']);
-      if (!noOwed) {
-        expect(w.n['welcomeOlderThanTraffic']).toBeGreaterThanOrEqual(2); // the race was lost ...
-        expect(w.n['rehydrateRetries']).toBeGreaterThanOrEqual(1); // ... and re-requested
-        expect(R(w, 'C').rehydrateOwed).toBeUndefined();
-        expect(shown).toEqual({ found: true, value: 1 }); // retracted (A's peer-held bump remains)
-        expect(w.violations.get('D6-fresh')).toMatch(
-          /g0:C#1 \(fresh\) refused/,
-        );
-        expect(beyondPeer(w)).toEqual({});
-      } else {
-        expect(R(w, 'C').unresolved.length).toBe(1); // a durable Conflict ...
-        expect(R(w, 'C').tail).toEqual([]); // ... an empty outbox ...
-        expect(shown).toEqual({ found: true, value: 'c' }); // ... and the refused edit still on screen
-        expect(w.violations.get('D6-live')).toMatch(
-          /C still owes the rehydration of refused g0:C#1/,
-        );
-      }
-    }
-  });
-
-  it("N6 (charter §24, r9): an install BELOW the owed seq must not clear `rehydrateOwed` — the owed value survives the install and the next snapshot request follows; the N6 neuter (`owedAfterInstall` clears at any seq) loses the flag there, and once the rehydrate welcome is rejected as older than traffic the refused edit's rehydration is never completed (D6-live)", () => {
-    for (const owedClears of [false, true]) {
-      // the refusal needs the adversarial channel (n42), as in the R16-2 pin
-      const w = W({ owedClears, citePeer: true }, owner);
-      const C = R(w, 'C');
-      postWelcome(w, C); // 1. a snapshot C asked for earlier: seq s0
-      const s0 = C.inbox[0].seq;
-      const a1 = author(w, 'A', setOp(['x'], 1), { bump: true }) as TailEntry; // not yet at the relay
-      copyTo(w, a1, 'C');
-      const c1 = author(w, 'C', setOp(['x'], 'c')) as TailEntry; // carries A's epoch 1 (n42)
-      expect(toRelay(w, c1.env)).toBe('epoch-bump'); // 2. refused: Conflict, owed = q, rehydrate asked
-      const q = w.journal.length;
-      expect(C.rehydrateOwed).toBe(q);
-      expect(q).toBeGreaterThan(s0);
-      expect(C.inbox.map((x) => x.seq)).toEqual([s0, q]);
-      deliverWelcome(w, C, 0); // 3. the OLDER snapshot (s0 < q) installs: not stale, not older than traffic
-      expect(w.n['installSame']).toBe(1);
-      if (!owedClears) {
-        expect(C.rehydrateOwed).toBe(q); // the owed value survives the install ...
-        expect(w.n['owedReasked']).toBe(1); // ... and the next snapshot request follows
-        expect(C.inbox.map((x) => x.seq)).toEqual([q, q]);
-      } else expect(C.rehydrateOwed).toBeUndefined(); // N6: lost at a seq below the refusal
-      const b = committed(w, 'B', setOp(['y'], 'b')); // 4. newer relay traffic reaches C first
-      expect(toReplica(w, b.env, C)).toBe('ok');
-      while (C.inbox.length) deliverWelcome(w, C, 0); // 5. every queued welcome
-      sync(w);
-      observe(w);
-      owedCheck(w); // 6. the room is quiet
-      if (!owedClears) {
-        expect(w.n['welcomeOlderThanTraffic']).toBeGreaterThanOrEqual(2); // q, q rejected ...
-        expect(w.n['rehydrateRetries']).toBeGreaterThanOrEqual(1); // ... and asked again
-        expect(C.rehydrateOwed).toBeUndefined(); // completed by an install at or past q
-        expect(beyondPeer(w)).toEqual({});
-      } else {
-        expect(w.n['rehydrateRetries'] ?? 0).toBe(0); // nothing owed, nothing asked
-        expect(w.violations.get('D6-live')).toMatch(
-          /C still owes the rehydration of refused g0:C#1/,
-        );
-      }
-    }
-  });
-
-  it("R26-1 (charter §26; r9's FINDING `T3-recrash`, re-stated r9.1 — both replica variants): a replay reaches the wire, the client crashes before its record holds the replayed entry, the relay admits it under the REPLAY's generation, a second cut follows — the record's ORIGINAL entry is trimmed at the g2 install (receipt (B, g1, {1}) holds version 1: membership across instances), nothing replays, the write is admitted ONCE and a superseding write stays superseding; n45 (the per-instance trim) keeps it, replays it and it is admitted twice — and, superseded, B's dot returns LIVE", () => {
+  it("Receipt union (r9's finding `T3-recrash`, re-stated r9.1 — both replica variants): a replay reaches the wire, the client crashes before its record holds the replayed entry, the relay admits it under the REPLAY's generation, a second cut follows — the record's ORIGINAL entry is trimmed at the g2 install (receipt (B, g1, {1}) holds version 1: membership across instances), nothing replays, the write is admitted ONCE and a superseding write stays superseding; n45 (the per-instance trim) keeps it, replays it and it is admitted twice — and, superseded, B's dot returns LIVE", () => {
     for (const trimPerInstance of [false, true])
       for (const persistRegisters of [false, true])
         for (const supersede of [false, true]) {
@@ -6880,7 +7013,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
           sync(w);
           observe(w);
           if (!trimPerInstance) {
-            // R26-1: version 1 is held by (B, g1) ⇒ the original g0 entry is trimmed, never resent
+            // Version 1 is held by (B, g1) ⇒ the original g0 entry is trimmed, never resent
             expect((w.n['trimmed'] ?? 0) - trimmed0).toBe(1);
             expect(B.rebase).toBeUndefined();
             expect(answers).toEqual([]);
@@ -6926,11 +7059,11 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
           const v = Object.fromEntries(w.violations);
           for (const c of ['T3-recrash', 'T3-double', 'T3-resurrect'])
             delete v[c];
-          expect(v).toEqual({}); // every other class silent: the finding is this one path
+          expect(v).toEqual({}); // every other class silent: this one path is the finding
         }
   });
 
-  it('§14 T3-apply counts application INVOCATIONS: a duplicate delivery of the same envelope is deduplicated; n35 applies it twice (one envelope identity — the r4.1 Set could not see it)', () => {
+  it('T3-apply counts application INVOCATIONS: a duplicate delivery of the same envelope is deduplicated; n35 applies it twice (one envelope identity — the r4.1 Set could not see it)', () => {
     for (const noReplicaDedup of [false, true]) {
       const w = W({ noReplicaDedup });
       const a = committed(w, 'A', setOp(['x'], 1));
@@ -6946,7 +7079,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it('§14 same-generation order: an OLDER snapshot of the installed generation arriving after later traffic is ignored; n34 installs it and loses the ingested envelope', () => {
+  it('same-generation order: an OLDER snapshot of the installed generation arriving after later traffic is ignored; n34 installs it and loses the ingested envelope', () => {
     for (const acceptOlderSnapshot of [false, true]) {
       const w = W({ acceptOlderSnapshot });
       postWelcome(w, R(w, 'B')); // a snapshot at seq s0, still in transit
@@ -6971,7 +7104,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it("R16-3 (astra audit #3 Q4): B's snapshot queued at s0; A's write reaches B by PEER copy first; the relay admits it at s1 and its echo to B is DEDUPLICATED — seq knowledge still advances, so the older snapshot is ignored; n38 (dedup before seq) installs it and erases the write", () => {
+  it("Q4: B's snapshot queued at s0; A's write reaches B by PEER copy first; the relay admits it at s1 and its echo to B is DEDUPLICATED — seq knowledge still advances, so the older snapshot is ignored; n38 (dedup before seq) installs it and erases the write", () => {
     for (const dedupBeforeSeq of [false, true]) {
       const w = W({ dedupBeforeSeq });
       postWelcome(w, R(w, 'B')); // 1. B's snapshot at s0, in transit
@@ -6993,7 +7126,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
         });
         expect(Object.fromEntries(w.violations)).toEqual({});
       } else {
-        expect(R(w, 'B').peerHeld.size).toBe(0); // the echo dropped it (as ruled) but taught no seq
+        expect(R(w, 'B').peerHeld.size).toBe(0); // the echo dropped it (as specified) but taught no seq
         expect(lookup(R(w, 'B').u.materialize(), ['x']).found).toBe(false); // erased by the older snapshot
         expect(w.violations.get('welcome-order')).toMatch(
           /B installed g0@0 and lost ingested A#1/,
@@ -7002,7 +7135,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     }
   });
 
-  it('R16-3: a peer copy NOT yet echoed survives a same-generation snapshot install (retained, re-ingested); n38b erases it until the echo', () => {
+  it('a peer copy NOT yet echoed survives a same-generation snapshot install (retained, re-ingested); n38b erases it until the echo', () => {
     for (const noPeerRetain of [false, true]) {
       const w = W({ noPeerRetain });
       const a = author(w, 'A', setOp(['x'], 1)) as TailEntry;
@@ -7091,7 +7224,7 @@ describe('generation cut: pinned — client boundaries (D-d welcomes + crash poi
     okWorld(w);
   });
 
-  it('R16-5: the census reads ONLY declarations — an honest member that wrote after pressing is not counted ready although the relay never saw its write; n39 (a dishonest ready with a tail) cuts anyway, its tail replays under D5′ and the conflict is COUNTED, everything else intact', () => {
+  it('the census reads ONLY declarations — an honest member that wrote after pressing is not counted ready although the relay never saw its write; n39 (a dishonest ready with a tail) cuts anyway, its tail replays under D5′ and the conflict is COUNTED, everything else intact', () => {
     for (const dishonestReady of [false, true]) {
       const w = W({ dishonestReady });
       copyTo(w, committed(w, 'A', setOp(['x'], 1)), 'B', 'C');

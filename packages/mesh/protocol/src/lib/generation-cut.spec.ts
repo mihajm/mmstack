@@ -18,6 +18,7 @@ import {
   type CompactionMsg,
   type Dot,
   type DropMsg,
+  type GenerationState,
   type Hlc,
   type Key,
   type OpEnvelope,
@@ -29,7 +30,25 @@ import {
   type WelcomeMsg,
 } from './wire';
 
-// ─── verifier-owned oracle: the keep rule and the tombstone count over a full scan ─────────────
+let rids = 0;
+const nextRid = (): number => ++rids;
+
+/** A stored record of a generation that never cut, which a checkpoint restores as it is. */
+const genesisRecord: GenerationState = {
+  instance: 'g0',
+  lineage: 'L0',
+  index: 0,
+  replayBase: 0,
+  seq: 0,
+  reason: 'genesis',
+  policy: 'discard',
+  extent: {},
+  preCutMax: {},
+  firstStamps: {},
+  receipts: {},
+};
+
+// ─── oracle: the keep rule and the tombstone count over a full scan ─────────────
 
 const isPrefix = (a: readonly Key[], b: readonly Key[]): boolean =>
   a.length < b.length && a.every((s, i) => String(s) === String(b[i]));
@@ -315,6 +334,7 @@ function member(relay: Relay, origin: string, room = 'r') {
         origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
         seq,
       }),
     /** Writes the next version at the next stamp (p counts by 10 per origin, offset by name). */
@@ -435,7 +455,7 @@ describe('relay: the compaction cut', () => {
       policy: 'replay',
       firstStamps: {},
       preCutMax: { a: { p: 40.097, l: 0 } },
-      receipts: { a: { [before as string]: [[1, 4]] } },
+      receipts: { a: [[1, 4]] },
     });
     expect(row.record.seed.map((r) => r.path)).toEqual([[]]); // the tombstones are gone
     expect(row.record.extent).toEqual({ [pathKey([])]: { a: root.hlc } });
@@ -529,6 +549,7 @@ describe('relay: journaled refusals', () => {
         room: 'r',
         origin: 'f',
         version: 1,
+        instance: bad.instance,
         reason: 'citation',
         seq: 2,
       },
@@ -562,6 +583,7 @@ describe('relay: journaled refusals', () => {
         room: 'r',
         origin: 'f',
         version: 1,
+        instance: bad.instance,
         reason: 'citation',
         seq: 3,
       },
@@ -668,6 +690,8 @@ describe('relay: hydrate and the boot assertions', () => {
     const relay = createRelay();
     const generation = {
       instance: 'g1',
+      lineage: 'L',
+      replayBase: 1,
       seq: 2,
       index: 1,
       reason: 'compaction',
@@ -698,7 +722,13 @@ describe('relay: hydrate and the boot assertions', () => {
       siblings: [{ kind: 'delete', ...sib }],
       water: {},
     };
-    expect(relay.hydrate('r', { seq: 1, registers: [tomb] })).toBe(true);
+    expect(
+      relay.hydrate('r', {
+        seq: 1,
+        registers: [tomb],
+        generation: genesisRecord,
+      }),
+    ).toBe(true);
     expect(uncuttable).toEqual([['r', 'unrooted']]);
     const a = member(relay, 'a');
     a.hello();
@@ -739,7 +769,6 @@ describe('relay: the migration cut', () => {
     const a = member(relay, 'a');
     a.hello();
     a.env([set([], { v: 0 })]);
-    const g0 = relay.room('r')?.instance as string;
     const m = a.env([set([], { v: 1 })], { schemaVersion: 1 });
     const s = state as RoomState;
     expect(s.seq).toBe(2);
@@ -751,7 +780,7 @@ describe('relay: the migration cut', () => {
     });
     // the state carries no seed: that is the cut row's and the cut welcome's
     expect('seed' in s.generation).toBe(false);
-    expect(s.generation.receipts).toEqual({ a: { [g0]: [[1, 2]] } });
+    expect(s.generation.receipts).toEqual({ a: [[1, 2]] });
     expect(s.ranges).toEqual({});
     const w = a.welcomes().at(-1) as WelcomeMsg & { seed?: unknown };
     expect(w).toMatchObject({
@@ -772,7 +801,7 @@ describe('relay: the migration cut', () => {
 });
 
 describe('relay: hydrating a snapshot from before generation records', () => {
-  it('floors every settled origin at 0, so an honest cite of a settled, collected dot is admitted', () => {
+  it('restores a new lineage that forgets the settled vector, so a cite of a settled, collected dot is refused', () => {
     // a pre-S2 room: a's first write was superseded by b and collected at settle
     const st = createRegisterStore();
     st.ingest(env('r', 1, [set([], { k: 0 })]));
@@ -792,8 +821,9 @@ describe('relay: hydrating a snapshot from before generation records', () => {
     const c = member(relay, 'c');
     c.hello(3);
     c.env([set(['k'], 3, [dotOf(first)])]);
-    expect(c.drops()).toEqual([]);
-    expect(relay.room('r')?.seq).toBe(4);
+    // the restore row took seq 4, the refusal row 5
+    expect(c.drops().map((d) => [d.reason, d.seq])).toEqual([['citation', 5]]);
+    expect(relay.room('r')?.seq).toBe(5);
   });
 });
 

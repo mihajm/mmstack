@@ -7,6 +7,9 @@ import {
   type ServerMsg,
 } from './wire';
 
+let rids = 0;
+const nextRid = (): number => ++rids;
+
 function socket() {
   const sent: ServerMsg[] = [];
   const sock: RelaySocket & { sent: ServerMsg[] } = {
@@ -31,6 +34,7 @@ function client(
       origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: nextRid(),
       seq,
     });
   const direct = (to: string, data: unknown, v = 1) =>

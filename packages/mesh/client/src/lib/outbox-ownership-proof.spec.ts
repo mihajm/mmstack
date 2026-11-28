@@ -1,18 +1,25 @@
 import { describe, expect, it } from 'vitest';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Outbox ownership proof — the durable outbox slot under `outbox.key` is a single-writer register.
+// Outbox ownership proof — the durable outbox journal under `outbox.key` is a single-writer log.
 //
-// The slot is ONE whole payload per key (origin, emit high-water, the unacked tail, plus recovery
-// metadata: generation, epoch floors, clock high-water), rewritten in full on every persist. Two tabs
-// persisting to one key would each overwrite the other's tail, so a tab's unsent writes could vanish
-// from disk the moment the other tab persisted. The Web Lock elects exactly one WRITER of the slot
-// per key; `crossTab` sets what a tab that did not get the lock does:
+// The journal holds the client's own records under keys that start with `outbox.key`; its durable
+// fold is what this model calls the slot: the journal's origin and the unacked tail. A record is
+// stored before anything it causes is sent (C1), so the slot follows every write and every ack at
+// once. Two tabs appending to one key without a lock write the same batch keys and the same
+// versions, so a tab's unsent writes can vanish from disk the moment the other tab appends. The Web
+// Lock elects exactly one WRITER of the journal per key; `crossTab` sets what a tab that did not
+// get the lock does:
 //   'queue'     — waits, live only after the owner closes (today's behaviour);
-//   'ephemeral' — runs live at once with its own origin and never touches the slot;
-//   'off'       — no lock, every tab writes the slot (the app coordinates ownership itself).
+//   'ephemeral' — runs live at once over a memory journal with its own origin and never touches
+//                 the stored one;
+//   'off'       — no lock, every tab writes the journal as the same client (the app coordinates
+//                 ownership itself).
 //
-// Ownership decides DURABILITY of a tab's unacked tail (and which recovery metadata the next boot
+// The origin belongs to the journal: it is minted once, when the journal is first written, and
+// every tab that becomes its writer continues it. A tab with a memory journal mints its own.
+//
+// Ownership decides DURABILITY of a tab's unacked tail (and which recovery state the next boot
 // sees) and nothing else. It never decides the order of anyone's writes: that comes from the room
 // and from what each write cites (causality → order, never the inverse). This model therefore
 // tracks envelope IDS and where each one is held — in a tab's memory, on disk, in the room — and
@@ -21,16 +28,16 @@ import { describe, expect, it } from 'vitest';
 // Subject: a pure model of {open, write, ack, close, crash} over one key. Properties are checked
 // after every step of bounded random traces (three configs incl. mixed, many seeds), and every
 // trace ends with a DRAIN witness (reopen once, ack everything) so retention is paired with
-// delivery. Teeth: four mutants of the rule set each break a named property, and the lockless
+// delivery. Teeth: five mutants of the rule set each break a named property, and the lockless
 // clobber is a pinned counterexample.
 //
-// Assumptions the model makes (the real-client specs must cover what these hide): persistence is
-// immediate and cannot fail (the client debounces and never awaits the store; a crash inside the
-// window drops the last mint, documented as best-effort); the origin generator never repeats; a
-// lock manager exists (the no-Web-Locks fallback runs unlocked); local writes before boot and
-// emissions still deferred at teardown are outside the model; ack is per envelope in emit order
-// (the client keys acks by (origin, version) and also drops refused entries); convergence of two
-// live tabs' writes is W3's job on the real client.
+// Assumptions the model makes (the real-client specs must cover what these hide): a store write
+// cannot fail (a failed one ends the session with 'storage', outside this model); the lock is
+// handed on only after the append in flight has landed, so a handover sees every stored record;
+// the origin generator never repeats; a lock manager exists (the no-Web-Locks fallback runs
+// unlocked); local writes before boot are outside the model; ack is per envelope in emit order
+// (the client keys acks by (origin, version)); convergence of two live tabs' writes is W3's job on
+// the real client.
 // ─────────────────────────────────────────────────────────────────────────────
 
 type Cfg = 'queue' | 'off' | 'ephemeral';
@@ -41,7 +48,8 @@ type Tab = {
   readonly id: string;
   readonly cfg: Cfg;
   role: Role;
-  readonly origin: string;
+  /** The journal's origin once the tab writes it; its own for a memory journal; '' while waiting. */
+  origin: string;
   /** Envelope ids this tab holds in memory, not yet acknowledged by the room. */
   unacked: string[];
   writes: number;
@@ -53,13 +61,15 @@ type Slot =
 
 /** Rule switches; every `true` is a MUTANT of the design, kept so the proof has teeth. */
 type Rules = {
-  readonly adoptDiskOrigin: boolean;
+  readonly freshOriginPerBoot: boolean;
+  readonly ephemeralTakesJournalOrigin: boolean;
   readonly ephemeralPersists: boolean;
   readonly promoteSurvivor: boolean;
   readonly ackNever: boolean;
 };
 const DESIGN: Rules = {
-  adoptDiskOrigin: false,
+  freshOriginPerBoot: false,
+  ephemeralTakesJournalOrigin: false,
   ephemeralPersists: false,
   promoteSurvivor: false,
   ackNever: false,
@@ -81,6 +91,8 @@ type Model = {
   readonly rules: Rules;
   readonly tabs: Map<string, Tab>;
   slot: Slot;
+  /** The origin the journal was first written under. */
+  journalOrigin: string | undefined;
   holder: string | undefined;
   readonly queue: string[];
   readonly room: Set<string>;
@@ -92,14 +104,15 @@ type Model = {
   readonly slotWrites: Access[];
   readonly slotReads: Access[];
   readonly transitions: Transition[];
-  readonly staleMints: string[];
   seq: number;
+  mints: number;
 };
 
 const model = (rules: Rules = DESIGN): Model => ({
   rules,
   tabs: new Map(),
   slot: undefined,
+  journalOrigin: undefined,
   holder: undefined,
   queue: [],
   room: new Set(),
@@ -108,9 +121,11 @@ const model = (rules: Rules = DESIGN): Model => ({
   slotWrites: [],
   slotReads: [],
   transitions: [],
-  staleMints: [],
   seq: 0,
+  mints: 0,
 });
+
+const mint = (m: Model): string => `o${++m.mints}`;
 
 const setRole = (m: Model, tab: Tab, to: Role, handover?: true): void => {
   m.transitions.push({
@@ -124,31 +139,33 @@ const setRole = (m: Model, tab: Tab, to: Role, handover?: true): void => {
 
 const persist = (m: Model, tab: Tab): void => {
   m.slot = { origin: tab.origin, tail: [...tab.unacked] };
+  m.journalOrigin ??= tab.origin;
   m.slotWrites.push({ by: tab.id, role: tab.role, holder: m.holder });
 };
 
-/** Becoming the writer: read the slot, resend its tail, pin this boot's origin at once. */
+/**
+ * Becoming the writer: read the journal, resend its tail, and continue its origin (a journal that
+ * holds none yet stores a new one at once).
+ */
 const restore = (m: Model, tab: Tab): void => {
   m.slotReads.push({ by: tab.id, role: tab.role, holder: m.holder });
+  tab.origin = m.slot && !m.rules.freshOriginPerBoot ? m.slot.origin : mint(m);
+  m.minted.add(tab.origin);
   if (m.slot) tab.unacked = [...m.slot.tail, ...tab.unacked];
   persist(m, tab);
 };
 
 const open = (m: Model, cfg: Cfg): Tab => {
   const n = ++m.seq;
-  const origin = m.rules.adoptDiskOrigin && m.slot ? m.slot.origin : `o${n}`;
   const tab: Tab = {
     id: `t${n}`,
     cfg,
     role: 'closed',
-    origin,
+    origin: '',
     unacked: [],
     writes: 0,
   };
   m.tabs.set(tab.id, tab);
-  if (m.minted.has(origin) || origin === m.slot?.origin)
-    m.staleMints.push(tab.id);
-  m.minted.add(origin);
   if (cfg === 'off') {
     setRole(m, tab, 'free');
     restore(m, tab);
@@ -161,6 +178,10 @@ const open = (m: Model, cfg: Cfg): Tab => {
     m.queue.push(tab.id);
   } else {
     setRole(m, tab, 'ephemeral');
+    // a memory journal: an origin of its own, never the stored journal's
+    tab.origin =
+      m.rules.ephemeralTakesJournalOrigin && m.slot ? m.slot.origin : mint(m);
+    m.minted.add(tab.origin);
   }
   return tab;
 };
@@ -289,11 +310,29 @@ const P3_ownerTailOnDisk: Property = (m) => {
   return null;
 };
 
-/** The model never ADOPTS an origin from disk; that the generator never repeats is assumed. */
-const P4_freshOrigin: Property = (m) =>
-  m.staleMints.length
-    ? `${m.staleMints[0]} booted with an origin already minted or on disk`
-    : null;
+/**
+ * One origin per journal: it never changes once stored, every writer of the journal holds it, and
+ * an ephemeral tab writes under an origin no other tab holds. That the generator never repeats is
+ * assumed.
+ */
+const P4_oneOriginPerJournal: Property = (m) => {
+  if (m.slot && m.slot.origin !== m.journalOrigin)
+    return `the journal's origin changed from ${m.journalOrigin} to ${m.slot.origin}`;
+  const tabs = [...m.tabs.values()];
+  for (const t of tabs) {
+    if (
+      (t.role === 'owner' || t.role === 'free') &&
+      t.origin !== m.journalOrigin
+    )
+      return `writer ${t.id} holds ${t.origin}, the journal's origin is ${m.journalOrigin}`;
+    if (t.role !== 'ephemeral') continue;
+    if (t.origin === m.journalOrigin)
+      return `ephemeral ${t.id} writes under the journal's origin ${t.origin}`;
+    const twin = tabs.find((x) => x !== t && x.origin === t.origin);
+    if (twin) return `ephemeral ${t.id} shares ${t.origin} with ${twin.id}`;
+  }
+  return null;
+};
 
 /** A write can be lost only if it was made by an ephemeral tab AND that tab has terminated. */
 const P5_onlyClosedEphemeralLoses: Property = (m) => {
@@ -325,7 +364,10 @@ const PROPERTIES: readonly (readonly [string, Property])[] = [
   ['P1 single owner = lock holder', P1_singleOwner],
   ['P2 single writer: every slot access by the lock holder', P2_singleWriter],
   ['P3 owner tail on disk', P3_ownerTailOnDisk],
-  ['P4 fresh origin per boot', P4_freshOrigin],
+  [
+    'P4 one origin per journal; an ephemeral tab has its own',
+    P4_oneOriginPerJournal,
+  ],
   ['P5 only a closed ephemeral tab loses', P5_onlyClosedEphemeralLoses],
   ['P6 no promotion', P6_noPromotion],
 ];
@@ -407,7 +449,7 @@ describe('outbox ownership — pure model [PROVEN, bounded random traces]', () =
     expect(m.slotReads.every((w) => w.by === a.id)).toBe(true);
   });
 
-  it("'queue' second tab waits, then takes over with the closed owner's tail resent", () => {
+  it("'queue' second tab waits, then takes over with the closed owner's tail resent, continuing the journal's origin", () => {
     const m = model();
     const a = open(m, 'queue');
     write(m, a);
@@ -416,7 +458,8 @@ describe('outbox ownership — pure model [PROVEN, bounded random traces]', () =
     close(m, a, false);
     expect(b.role).toBe('owner');
     expect(b.unacked).toEqual([`${a.id}:1`]); // resent by the new writer
-    expect(m.slot).toEqual({ origin: b.origin, tail: [`${a.id}:1`] }); // pinned under B's fresh origin
+    expect(b.origin).toBe(a.origin); // the journal's origin, continued
+    expect(m.slot).toEqual({ origin: a.origin, tail: [`${a.id}:1`] });
   });
 
   it('D2: when the owner closes, a surviving ephemeral tab stays ephemeral and the NEXT tab to open owns', () => {
@@ -445,10 +488,11 @@ describe('outbox ownership — pure model [PROVEN, bounded random traces]', () =
     expect([...m.room].sort()).toEqual([`${a.id}:1`, `${a.id}:2`]);
   });
 
-  it("PINNED counterexample: under 'off' two lockless tabs clobber each other's tail", () => {
+  it("PINNED counterexample: under 'off' two lockless tabs write as one client and clobber each other's tail", () => {
     const m = model();
     const a = open(m, 'off');
     const b = open(m, 'off');
+    expect(b.origin).toBe(a.origin); // both continue the journal's origin: the same versions too
     write(m, a); // slot tail = [a:1]
     write(m, b); // slot tail = [b:1] — a:1 is gone from disk
     close(m, a, true);
@@ -486,9 +530,22 @@ describe('outbox ownership — pure model [PROVEN, bounded random traces]', () =
       }
       return false;
     };
-    it('adopting the disk origin breaks P4', () => {
+    it('a fresh origin on every boot breaks P4', () => {
       expect(
-        breaks({ ...DESIGN, adoptDiskOrigin: true }, 'P4', P4_freshOrigin),
+        breaks(
+          { ...DESIGN, freshOriginPerBoot: true },
+          'P4',
+          P4_oneOriginPerJournal,
+        ),
+      ).toBe(true);
+    });
+    it('an ephemeral tab that takes the journal origin breaks P4', () => {
+      expect(
+        breaks(
+          { ...DESIGN, ephemeralTakesJournalOrigin: true },
+          'P4',
+          P4_oneOriginPerJournal,
+        ),
       ).toBe(true);
     });
     it('an ephemeral tab that persists breaks P2 and P3', () => {

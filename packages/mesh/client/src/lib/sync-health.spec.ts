@@ -20,6 +20,18 @@ function peer(relay: Relay, writer: string, over?: Partial<MeshSyncOptions>) {
   });
 }
 const flush = () => TestBed.tick();
+// the boot loads a journal first, so a shell connects a few turns after it is made
+async function settle(rounds = 20): Promise<void> {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+    TestBed.tick();
+  }
+  await new Promise<void>((r) => setTimeout(r, 0));
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+    TestBed.tick();
+  }
+}
 
 const noNegatives: OpPolicy = {
   validate: (op) =>
@@ -27,23 +39,25 @@ const noNegatives: OpPolicy = {
 };
 
 describe('meshSync — sync health', () => {
-  it('reports "live" with a lastSyncedAt once connected', () => {
+  it('reports "live" with a lastSyncedAt once connected', async () => {
     const a = peer(createRelay(), 'a');
+    await settle();
     expect(a.mesh.status()).toBe('live');
     const h = a.mesh.health();
     expect(h.status).toBe('live');
     expect(h.lastSyncedAt).toBeGreaterThan(0);
   });
 
-  it('maps a version reject to "outdated" (an update prompt, not a dead socket)', () => {
+  it('maps a version reject to "outdated" (an update prompt, not a dead socket)', async () => {
     const relay = createRelay({ policyVersion: 5 });
     const stale = peer(relay, 'stale', { policyVersion: 1 }); // older build
+    await settle();
     expect(stale.mesh.status()).toBe('ejected');
     expect(stale.mesh.health().status).toBe('outdated');
     expect(stale.mesh.health().reason).toBe('policy-version');
   });
 
-  it('maps a proto reject to "outdated"', () => {
+  it('maps a proto reject to "outdated"', async () => {
     // a hand-crafted transport that answers hello with a proto reject
     const factory = () => {
       let onMsg: ((m: unknown) => void) | null = null;
@@ -73,17 +87,20 @@ describe('meshSync — sync health', () => {
         transport: factory as unknown as MeshSyncOptions['transport'],
       });
     });
+    await settle();
     expect(p.health().status).toBe('outdated');
     expect(p.health().reason).toBe('proto');
   });
 
-  it('maps a tripwire eject to "ejected" (distinct from outdated)', () => {
+  it('maps a tripwire eject to "ejected" (distinct from outdated)', async () => {
     const relay = createRelay({ policy: noNegatives });
     const rogue = peer(relay, 'rogue'); // no emit policy → it can send the violation
+    await settle();
     expect(rogue.mesh.status()).toBe('live');
 
     rogue.s.n.set(-1);
     flush();
+    await settle();
 
     expect(rogue.mesh.status()).toBe('ejected');
     expect(rogue.mesh.health().status).toBe('ejected');

@@ -384,29 +384,38 @@ describe('meshSync (full loop over an in-process relay)', () => {
     });
   }
 
-  const flush = () => TestBed.tick();
+  // the boot loads a journal first and every write is stored before it is sent: let both settle
+  const flush = async (rounds = 30): Promise<void> => {
+    for (let i = 0; i < rounds; i++) {
+      await Promise.resolve();
+      TestBed.tick();
+    }
+  };
 
-  it('seeds a fresh room, snapshots a late joiner, and replicates live writes both ways', () => {
+  it('seeds a fresh room, snapshots a late joiner, and replicates live writes both ways', async () => {
     const relay = createRelay();
     const a = peer(relay, 'wa');
+    await flush();
     expect(a.mesh.status()).toBe('live');
 
     a.s.title.set('from-a');
-    flush();
+    await flush();
 
     const b = peer(relay, 'wb');
+    await flush();
+
     expect(b.mesh.status()).toBe('live');
     expect(b.s()).toEqual({ title: 'from-a', nested: { a: 0, b: 0 } });
 
     b.s.nested.b.set(2);
     a.s.nested.a.set(1);
-    flush();
+    await flush();
 
     expect(a.s()).toEqual({ title: 'from-a', nested: { a: 1, b: 2 } });
     expect(b.s()).toEqual(a.s());
   });
 
-  it('emit: a per-path `added` policy reaches the write lane — two first suppressors on a missing `lint` both survive', () => {
+  it('emit: a per-path `added` policy reaches the write lane — two first suppressors on a missing `lint` both survive', async () => {
     type Doc = {
       title: string;
       lint?: Record<string, Record<string, unknown>>;
@@ -416,11 +425,11 @@ describe('meshSync (full loop over an in-process relay)', () => {
       '["lint","rules"]',
       '["lint","suppress"]',
     ]);
-    const studio = (path: readonly (string | number)[]) =>
+    const addedPolicy = (path: readonly (string | number)[]) =>
       LEAFY.has(JSON.stringify(path))
         ? ('leaves' as const)
         : ('whole' as const);
-    const run = (emit?: MeshSyncOptions['emit']) => {
+    const run = async (emit?: MeshSyncOptions['emit']) => {
       const relay = createRelay();
       const mk = (writer: string) =>
         TestBed.runInInjectionContext(() => {
@@ -434,8 +443,9 @@ describe('meshSync (full loop over an in-process relay)', () => {
           return s;
         });
       const a = mk('wa');
+      await flush();
       const b = mk('wb');
-      flush();
+      await flush();
       const entry = (by: string) => ({
         rule: 'r1',
         path: ['x'],
@@ -445,27 +455,28 @@ describe('meshSync (full loop over an in-process relay)', () => {
       });
       a.update((d) => ({ ...d, lint: { suppress: { ka: entry('a') } } }));
       b.update((d) => ({ ...d, lint: { suppress: { kb: entry('b') } } }));
-      flush();
-      flush();
+      await flush();
+      await flush();
       return { a: a(), b: b() };
     };
-    const leafy = run({ added: studio });
+    const leafy = await run({ added: addedPolicy });
     expect(Object.keys(leafy.a.lint?.['suppress'] ?? {}).sort()).toEqual([
       'ka',
       'kb',
     ]);
     expect(leafy.b).toEqual(leafy.a);
     // without `emit`: unchanged behaviour — the whole `lint` adds race and one suppression is lost
-    const plain = run();
+    const plain = await run();
     expect(Object.keys(plain.a.lint?.['suppress'] ?? {})).toHaveLength(1);
     expect(plain.b).toEqual(plain.a);
   });
 
-  it('fork(): a committed agent branch reaches the room and a concurrent edit survives', () => {
+  it('fork(): a committed agent branch reaches the room and a concurrent edit survives', async () => {
     const relay = createRelay();
     const a = peer(relay, 'wa');
+    await flush();
     const b = peer(relay, 'wb');
-    flush();
+    await flush();
 
     // an agent forks A's store and edits it off the room
     const proposal = a.mesh.fork();
@@ -473,10 +484,10 @@ describe('meshSync (full loop over an in-process relay)', () => {
 
     // meanwhile a concurrent edit lands on the room from B
     b.s.nested.a.set(5);
-    flush();
+    await flush();
 
     proposal.commit(); // approve: emits to the room
-    flush();
+    await flush();
 
     // the agent's title AND B's concurrent edit both survive
     expect(a.s().title).toBe('agent-proposed');
@@ -484,7 +495,7 @@ describe('meshSync (full loop over an in-process relay)', () => {
     expect(b.s()).toEqual(a.s());
   });
 
-  it('folds deletes into the room root: a late joiner never resurrects removed keys', () => {
+  it('folds deletes into the room root: a late joiner never resurrects removed keys', async () => {
     const relay = createRelay();
     const a = TestBed.runInInjectionContext(() => {
       const s = signal<Record<string, unknown>>({ keep: 1, drop: 2 });
@@ -500,13 +511,15 @@ describe('meshSync (full loop over an in-process relay)', () => {
       delete next['drop'];
       return next;
     });
-    flush();
+    await flush();
 
     const b = peer(relay, 'wb');
+    await flush();
+
     expect(b.s() as object).toEqual({ keep: 1 });
   });
 
-  it('reports the close code through onDisconnect', () => {
+  it('reports the close code through onDisconnect', async () => {
     const relay = createRelay();
     const inner = directTransport(relay, { writer: 'wa' });
     let current: ReturnType<typeof inner> | null = null;
@@ -519,12 +532,12 @@ describe('meshSync (full loop over an in-process relay)', () => {
         onDisconnect: (code, reason) => seen.push([code, reason]),
       }),
     );
-    flush();
+    await flush();
     current!.close();
     expect(seen).toEqual([[1000, '']]);
   });
 
-  it('reconnects via delta and rebases offline local writes onto the room', () => {
+  it('reconnects via delta and rebases offline local writes onto the room', async () => {
     vi.useFakeTimers();
     try {
       const relay = createRelay();
@@ -539,20 +552,22 @@ describe('meshSync (full loop over an in-process relay)', () => {
         });
         return { s, mesh };
       });
+      await flush();
       const b = peer(relay, 'wb');
-      flush();
+      await flush();
       expect(a.mesh.status()).toBe('live');
 
       current!.close();
       expect(a.mesh.status()).toBe('reconnecting');
 
       a.s.nested.a.set(7);
-      flush();
+      await flush();
       b.s.title.set('while-a-was-away');
-      flush();
+      await flush();
       expect(a.s().title).toBe('init');
 
       vi.advanceTimersByTime(700);
+      await flush();
 
       expect(a.mesh.status()).toBe('live');
       expect(a.s()).toEqual({
@@ -565,28 +580,29 @@ describe('meshSync (full loop over an in-process relay)', () => {
     }
   });
 
-  it('ejects a policy-violating writer without disturbing the healthy peer', () => {
+  it('ejects a policy-violating writer without disturbing the healthy peer', async () => {
     const ejections: string[] = [];
     const relay = createRelay({
       policy: { canWrite: (_ctx, path) => path[0] !== 'title' },
     });
     const a = peer(relay, 'wa', { onEject: (r) => ejections.push(r) });
+    await flush();
     const b = peer(relay, 'wb');
-    flush();
+    await flush();
 
     a.s.title.set('forbidden');
-    flush();
+    await flush();
 
     expect(a.mesh.status()).toBe('ejected');
     expect(ejections).toEqual(['can-write']);
     expect(b.mesh.status()).toBe('live');
 
     b.s.nested.a.set(5);
-    flush();
+    await flush();
     expect(b.s().nested.a).toBe(5);
   });
 
-  it('emit-side policy honesty: a locally-invalid write never reaches the wire, and the eject matches the relay outcome', () => {
+  it('emit-side policy honesty: a locally-invalid write never reaches the wire, and the eject matches the relay outcome', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const violations: unknown[] = [];
@@ -600,10 +616,10 @@ describe('meshSync (full loop over an in-process relay)', () => {
         onEject: (reason) => ejections.push(reason),
       });
       const b = peer(relay, 'wb');
-      flush();
+      await flush();
 
       a.s.title.set('forbidden');
-      flush();
+      await flush();
 
       // same outcome the relay-side test above produces — one hop early
       expect(a.mesh.status()).toBe('ejected');
@@ -617,12 +633,15 @@ describe('meshSync (full loop over an in-process relay)', () => {
     }
   });
 
-  it('carries presence: roster on join, live updates, gone on close', () => {
+  it('carries presence: roster on join, live updates, gone on close', async () => {
     const relay = createRelay();
     const a = peer(relay, 'wa');
+    await flush();
     a.mesh.setPresence({ section: 'pricing' });
 
     const b = peer(relay, 'wb');
+    await flush();
+
     expect(b.mesh.peers().map((p) => p.writer)).toEqual(['wa']);
 
     b.mesh.setPresence({ section: 'notes' });
@@ -632,7 +651,7 @@ describe('meshSync (full loop over an in-process relay)', () => {
     expect(b.mesh.peers()).toEqual([]);
   });
 
-  it('holds writes made while connecting and flushes them on welcome (async transport)', () => {
+  it('holds writes made while connecting and flushes them on welcome (async transport)', async () => {
     const relay = createRelay();
     const inner = directTransport(relay, { writer: 'wa' });
     const queue: (() => void)[] = [];
@@ -658,20 +677,24 @@ describe('meshSync (full loop over an in-process relay)', () => {
 
     expect(a.mesh.status()).toBe('connecting');
     a.s.title.set('written-before-welcome');
-    flush();
+    await flush();
     expect(relay.room('case-1')).toBeUndefined();
 
-    drain();
-    drain();
-    drain();
-    drain();
+    for (let i = 0; i < 6; i++) {
+      drain();
+      await flush();
+    }
 
     expect(a.mesh.status()).toBe('live');
-    expect(relay.room('case-1')!.seq).toBeGreaterThanOrEqual(2);
+    // the room is created by one seed, which carries the write made before the welcome
+    expect(relay.room('case-1')!.seq).toBe(1);
     expect(a.s().title).toBe('written-before-welcome');
+    const late = peer(relay, 'wl');
+    await flush();
+    expect(late.s().title).toBe('written-before-welcome');
   });
 
-  it('snapshot reconnect does NOT resurrect acked-and-superseded local writes', () => {
+  it('snapshot reconnect does NOT resurrect acked-and-superseded local writes', async () => {
     vi.useFakeTimers();
     try {
       const relay = createRelay({ journalLimit: 2 });
@@ -686,24 +709,26 @@ describe('meshSync (full loop over an in-process relay)', () => {
         });
         return { s, mesh };
       });
+      await flush();
       const b = peer(relay, 'wb');
-      flush();
+      await flush();
 
       a.s.title.set('mine');
-      flush();
+      await flush();
       b.s.title.set('theirs');
-      flush();
+      await flush();
       expect(a.s().title).toBe('theirs');
 
       current!.close();
       b.s.nested.a.set(1);
-      flush();
+      await flush();
       b.s.nested.b.set(2);
-      flush();
+      await flush();
       b.s.nested.a.set(3);
-      flush();
+      await flush();
 
       vi.advanceTimersByTime(700);
+      await flush();
 
       expect(a.mesh.status()).toBe('live');
       expect(a.s().title).toBe('theirs');
@@ -713,7 +738,7 @@ describe('meshSync (full loop over an in-process relay)', () => {
     }
   });
 
-  it('re-seeds when the relay room was recreated (epoch change)', () => {
+  it('re-seeds when the relay room was recreated (epoch change)', async () => {
     vi.useFakeTimers();
     try {
       const relayA = createRelay();
@@ -729,51 +754,54 @@ describe('meshSync (full loop over an in-process relay)', () => {
         });
         return { s, mesh };
       });
+      await flush();
       a.s.title.set('survives-restart');
-      flush();
+      await flush();
       expect(relayA.room('case-1')!.seq).toBeGreaterThanOrEqual(2);
 
       relay = createRelay();
       current!.close();
       vi.advanceTimersByTime(700);
+      await flush();
 
       expect(a.mesh.status()).toBe('live');
       expect(relay.room('case-1')!.seq).toBeGreaterThanOrEqual(1);
       const c = peer(relay, 'wc');
+      await flush();
       expect(c.s().title).toBe('survives-restart');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('after ejection, local writes keep working locally and never resume the connection', () => {
+  it('after ejection, local writes keep working locally and never resume the connection', async () => {
     const relay = createRelay({
       policy: { canWrite: (_ctx, path) => path[0] !== 'title' },
     });
     const a = peer(relay, 'wa');
-    flush();
+    await flush();
     a.s.title.set('forbidden');
-    flush();
+    await flush();
     expect(a.mesh.status()).toBe('ejected');
     expect(a.mesh.peers()).toEqual([]);
 
     a.s.nested.a.set(42);
-    flush();
+    await flush();
     expect(a.s().nested.a).toBe(42);
     expect(a.mesh.status()).toBe('ejected');
   });
 
-  it('applies per-path preserve across the mesh', () => {
+  it('applies per-path preserve across the mesh', async () => {
     const relay = createRelay();
     const policies = [{ path: 'title', merge: preserve }];
     const a = peer(relay, 'wa', { policies });
-    flush();
+    await flush();
     const b = peer(relay, 'wb', { policies });
-    flush();
+    await flush();
 
     a.s.title.set('A');
     b.s.title.set('B');
-    flush();
+    await flush();
 
     expect(a.s().title).toEqual(b.s().title);
     if (isConflicted(a.s().title)) {
@@ -893,10 +921,13 @@ describe('ingress validation (client ↔ relay twin)', () => {
     }
   });
 
-  it('a malicious direct-peer envelope (control-char origin) is rejected at the receiving client, no relay involved', () => {
+  it('a malicious direct-peer envelope (control-char origin) is rejected at the receiving client, no relay involved', async () => {
     let push: (msg: WireServerMsg) => void = () => undefined;
+    let rid: number | undefined;
     const transport: MeshTransportFactory = () => ({
-      send: () => undefined,
+      send: (m) => {
+        if (m.t === 'hello') rid = m.rid;
+      },
       close: () => undefined,
       onMessage: (cb) => {
         push = cb;
@@ -909,6 +940,51 @@ describe('ingress validation (client ↔ relay twin)', () => {
       const m = meshSync(st, { room: 'p2p', writer: 'w', transport });
       return { s: st, mesh: m };
     });
+    // an envelope before the connection's welcome is dropped unread, so the welcome comes first
+    for (let i = 0; i < 30; i++) {
+      await Promise.resolve();
+      TestBed.tick();
+    }
+    push({
+      t: 'welcome',
+      room: 'p2p',
+      rid,
+      seq: 0,
+      instance: 'i',
+      lineage: 'L',
+      index: 0,
+      replayBase: 0,
+      empty: false,
+      schemaVersion: 0,
+      peers: [],
+      members: [],
+      mode: 'snapshot',
+      registers: [
+        {
+          path: [],
+          siblings: [
+            {
+              kind: 'set',
+              value: initial(),
+              writer: 'seed',
+              origin: 'seed',
+              hlc: { p: 1, l: 0 },
+              epoch: 0,
+            },
+          ],
+          water: {},
+        },
+      ],
+      wm: {},
+      reason: 'genesis',
+      policy: 'replay',
+      extent: {},
+      preCutMax: {},
+      firstStamps: {},
+      receipts: {},
+      ranges: {},
+      settled: {},
+    } as unknown as WireServerMsg);
 
     // a direct peer (no relay sequencing this) sends a forged envelope with a control char in origin
     push({
@@ -916,7 +992,7 @@ describe('ingress validation (client ↔ relay twin)', () => {
       room: 'p2p',
       env: {
         proto: OP_PROTO_VERSION,
-        instance: '',
+        instance: 'i',
         origin: `x${CTRL}y`,
         writer: 'w2',
         version: 1,
@@ -951,8 +1027,10 @@ describe('meshSync: the acknowledgement barrier', () => {
   }
   const flush = () => TestBed.tick();
   const settle = async (turns = 30) => {
-    for (let i = 0; i < turns; i++) await Promise.resolve();
-    flush();
+    for (let i = 0; i < turns; i++) {
+      await Promise.resolve();
+      flush();
+    }
   };
 
   /** A relay that will not confirm durability until the test says so. */
@@ -970,6 +1048,7 @@ describe('meshSync: the acknowledgement barrier', () => {
   it('stays unacked until the relay confirms the write, then resolves', async () => {
     const { relay, release } = heldRelay();
     const a = peer(relay, 'wa');
+    await settle();
 
     a.s.title.set('pending');
     flush();
@@ -994,8 +1073,10 @@ describe('meshSync: the acknowledgement barrier', () => {
   it('resolves at once when nothing is outstanding', async () => {
     const relay = createRelay();
     const a = peer(relay, 'wa');
+    await settle();
     a.s.title.set('landed');
     flush();
+    await settle();
 
     expect(a.mesh.acked()).toBe(true);
     await expect(a.mesh.whenAcked()).resolves.toBeUndefined();
@@ -1005,11 +1086,14 @@ describe('meshSync: the acknowledgement barrier', () => {
     // the relay refuses writes under `nested` and never confirms durability; the client runs
     // no emit-side policy, so the refusal arrives as an ejection one hop later, with a write
     // still unacknowledged
+    // the room's creating seed is stored at once: a write made while it is pending would wait for it
     const relay = createRelay({
-      onCommit: () => new Promise<void>(() => undefined),
+      onCommit: (_room, env) =>
+        env.seed ? Promise.resolve() : new Promise<void>(() => undefined),
       policy: { canWrite: (_ctx, path) => path[0] !== 'nested' },
     });
     const a = peer(relay, 'wa');
+    await settle();
 
     a.s.title.set('outstanding');
     flush();
@@ -1030,6 +1114,7 @@ describe('meshSync: the acknowledgement barrier', () => {
   it('rejects when the caller closes while a write is outstanding', async () => {
     const { relay } = heldRelay();
     const a = peer(relay, 'wa');
+    await settle();
     a.s.title.set('outstanding');
     flush();
     await settle();

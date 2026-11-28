@@ -1,22 +1,23 @@
 import { TestBed } from '@angular/core/testing';
 import { createRelay, type SeqEnvelope } from '@mmstack/mesh-protocol';
 import {
-  OP_PROTO_VERSION,
   store,
   tabSync,
-  type AsyncStore,
+  type JournalStore,
   type OpEnvelope,
   type TabSyncBus,
 } from '@mmstack/primitives/core';
 import { vi } from 'vitest';
 import { meshSync, type MeshSyncOptions } from '../mesh-sync';
-import { directTransport } from '../transport';
+import { mapJournalStore } from '../testing/journal-kv';
+import { directTransport, type MeshTransportFactory } from '../transport';
 
 /**
  * Origin fencing: a dot is `(origin, hlc)`, so convergence stands on every replica minting
  * on an origin nobody else uses. These tests pin the two boundary cases: tabs (each tab is
  * its own replica → its own origin) and cloned persisted storage (the classic dot-reuse
- * killer).
+ * killer). An outbox's origin belongs to its journal, so the clones of one outbox are one
+ * writer: the relay fences them by displacement and by admitting each version once.
  */
 
 type State = { title: string; n: number };
@@ -51,16 +52,9 @@ class FakeBus implements TabSyncBus {
   }
 }
 
-function memStore(): { store: AsyncStore; backing: Map<string, unknown> } {
+function memStore(): { store: JournalStore; backing: Map<string, unknown> } {
   const backing = new Map<string, unknown>();
-  return {
-    backing,
-    store: {
-      get: (k) => backing.get(k),
-      set: (k, v) => void backing.set(k, v),
-      del: (k) => void backing.delete(k),
-    },
-  };
+  return { backing, store: mapJournalStore(backing) };
 }
 
 async function settle(): Promise<void> {
@@ -71,16 +65,45 @@ async function settle(): Promise<void> {
   }
 }
 
-const offlineEnv = (): OpEnvelope => ({
-  proto: OP_PROTO_VERSION,
-  instance: '',
-  origin: 'A',
-  writer: 'wa',
-  version: 1,
-  hlc: { p: 1_700_000_000_000, l: 0 },
-  policyVersion: 0,
-  ops: [{ kind: 'set', path: ['n'], next: 42, prev: 0, cites: [], epoch: 0 }],
+const deadTransport: MeshTransportFactory = () => ({
+  send: () => undefined,
+  onMessage: () => () => undefined,
+  onClose: () => () => undefined,
+  close: () => undefined,
 });
+
+/**
+ * What a tab that wrote `n = 42` offline and never reached the room leaves on its disk: a stored
+ * journal with its origin and one pending write. Returned as two byte clones of that disk.
+ */
+async function clonedOfflineJournal(): Promise<
+  [ReturnType<typeof memStore>, ReturnType<typeof memStore>, string]
+> {
+  const disk = memStore();
+  const t = TestBed.runInInjectionContext(() => {
+    const s = store<State>(initial());
+    const mesh = meshSync(s, {
+      room: 'clone',
+      writer: 'wa',
+      transport: deadTransport,
+      outbox: { key: 'k', store: disk.store, crossTab: 'off' },
+    });
+    return { s, mesh };
+  });
+  await settle();
+  t.s.n.set(42);
+  await settle();
+  const origin = t.mesh.origin();
+  t.mesh.close();
+  await settle();
+  if (!origin) throw new Error('the offline tab never stored its origin');
+  const clone = () => {
+    const c = memStore();
+    for (const [k, v] of disk.backing) c.backing.set(k, structuredClone(v));
+    return c;
+  };
+  return [clone(), clone(), origin];
+}
 
 describe('origin fencing', () => {
   beforeEach(() => {
@@ -143,14 +166,10 @@ describe('origin fencing', () => {
     witness.s.title.set('room');
     await settle();
 
-    // the same persisted outbox, byte-cloned onto two disks (backup restore, profile copy)
-    const persisted = { origin: 'A', version: 1, envs: [offlineEnv()] };
-    const disk1 = memStore();
-    disk1.backing.set('k', structuredClone(persisted));
-    const disk2 = memStore();
-    disk2.backing.set('k', structuredClone(persisted));
+    // the same stored outbox, byte-cloned onto two disks (backup restore, profile copy)
+    const [disk1, disk2, A] = await clonedOfflineJournal();
 
-    const boot = (disk: AsyncStore, over?: Partial<MeshSyncOptions>) =>
+    const boot = (disk: JournalStore, over?: Partial<MeshSyncOptions>) =>
       TestBed.runInInjectionContext(() => {
         const s = store<State>(initial());
         const mesh = meshSync(s, {
@@ -174,7 +193,7 @@ describe('origin fencing', () => {
 
     // the duplicate is dedup'd by (origin, version): nothing double-applies, all converge
     expect(
-      seen.filter((e) => e.origin === 'A' && e.version === 1).length,
+      seen.filter((e) => e.origin === A && e.version === 1).length,
     ).toBeGreaterThanOrEqual(1);
     expect(witness.s()).toEqual({ title: 'room', n: 42 });
     expect(a2.s()).toEqual(witness.s());
@@ -183,21 +202,21 @@ describe('origin fencing', () => {
     witness.mesh.close();
   });
 
-  it('per-boot origin fencing: two clones of one outbox mint DISTINCT origins, so new writes never collide', async () => {
-    // The classic dot-reuse killer: one persisted outbox byte-cloned onto two disks. Each boot mints
-    // a FRESH origin and only RESENDS the persisted tail verbatim under its recorded origin (origin
-    // 'A'). So the two clones resend an identical 'A' envelope (a duplicate, dedup'd at receivers)
-    // while every NEW write lands on the clone's own fresh origin. Two distinct origins cannot share
-    // a dot, so nothing collides and both clones converge.
-    const persisted = { origin: 'A', version: 1, envs: [offlineEnv()] };
-    const disk1 = memStore();
-    disk1.backing.set('k', structuredClone(persisted));
-    const disk2 = memStore();
-    disk2.backing.set('k', structuredClone(persisted));
+  it('two clones of one outbox continue ONE origin: the offline write is admitted once, and the clones displace each other instead of minting side by side', async () => {
+    // One persisted outbox byte-cloned onto two disks. The origin belongs to the journal, so both
+    // clones continue it: to the room they are one writer. A second hello from an origin displaces
+    // the first connection, so at most one clone holds the seat at a time, and the relay admits
+    // each (origin, version) once. Two clones that both write may still lose a write, as two
+    // lockless tabs on one key do (crossTab 'off'): coordinating them is the application's duty.
+    const [disk1, disk2, A] = await clonedOfflineJournal();
 
-    // one shared relay (room): both clones join, each resends the 'A' tail, then writes on its own
-    const relay = createRelay();
-    const boot = (disk: AsyncStore, writer: string) =>
+    const seen: SeqEnvelope[] = [];
+    const relay = createRelay({
+      onCommit: (_r, env) => {
+        seen.push(env);
+      },
+    });
+    const boot = (disk: JournalStore, writer: string) =>
       TestBed.runInInjectionContext(() => {
         const s = store<State>(initial());
         const mesh = meshSync(s, {
@@ -210,25 +229,33 @@ describe('origin fencing', () => {
       });
 
     // both boot as 'wa' — the writer the tail was recorded under (a byte clone is the same
-    // principal on two disks; a tail under a FOREIGN writer is dropped at restore, not resent)
+    // principal on two disks; a tail under a FOREIGN writer is judged at restore, never resent)
     const a1 = boot(disk1.store, 'wa');
     const a2 = boot(disk2.store, 'wa');
     await settle();
 
-    const pinned1 = (disk1.backing.get('k') as { origin: string }).origin;
-    const pinned2 = (disk2.backing.get('k') as { origin: string }).origin;
-    expect(pinned1).not.toBe('A'); // fresh origin minted, the persisted 'A' is NOT reused for minting
-    expect(pinned2).not.toBe('A');
-    expect(pinned1).not.toBe(pinned2); // the two clones fenced onto distinct origins
+    expect(a1.mesh.origin()).toBe(A); // the journal's origin, continued
+    expect(a2.mesh.origin()).toBe(A); // by both clones
 
-    // both applied the resent offline tail (n=42) and converge after independent fresh-origin writes
     expect(a1.s().n).toBe(42); // the cloned offline edit reached the room
     expect(a2.s().n).toBe(42);
+    const carrying42 = seen.filter((e) =>
+      e.ops.some(
+        (o) =>
+          o.kind === 'set' &&
+          (o.path.length === 0
+            ? (o.next as State | undefined)?.n === 42
+            : o.path[0] === 'n' && o.next === 42),
+      ),
+    );
+    expect(carrying42.map((e) => e.origin)).toEqual([A]); // admitted once, on the one origin
+
     a1.s.title.set('from-1');
     await settle();
-    expect(a2.s().title).toBe('from-1'); // a1's fresh-origin write reached a2
-    expect(a1.s()).toEqual(a2.s()); // no divergence: distinct origins never mint a colliding dot
-    expect(a1.s()).toEqual({ title: 'from-1', n: 42 });
+    const live = [a1, a2].filter((t) => t.mesh.status() === 'live');
+    expect(live.length).toBeLessThanOrEqual(1); // one origin, one seat
+    const versions = seen.filter((e) => e.origin === A).map((e) => e.version);
+    expect(new Set(versions).size).toBe(versions.length); // no dot admitted twice
 
     a1.mesh.close();
     a2.mesh.close();

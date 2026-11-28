@@ -26,9 +26,9 @@ import {
 /**
  * IMPL: the relay model's schedules and outside-in checker, pointed at the real relay.
  *
- * The subject is `createRelay`, never a copy of the model's `Relay`. Every block under a "model lines A-B"
- * banner is re-declared from `room-creation.model.spec.ts` (which is not edited) and changed only at its
- * seams. The seam written here is a test host and the members' sockets (`Rig`).
+ * The subject is `createRelay`, never a copy of the model's `Relay`. Every block under a "from the model"
+ * banner is re-declared from `room-creation.model.spec.ts` and changed only at its seams; a change to a
+ * rule there is made here too, in the same words. The seam written here is a test host and the members' sockets (`Rig`).
  *
  * The world:
  *  - the host records every row and envelope handed to `onRow` and `onCommit`, with the state beside it
@@ -47,6 +47,8 @@ import {
  *    (so an admitted write roots the room); a misshapen seed is a marked leaf `set`; a malformed envelope has
  *    an empty path segment; a write the room policy forbids sets a value the test policy refuses; a write the
  *    gates refuse cites a dot the room does not hold (`verifyCitations` on); versions are `schemaVersion`.
+ *    An envelope drawn under another member's origin goes out on the sender's own connection with the
+ *    sender's writer, so only its origin differs; the oracle expects its sender ejected for 'origin-mismatch'.
  *  - cuts: a replay cut is `relay.cut` with reason `compaction`; a discard cut is reason `rollback` with a
  *    rooted seed. An answer is read where it was delivered: a drop frame, the echo to the connection whose
  *    receive made the commit (`admitted`), a welcome, the eject frame naming the member's writer.
@@ -91,7 +93,7 @@ import {
  *    nothing durable loses the room, and the next room starts a new storage life for seqNamesInstance.
  */
 
-// ---- model lines 172-216: reasons, checks, the envelope and the generation fields ----
+// ---- from the model: reasons, checks, the envelope and the generation fields ----
 type Policy = 'replay' | 'discard';
 type Reason =
   | 'generation'
@@ -100,7 +102,7 @@ type Reason =
   | 'order'
   | 'seeded'
   | 'citation';
-type Ejection = 'malformed' | 'seed-shape' | 'policy';
+type Ejection = 'malformed' | 'seed-shape' | 'origin-mismatch' | 'policy';
 type Check =
   | 'generation'
   | 'schema'
@@ -127,9 +129,9 @@ type GenFields = {
   readonly index: number;
   readonly replayBase: number;
 };
-// ---- end of model lines 172-216 ----
+// ---- end of reasons, checks, the envelope and the generation fields ----
 
-// ---- model lines 250-262: a stored generation record and the checkpoint, as the oracle reads them ----
+// ---- from the model: a stored generation record and the checkpoint, as the oracle reads them ----
 // a stored generation record as a host may hand it back: any field may be missing or of the wrong type
 type StoredGen = { readonly [K in keyof GenFields]?: unknown };
 type Checkpoint = {
@@ -143,9 +145,9 @@ type Checkpoint = {
   readonly refusals: readonly (readonly [string, Reason])[];
   readonly receipts: readonly string[];
 };
-// ---- end of model lines 250-262 ----
+// ---- end of the stored generation record and the checkpoint ----
 
-// ---- model lines 277-296: welcomes and answers as delivered ----
+// ---- from the model: welcomes and answers as delivered ----
 type Variant = 'snapshot' | 'delta' | 'up-to-date';
 type Hello = { readonly inst?: string; readonly seq?: number };
 type Welcome = GenFields & {
@@ -166,18 +168,18 @@ type Out =
       readonly reason: Reason | 'admitted';
     }
   | { readonly kind: 'eject'; readonly to: string; readonly reason: Ejection };
-// ---- end of model lines 277-296 ----
+// ---- end of welcomes and answers as delivered ----
 
-// ---- model lines 391-399: the run configuration (the mutant and swap knobs are the model's; here only the rule) ----
+// ---- from the model: the run configuration (the mutant and swap knobs are the model's; here only the rule) ----
 type Rule = 'lineageAndBase' | 'baseOnly' | 'strict';
 type Cfg = {
   readonly rule?: Rule;
 };
 
 const keyOf = (o: string, v: number): string => `${o}@${v}`;
-// ---- end of model lines 391-399 ----
+// ---- end of the run configuration ----
 
-// ---- model lines 431-444: the generation fields and the invalid stored shapes ----
+// ---- from the model: the generation fields and the invalid stored shapes ----
 const FIELDS = ['lineage', 'inst', 'index', 'replayBase'] as const;
 
 // stored generation records that break one rule of meaning or type; each restores as legacy
@@ -192,7 +194,7 @@ const INVALID: readonly (readonly [string, (g: GenFields) => StoredGen])[] = [
   ['baseNegative', (g) => ({ ...g, replayBase: -1 })],
   ['baseFraction', (g) => ({ ...g, replayBase: 0.5 })],
 ];
-// ---- end of model lines 431-444 ----
+// ---- end of the generation fields and the invalid stored shapes ----
 
 // ---- the seam: the test host, the members' sockets and the real relay ----
 /** Node's `setImmediate`: it runs after every queued microtask (the spec config has no Node types). */
@@ -721,7 +723,7 @@ class Rig {
 }
 // ---- end of the seam ----
 
-// ---- model lines 1002-2184: the oracle (World); seams changed ----
+// ---- from the model: the oracle (World); seams changed ----
 // THE ORACLE. It is built only from the schedule (joins, leaves, sends, cuts with their policy, persists,
 // crashes, hydrates, evictions) and from what the relay delivered or stored. It keeps its own history of
 // rows, never reads the relay's maps, and counts generations, bases and emptiness for itself.
@@ -1252,13 +1254,19 @@ class World {
       this.rig.receive(m, env, gateRefuses);
       return this.after();
     }
-    const { want, check } = this.judge(g, env, gateRefuses);
+    const { want, check } = this.judge(g, m, env, gateRefuses);
     this.now = null;
-    if (want === 'malformed' || want === 'seed-shape' || want === 'policy') {
+    if (
+      want === 'malformed' ||
+      want === 'seed-shape' ||
+      want === 'origin-mismatch' ||
+      want === 'policy'
+    ) {
       this.members.delete(m);
       this.dropMember(m);
       this.ejected = true;
       this.ejectedFor.add(want);
+      if (want === 'origin-mismatch') this.reached.add('otherOriginEjected');
       if (want === 'policy' && env.seed) this.reached.add('policySeedEjected');
       if (want === 'malformed' && env.seed && !env.rootShape)
         this.reached.add('malformedMisshapenSeed');
@@ -1284,7 +1292,6 @@ class World {
         });
       if ((check === 'seeded' || check === 'gate') && want !== 'admitted')
         this.rows.push({ k: 'refuse', g, o: env.o, v: env.v, reason: want });
-      if (env.o !== m) this.reached.add('forwarded');
       if (want === 'schema') {
         this.reached.add('queued:schema');
         if ((env.schema as number) >= this.schema(this.durable))
@@ -1298,6 +1305,12 @@ class World {
     const wellFormedSeed = env.seed && env.rootShape && !env.malformed;
     const written = this.rig.groups.length;
     this.rig.receive(m, env, gateRefuses);
+    for (const gr of this.rig.groups.slice(written))
+      if (gr.env && gr.env.origin !== m)
+        this.fail(
+          'admittedFromOwnSeat',
+          `${m} sent ${gr.env.origin}@${gr.env.version} and it was admitted`,
+        );
     if (env.seed)
       for (const gr of this.rig.groups.slice(written))
         if (kindsOf(gr).includes('cut'))
@@ -1308,11 +1321,13 @@ class World {
   // the stated admission order, with every predicate read off the oracle's own rows
   private judge(
     g: SGen,
+    from: string,
     env: Env,
     gateRefuses: boolean,
   ): { want: Reason | 'admitted' | Ejection; check?: Check } {
     if (env.malformed) return { want: 'malformed' };
     if (env.seed && !env.rootShape) return { want: 'seed-shape' };
+    if (env.o !== from) return { want: 'origin-mismatch' };
     const rows = this.rows.slice(this.roomStart);
     const same = (r: SRow) =>
       (r.k === 'admit' || r.k === 'refuse') && r.o === env.o && r.v === env.v;
@@ -2097,9 +2112,9 @@ class World {
       );
   }
 }
-// ---- end of model lines 1002-2184 ----
+// ---- end of the oracle ----
 
-// ---- model lines 2186-2673: the PRNG, the schedule generator, the sweeps, the reach lists ----
+// ---- from the model: the PRNG, the schedule generator, the sweeps, the reach lists ----
 function rngOf(seed: number): () => number {
   let s = seed >>> 0;
   return () => {
@@ -2565,7 +2580,7 @@ const REACHED = [
   'kept:refusal:citation',
   'kept:refusal:seeded',
   'forgottenAfterCut',
-  'forwarded',
+  'otherOriginEjected',
   'hydrate:gen+empty',
   'hydrate:gen+noEmpty',
   'hydrate:noGen+empty',
@@ -2624,9 +2639,9 @@ const NEVER = [
   'unmarkedAboveRoom',
   'unmarkedAtRoom',
 ];
-// ---- end of model lines 2186-2673 ----
+// ---- end of the PRNG, the schedule generator, the sweeps, the reach lists ----
 
-// ---- model lines 3170-3201: envelope helpers of the pinned schedules ----
+// ---- from the model: envelope helpers of the pinned schedules ----
 // a fresh envelope stamped with the generation the sender learned from its last welcome; an ordinary one
 // carries no schema version, a seed carries the version of that welcome
 const env = (w: World, m: string, extra: Partial<Env> = {}): Env => {
@@ -2659,7 +2674,7 @@ const clean = (w: World): string[] => {
   w.finish();
   return [...w.broken.keys()].sort();
 };
-// ---- end of model lines 3170-3201 ----
+// ---- end of envelope helpers ----
 
 // ---- the smoke test of the world ----
 describe('IMPL relay room creation: the world', () => {
@@ -2683,7 +2698,7 @@ describe('IMPL relay room creation: the world', () => {
 
 const LONG = 1_800_000;
 
-// ---- model lines 2675-2687: properties over random schedules ----
+// ---- from the model: properties over random schedules ----
 // shapes the generator reaches in the model that the real relay cannot be brought to, by the NON-COVERAGE
 // item that removes them
 const MIGRATION = 'a migration cut that raises the version and admits nothing';
@@ -2738,9 +2753,9 @@ describe('IMPL relay room creation: properties over random schedules', () => {
     LONG,
   );
 });
-// ---- end of model lines 2675-2687 ----
+// ---- end of properties over random schedules ----
 
-// ---- the pinned schedules of model lines 3203-5094, re-pointed ----
+// ---- from the model: the pinned schedules, re-pointed ----
 // Each test is one of the model's pinned schedules whose subject is behavior, titled as in the model. A
 // schedule changed to fit the real relay says how in its first lines (a broken variant is a row of the mutant table
 // instead of a pinned test).
@@ -3202,6 +3217,29 @@ describe('IMPL relay room creation: pinned schedules for refusals, drops and evi
     w.send('a', env(w, 'a'));
     await w.settle();
     expect(w.told('a')).toEqual(['schema', 'admitted']);
+    expect(clean(w)).toEqual([]);
+  });
+});
+
+describe('IMPL relay room creation: pinned schedule for an envelope under another origin', () => {
+  it("IMPL relay: an envelope sent under another member's origin ejects its sender and writes nothing; the origin's own send of it is admitted", async () => {
+    const w = new World();
+    w.join('a');
+    w.join('b');
+    await w.settle();
+    const written = w.rig.groups.length;
+    const theirs = env(w, 'b');
+    w.send('a', theirs);
+    await w.settle();
+    expect([w.told('a'), w.welcomes('a').length]).toEqual([
+      ['origin-mismatch'],
+      1,
+    ]);
+    expect([w.told('b'), w.rig.groups.length - written]).toEqual([[], 0]);
+    w.send('b', theirs);
+    await w.settle();
+    expect([w.told('b'), w.welcomes('b').length]).toEqual([['admitted'], 1]);
+    expect(w.rig.groups.slice(written).map(kindsOf)).toEqual(['admit']);
     expect(clean(w)).toEqual([]);
   });
 });

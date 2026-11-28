@@ -148,6 +148,12 @@ export type RelayOptions = {
   /** Seq-envelopes retained per room for delta answers (default 1000; 0 keeps none, every behind client gets a snapshot). Trimming the tail is also when the room garbage-collects settled register evidence. */
   readonly journalLimit?: number;
   readonly now?: () => number;
+  /**
+   * Observation of a tripwire violation, called before anyone else hears of the ejection and after
+   * the offender is already refused. The ejection completes although the hook throws, and the
+   * throw then reaches the caller; if the ejection's own work throws as well (a host hook of a cut
+   * it causes), that error is the one the caller gets.
+   */
   readonly onViolation?: (room: string, violation: PolicyViolation) => void;
   /**
    * A room this relay arms cuts for cannot be cut as it stands: hydrated with no live `set` in
@@ -273,7 +279,8 @@ export type RelayOptions = {
     reason: Exclude<DropMsg['reason'], 'compacting'>,
   ) => void;
   /**
-   * Observation of a rejected hello: an ejected writer knocking again (`'unauthorized'`), a
+   * Observation of a rejected hello: an ejected writer knocking again or a hello that
+   * {@link RelayOptions.canJoin} refused (`'unauthorized'`), a
    * hello whose request id, origin, instance or schema version is invalid (`'malformed'`), or
    * a client whose proto / policy-version / schema pin is behind the room's. The client
    * already receives the `reject` message; this is the server-side trace for an audit
@@ -294,6 +301,24 @@ export type RelayOptions = {
    * synchronous and never awaited.
    */
   readonly onJoin?: (room: string, ctx: PrincipalCtx, origin: string) => void;
+  /**
+   * The host's gate at the hello: may this authenticated principal take the seat of `origin` in
+   * `room`? Asked at every hello that would take a seat (a first hello, a reconnect, a second
+   * hello on one connection), after every other check of the hello has passed and before anything
+   * of the join happens. A refusal rejects the hello `'unauthorized'` (told to
+   * {@link RelayOptions.onReject}): an earlier seat of the connection and the seat's holder are
+   * kept, and nobody else hears of it. A throw reaches the caller of the relay with nothing of the
+   * join done. Synchronous. Relay-side only (a direct peer-to-peer room bypasses it); omit it and
+   * every authenticated connection may take any seat, so the relay trusts its members not to use
+   * each other's origins. It answers and does nothing else: it must not call back into the relay
+   * (deliver a frame, disconnect, cut, unload) before it returns, and one that does gets no
+   * guarantee.
+   */
+  readonly canJoin?: (
+    ctx: PrincipalCtx,
+    room: string,
+    origin: string,
+  ) => boolean;
   /**
    * ICE servers issued to peer links in every welcome. The function form is called per welcome
    * with the room and the welcomed origin, for minting short-lived TURN credentials. Credentials
@@ -946,22 +971,28 @@ export function createRelay(opt: RelayOptions = {}): Relay {
       writer,
       reason: violation.reason,
     } as const;
-    opt.onViolation?.(name, violation);
-    if (ejection === 'writer') {
-      room.ejected.add(writer);
-      broadcast(room, notice);
-      // every connection goes before the census runs, so a cut never re-welcomes one of them
-      for (const held of [...room.members]) {
-        if (held.ctx.writer === writer) detach(name, room, held);
+    // marked first, so a hello the hook sends is refused; the host hears before anyone else, and a
+    // throw from it still lets the ejection complete
+    if (ejection === 'writer') room.ejected.add(writer);
+    else member.ejected = true;
+    try {
+      opt.onViolation?.(name, violation);
+    } finally {
+      if (ejection === 'writer') {
+        broadcast(room, notice);
+        // every connection goes before the census runs, so a cut never re-welcomes one of them
+        for (const held of [...room.members]) {
+          if (held.ctx.writer === writer) detach(name, room, held);
+        }
+        left(name, room);
+      } else {
+        // Only the offender learns of the ejection: the same writer's other connections would
+        // read a broadcast `eject` naming their writer as their own and go terminal with it.
+        member.socket.send(notice);
+        drop(name, room, member);
+        maybeEvictEmpty(name);
       }
-      left(name, room);
-      return;
     }
-    // Only the offender learns of the ejection: the same writer's other connections would read
-    // a broadcast `eject` naming their writer as their own and go terminal with it.
-    member.ejected = true;
-    member.socket.send(notice);
-    drop(name, room, member);
   };
 
   const dropPresence = (name: string, room: Room, member: Member): void => {
@@ -1501,6 +1532,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                 room: msg.room,
                 reason: 'unauthorized',
               });
+              maybeEvictEmpty(msg.room);
               opt.onReject?.(msg.room, ctx, 'unauthorized');
               return;
             }
@@ -1511,8 +1543,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                 reason: 'proto',
                 expected: MESH_PROTO_VERSION,
               });
-              opt.onReject?.(msg.room, ctx, 'proto', MESH_PROTO_VERSION);
               maybeEvictEmpty(msg.room);
+              opt.onReject?.(msg.room, ctx, 'proto', MESH_PROTO_VERSION);
               return;
             }
             const holds: unknown = msg.instance;
@@ -1525,8 +1557,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                 (typeof holds !== 'string' || holds === ''))
             ) {
               socket.send({ t: 'reject', room: msg.room, reason: 'malformed' });
-              opt.onReject?.(msg.room, ctx, 'malformed');
               maybeEvictEmpty(msg.room);
+              opt.onReject?.(msg.room, ctx, 'malformed');
               return;
             }
             if (msg.policyVersion !== policyVersion) {
@@ -1536,8 +1568,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                 reason: 'policy-version',
                 expected: policyVersion,
               });
-              opt.onReject?.(msg.room, ctx, 'policy-version', policyVersion);
               maybeEvictEmpty(msg.room);
+              opt.onReject?.(msg.room, ctx, 'policy-version', policyVersion);
               return;
             }
             if (
@@ -1558,6 +1590,23 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                 maybeEvictEmpty(msg.room);
               });
               opt.onReject?.(msg.room, ctx, 'schema', expected);
+              return;
+            }
+            let admitted: boolean;
+            try {
+              admitted = opt.canJoin?.(ctx, msg.room, msg.origin) ?? true;
+            } catch (cause) {
+              maybeEvictEmpty(msg.room);
+              throw cause;
+            }
+            if (!admitted) {
+              socket.send({
+                t: 'reject',
+                room: msg.room,
+                reason: 'unauthorized',
+              });
+              maybeEvictEmpty(msg.room);
+              opt.onReject?.(msg.room, ctx, 'unauthorized');
               return;
             }
 
@@ -1746,7 +1795,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                       ? { writer: ctx.writer, reason: 'rate' }
                       : env.writer !== ctx.writer
                         ? { writer: ctx.writer, reason: 'writer-mismatch' }
-                        : null;
+                        : env.origin !== member.origin
+                          ? { writer: ctx.writer, reason: 'origin-mismatch' }
+                          : null;
           if (violation) {
             eject(msg.room, room, member, violation);
             return;
@@ -1861,6 +1912,36 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           }
           const refused = gate(msg.room, room, env, ctx, info);
           if (refused) return journal(refused);
+          // above the room's version: a migration replaces every member's document and must carry
+          // the root write; a seed (the room is empty here) sets the version the room starts at.
+          // The host's policy says who may do either
+          if (
+            env.schemaVersion !== undefined &&
+            env.schemaVersion > room.schemaVersion
+          ) {
+            const seed = env.seed === true;
+            const denied: PolicyViolation | null = !(
+              seed ||
+              env.ops.some((op) => op.kind === 'set' && op.path.length === 0)
+            )
+              ? {
+                  writer: ctx.writer,
+                  reason: 'can-migrate',
+                  detail: 'unrooted',
+                }
+              : opt.policy?.canMigrate &&
+                  !opt.policy.canMigrate(ctx, msg.room, {
+                    from: room.schemaVersion,
+                    to: env.schemaVersion,
+                    seed,
+                  })
+                ? { writer: ctx.writer, reason: 'can-migrate' }
+                : null;
+            if (denied) {
+              eject(msg.room, room, member, denied);
+              return;
+            }
+          }
           // quiet: this commit arrives at least `quietMs` after the room's previous admitted commit
           const at = now();
           const quiet =

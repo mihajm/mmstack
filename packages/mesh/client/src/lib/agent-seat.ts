@@ -323,9 +323,6 @@ export function agentSeat<T extends object>(
   let ended: { status: 'closed' | 'ejected'; reason?: string } | null = null;
   let boot: SessionBoot | undefined;
 
-  // onReject fires synchronously inside receive(); the flag keeps a malformed envelope's
-  // ops (which did NOT apply) out of the change stream.
-  let rejected = false;
   let sync: OpSync<T> | undefined;
   let session: MeshSession | undefined;
 
@@ -420,7 +417,6 @@ export function agentSeat<T extends object>(
       emit: opt.emit,
       emissionFloor: (path) => floorAt(journal.state(), path),
       onReject: (_env, reason) => {
-        rejected = true;
         console.warn(
           `[@mmstack/mesh] agent seat dropped a malformed envelope (${reason})`,
         );
@@ -448,13 +444,8 @@ export function agentSeat<T extends object>(
         onStatus: (st) => {
           if (st === 'live') welcomed = true;
         },
-        onRemote: (batch) => {
-          if (rejected) {
-            rejected = false;
-            return;
-          }
-          emit({ kind: 'change', ...batch });
-        },
+        // the session tells of an envelope only once the engine has taken it
+        onRemote: (batch) => emit({ kind: 'change', ...batch }),
         onResync: (seq) => emit({ kind: 'resync', seq }),
         onDirect: (msg) => deliverGuarded(directListeners, msg),
         onCompaction: (state) => compaction.set(state),
@@ -593,6 +584,8 @@ export function agentSeat<T extends object>(
         // nothing of the seat is on storage: after an eject the session is cleared where it stands
         void session.clear().catch(() => undefined);
         wiped = true;
+        // an ended session tells no change: the view is read again here
+        refresh();
         return Promise.resolve();
       }
       return new Promise<void>((resolve, reject) => {

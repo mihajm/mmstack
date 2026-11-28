@@ -10,6 +10,7 @@ import type {
 import {
   createJournal,
   createStoreContext,
+  OP_PROTO_VERSION,
   opSync,
   store,
   storeJournalPort,
@@ -833,7 +834,7 @@ const other = (version: number, seq: number, next: string): ServerMsg => ({
   t: 'env',
   room: 'r',
   env: {
-    proto: 1,
+    proto: OP_PROTO_VERSION,
     instance: 'g1',
     origin: 'zz',
     writer: 'zz',

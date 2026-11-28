@@ -7,9 +7,9 @@ const hasControlChar = (s: string): boolean => {
 /** A non-empty string with no control character: what an origin must be, in an envelope or a hello. */
 export const isCleanId = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && !hasControlChar(v);
-/** A safe integer of 0 or more: what a hello's schema version must be. */
+/** A safe integer: what a schema version must be, in an envelope or a hello. */
 export const isSchemaVersion = (v: unknown): v is number =>
-  Number.isSafeInteger(v) && (v as number) >= 0;
+  Number.isSafeInteger(v);
 const isFiniteHlc = (h: unknown): boolean =>
   !!h &&
   typeof h === 'object' &&
@@ -39,6 +39,11 @@ export function validateEnvelope(env: OpEnvelope): string | null {
   if (!isCleanId(env.writer)) return 'writer';
   if (!isFiniteHlc(env.hlc)) return 'hlc';
   if (!Number.isInteger(env.version) || env.version <= 0) return 'version';
+  if (
+    env.schemaVersion !== undefined &&
+    !Number.isSafeInteger(env.schemaVersion)
+  )
+    return 'schema-version';
   if (!Array.isArray(env.ops)) return 'ops';
   const seenPaths = new Set<string>();
   for (const op of env.ops) {

@@ -86,6 +86,10 @@
  *    write [ejectReason].
  *  - general validation runs before the seed shape: an envelope both malformed and a misshapen seed is
  *    ejected as malformed [ejectReason].
+ *  - an envelope's origin is its sender's: one sent under another member's origin ejects its sender with
+ *    reason origin-mismatch, after the seed shape and before the generation fence. Nothing of it is written,
+ *    sequenced or answered, and only its sender hears of it [ejectReason]; every admitted envelope was sent
+ *    by the member whose origin it carries [admittedFromOwnSeat].
  *  - a room is evicted iff it has no members, is empty, has schema version 0, ejected nobody, and storage knows
  *    nothing of it: no record was written for it past its creation record (no refusal row, no restore record,
  *    no cut) and it was not hydrated from a checkpoint. Eviction is read as its storage being deleted;
@@ -162,8 +166,8 @@
  *  - a sender stamps a generation it learned from a released welcome.
  *  - instance and lineage ids are never reused, also across crashes.
  *  - the 'order' check refuses a version below the origin's highest version admitted in the generation.
- *  - a malformed envelope, a misshapen marked seed or a room policy failure ejects its sender; nothing else
- *    does. The list of ejected senders lives in memory and is lost on a crash.
+ *  - a malformed envelope, a misshapen marked seed, an envelope under another origin or a room policy
+ *    failure ejects its sender; nothing else does. The list of ejected senders lives in memory and is lost on a crash.
  */
 
 // a module, so its top-level names stay out of the other import-free model specs' global scope
@@ -177,7 +181,7 @@ type Reason =
   | 'order'
   | 'seeded'
   | 'citation';
-type Ejection = 'malformed' | 'seed-shape' | 'policy';
+type Ejection = 'malformed' | 'seed-shape' | 'origin-mismatch' | 'policy';
 type Check =
   | 'generation'
   | 'schema'
@@ -348,7 +352,7 @@ type Mutant =
   | 'legacyKeepsMaxima'
   | 'legacyKeepsAdmissions'
   | 'duplicateDeliveredAsRefusal'
-  | 'answerToOrigin'
+  | 'admitsOtherOrigin'
   | 'hydrateRewritesRefusals'
   | 'hydrateKeepsOneMaximum'
   | 'legacyIgnoresStoredEmpty'
@@ -900,7 +904,7 @@ class Relay {
       this.send(
         {
           kind: 'answer',
-          to: m === 'answerToOrigin' ? env.o : from,
+          to: from,
           o: env.o,
           v: env.v,
           reason:
@@ -928,6 +932,8 @@ class Relay {
         from,
         m === 'seedShapeAsMalformed' ? 'malformed' : 'seed-shape',
       );
+    if (env.o !== from && m !== 'admitsOtherOrigin')
+      return this.eject(from, 'origin-mismatch');
     if (m === 'schemaRemembered' && this.schemaDropped.has(key)) {
       answer('schema', false);
       return 'schema';
@@ -1420,12 +1426,18 @@ class World {
       this.relay.receive(m, env, gateRefuses);
       return this.after();
     }
-    const { want, check } = this.judge(g, env, gateRefuses);
+    const { want, check } = this.judge(g, m, env, gateRefuses);
     this.now = null;
-    if (want === 'malformed' || want === 'seed-shape' || want === 'policy') {
+    if (
+      want === 'malformed' ||
+      want === 'seed-shape' ||
+      want === 'origin-mismatch' ||
+      want === 'policy'
+    ) {
       this.members.delete(m);
       this.ejected = true;
       this.ejectedFor.add(want);
+      if (want === 'origin-mismatch') this.reached.add('otherOriginEjected');
       if (want === 'policy' && env.seed) this.reached.add('policySeedEjected');
       if (want === 'malformed' && env.seed && !env.rootShape)
         this.reached.add('malformedMisshapenSeed');
@@ -1451,7 +1463,6 @@ class World {
         });
       if ((check === 'seeded' || check === 'gate') && want !== 'admitted')
         this.rows.push({ k: 'refuse', g, o: env.o, v: env.v, reason: want });
-      if (env.o !== m) this.reached.add('forwarded');
       if (want === 'schema') {
         this.reached.add('queued:schema');
         if ((env.schema as number) >= this.schema(this.durable))
@@ -1465,6 +1476,13 @@ class World {
     const wellFormedSeed = env.seed && env.rootShape && !env.malformed;
     const written = this.storage.groups.length;
     this.relay.receive(m, env, gateRefuses);
+    for (const gr of this.storage.groups.slice(written))
+      for (const r of gr)
+        if (r.k === 'admit' && r.o !== m)
+          this.fail(
+            'admittedFromOwnSeat',
+            `${m} sent ${keyOf(r.o, r.v)} and it was admitted`,
+          );
     if (env.seed)
       for (const gr of this.storage.groups.slice(written))
         if (gr.some((r) => r.k === 'cut' || r.k === 'gen'))
@@ -1478,11 +1496,13 @@ class World {
   // the stated admission order, with every predicate read off the oracle's own rows
   private judge(
     g: SGen,
+    from: string,
     env: Env,
     gateRefuses: boolean,
   ): { want: Reason | 'admitted' | Ejection; check?: Check } {
     if (env.malformed) return { want: 'malformed' };
     if (env.seed && !env.rootShape) return { want: 'seed-shape' };
+    if (env.o !== from) return { want: 'origin-mismatch' };
     const rows = this.rows.slice(this.roomStart);
     const same = (r: SRow) =>
       (r.k === 'admit' || r.k === 'refuse') && r.o === env.o && r.v === env.v;
@@ -2612,7 +2632,7 @@ const REACHED = [
   'kept:refusal:citation',
   'kept:refusal:seeded',
   'forgottenAfterCut',
-  'forwarded',
+  'otherOriginEjected',
   'hydrate:gen+empty',
   'hydrate:gen+noEmpty',
   'hydrate:noGen+empty',
@@ -2960,9 +2980,9 @@ describe('MODEL room creation: each neutered rule breaks a named property', () =
       ['checkOrder', 'legacyForgets'],
     ],
     [
-      'an answer addressed to the origin instead of the sender',
-      { mutant: 'answerToOrigin' },
-      ['checkOrder'],
+      'an envelope under another origin admitted instead of ejecting its sender',
+      { mutant: 'admitsOtherOrigin' },
+      ['admittedFromOwnSeat', 'ejectReason'],
     ],
     [
       'a hydrate that forgets the maxima',
@@ -3789,6 +3809,43 @@ describe('MODEL room creation: pinned schedules for refusals, drops and eviction
     w.settle();
     expect(w.told('a')).toEqual(['schema', 'admitted']);
     expect(clean(w)).toEqual([]);
+  });
+});
+
+describe('MODEL room creation: pinned schedule for an envelope under another origin', () => {
+  const underOther = (cfg: Cfg) => {
+    const w = new World(cfg);
+    w.join('a');
+    w.join('b');
+    w.settle();
+    const written = w.storage.groups.length;
+    const theirs = env(w, 'b');
+    w.send('a', theirs);
+    w.settle();
+    const stored = w.storage.groups.length - written;
+    w.send('b', theirs);
+    w.settle();
+    return { w, stored };
+  };
+
+  it("an envelope sent under another member's origin ejects its sender and writes nothing; the origin's own send of it is admitted", () => {
+    const { w, stored } = underOther({});
+    expect(w.told('a')).toEqual(['origin-mismatch']);
+    expect(w.welcomes('a')).toHaveLength(1);
+    expect(stored).toBe(0);
+    expect(w.told('b')).toEqual(['admitted']);
+    expect(w.welcomes('b')).toHaveLength(1);
+    expect(clean(w)).toEqual([]);
+  });
+
+  it('admitting that envelope under the other origin is caught', () => {
+    const { w, stored } = underOther({ mutant: 'admitsOtherOrigin' });
+    expect([w.told('a'), w.told('b'), stored]).toEqual([
+      ['admitted'],
+      ['duplicate'],
+      1,
+    ]);
+    expect(clean(w)).toEqual(expect.arrayContaining(['admittedFromOwnSeat']));
   });
 });
 

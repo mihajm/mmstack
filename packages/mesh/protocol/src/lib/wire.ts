@@ -66,9 +66,11 @@ export type OpEnvelope = {
   /**
    * Present only on a MIGRATION envelope: the new `schemaVersion` this envelope
    * establishes. The relay bumps the room's schema + instance when it sequences one; normal
-   * writes omit it. A marked seed may carry it too: the data shape of the writer that creates the
+   * writes omit it. A migration carries the new document as a root `set`, and the policy's
+   * `canMigrate` may refuse it. A marked seed may carry it too: the data shape of the writer that creates the
    * room. A seed is never a migration; admitted above the room's version, it raises the room's
-   * version and cuts nothing.
+   * version and cuts nothing, and `canMigrate` is asked about it too (as a seed). Present, it must
+   * be a safe integer, or the envelope is malformed (`'schema-version'`).
    */
   readonly schemaVersion?: number;
   /**
@@ -142,7 +144,7 @@ export type HelloMsg = {
   readonly seq?: number;
   /**
    * The data shape this client speaks, older-than-room is rejected `schema`. Present, it must be
-   * a safe integer of 0 or more, or the hello is rejected `'malformed'`.
+   * a safe integer, or the hello is rejected `'malformed'`.
    */
   readonly schemaVersion?: number;
   /**
@@ -305,7 +307,8 @@ export type ServerPresenceMsg = {
  * The relay refuses a hello, or ends a connection's seat. `'malformed'`: the hello's request id,
  * origin, instance or schema version is invalid. `'displaced'`: a later hello of the same origin on another connection took
  * the seat; nothing more of this connection is admitted or answered in the room until a hello on
- * it takes the seat back.
+ * it takes the seat back. `'unauthorized'` answers a hello of a writer ejected from the room, and
+ * a hello the host's `canJoin` refuses; the connection that holds the seat hears nothing of it.
  */
 export type RejectMsg = {
   readonly t: 'reject';

@@ -67,6 +67,30 @@ export type OpPolicy = {
     info?: PolicyRoomInfo,
   ): boolean;
   /**
+   * Authority gate for raising a room's version, evaluated at the relay. A write stamped with a
+   * `schemaVersion` above the room's (`change.from`, the room's; `change.to`, the write's) either
+   * migrates the room (`change.seed` false: it cuts the room and replaces every member's
+   * document) or is the seed that the room is about to admit as its first write (`change.seed`
+   * true: the room starts at that version, and every client that declares a lower one is refused
+   * `'schema'`). The relay asks this once per such write, after every other check has passed and
+   * before anything of it happens; a seed that the room refuses `'seeded'` raises nothing and is
+   * not asked about. A denial is a violation (reason `'can-migrate'`): the sender is ejected and
+   * the room keeps its instance and its version. Relay-side only (a direct peer-to-peer room
+   * bypasses it); omit it and every writer the rest of the policy admits may raise the version.
+   * Like every hook of the policy, it answers and does nothing else: it must not call back into
+   * the relay (deliver a frame, disconnect, cut, unload) before it returns, and one that does gets
+   * no guarantee.
+   */
+  canMigrate?(
+    ctx: PrincipalCtx,
+    room: string,
+    change: {
+      readonly from: number;
+      readonly to: number;
+      readonly seed: boolean;
+    },
+  ): boolean;
+  /**
    * Refuse an envelope citing a dot the room's state does not cover at that path (a `drop`,
    * reason `'citation'`, journaled and repeated on every resend): defense in depth against
    * forged citations, which would raise a victim origin's supersession watermark and kill
@@ -126,9 +150,13 @@ export type PolicyViolation = {
     | 'ops-limit'
     | 'rate'
     | 'epoch-bump'
-    | 'unknown-citation';
+    | 'unknown-citation'
+    | 'can-migrate'
+    | 'origin-mismatch';
   /** the specific failure: the well-formedness reason for `'malformed'`, the offending
-   *  epoch vs the observed max for `'epoch-bump'`, the cited dot for `'unknown-citation'`. */
+   *  epoch vs the observed max for `'epoch-bump'`, the cited dot for `'unknown-citation'`,
+   *  `'unrooted'` for a `'can-migrate'` write that holds no root `set`. `'origin-mismatch'` is
+   *  an envelope under another origin than the one its connection said hello with in the room. */
   readonly detail?: string;
   readonly path?: readonly Key[];
 };

@@ -227,10 +227,9 @@ describe('a hello origin is checked as an envelope origin is', () => {
   });
 });
 
-describe('a hello schema version is a whole number of 0 or more', () => {
+describe('a hello schema version is a safe integer', () => {
   const bad: [string, unknown][] = [
     ['a string', '9'],
-    ['negative', -1],
     ['a fraction', 1.5],
     ['not a number', Number.NaN],
     ['null', null],
@@ -396,5 +395,191 @@ describe('the limit of a restore from a checkpoint older than the last commit', 
     const back = fresh.open('a');
     back.hello({ instance, seq: 2 });
     expect(back.welcome()?.mode).toBe('up-to-date');
+  });
+});
+
+describe('an ejection whose onViolation throws', () => {
+  it.each(['writer', 'connection'] as const)(
+    'with ejection %s still ejects the sender, and the throw reaches the caller',
+    (ejection) => {
+      const h = rig({
+        ejection,
+        onViolation: () => {
+          throw new Error('audit store down');
+        },
+      });
+      const bob = h.open('bob', 'tab-b');
+      bob.hello();
+      bob.seed();
+      const mallory = h.open('mallory', 'tab-m');
+      mallory.hello();
+      expect(() => mallory.send(mallory.env({ origin: 'tab-b' }))).toThrow(
+        'audit store down',
+      );
+      expect(mallory.got.filter((m) => m.t === 'eject')).toHaveLength(1);
+      expect(mallory.isClosed()).toBe(true);
+      expect(h.relay.room('r')?.members).toBe(1);
+      expect(bob.members()).toEqual(['joined tab-m', 'gone tab-m']);
+      mallory.send(mallory.env());
+      expect(h.commits.map((e) => e.origin)).toEqual(['tab-b']);
+    },
+  );
+});
+
+describe('a room the host knows nothing of, after its last member is ejected', () => {
+  it("is dropped with ejection 'connection'", () => {
+    const h = rig({ ejection: 'connection' });
+    const m = h.open('mallory', 'tab-m', 'x');
+    m.hello();
+    m.send(m.env({ origin: 'someone-else' }));
+    expect(m.got.filter((g) => g.t === 'eject')).toHaveLength(1);
+    expect(h.relay.room('x')).toBeUndefined();
+    m.hello();
+    expect(m.got.at(-1)).toEqual({
+      t: 'reject',
+      room: 'x',
+      reason: 'unauthorized',
+    });
+    expect(h.relay.room('x')).toBeUndefined();
+  });
+
+  it("is kept with ejection 'writer', for its blacklist", () => {
+    const h = rig();
+    const m = h.open('mallory', 'tab-m', 'x');
+    m.hello();
+    m.send(m.env({ origin: 'someone-else' }));
+    expect(h.relay.room('x')).toMatchObject({ members: 0, empty: true });
+    const again = h.open('mallory', 'tab-m', 'x');
+    again.hello();
+    expect(again.got).toEqual([
+      { t: 'reject', room: 'x', reason: 'unauthorized' },
+    ]);
+  });
+
+  it('is kept when it holds a write', () => {
+    const h = rig({ ejection: 'connection' });
+    const m = h.open('mallory', 'tab-m', 'x');
+    m.hello();
+    m.seed();
+    m.send(m.env({ origin: 'someone-else' }));
+    expect(h.relay.room('x')).toMatchObject({ members: 0, empty: false });
+  });
+
+  it("is dropped after a denied seed with ejection 'connection', still at its version", () => {
+    const h = rig({
+      ejection: 'connection',
+      policy: { canMigrate: () => false },
+    });
+    const m = h.open('mallory', 'tab-m', 'x');
+    m.hello();
+    m.send({
+      ...m.env(),
+      seed: true,
+      schemaVersion: 5,
+      ops: [{ kind: 'set', path: [], next: { k: {} }, cites: [], epoch: 0 }],
+    });
+    expect(m.got.filter((g) => g.t === 'eject')).toHaveLength(1);
+    expect(h.relay.room('x')).toBeUndefined();
+    const a = h.open('a', 'tab-a', 'x');
+    a.hello({ schemaVersion: 0 });
+    expect(a.welcome()?.schemaVersion).toBe(0);
+  });
+});
+
+describe('a rejected first hello whose onReject throws', () => {
+  it.each([
+    ['proto', { proto: -1 }],
+    ['malformed', { rid: 0 }],
+    ['policy-version', { policyVersion: 9 }],
+  ] as const)(
+    'rejected %s leaves no room behind, and the throw reaches the caller',
+    (reason, over) => {
+      const h = rig({
+        onReject: () => {
+          throw new Error('audit store down');
+        },
+      });
+      const a = h.open('a', 'tab-a', 'x');
+      expect(() => a.hello(over)).toThrow('audit store down');
+      expect(a.got.map((m) => (m as { reason?: string }).reason)).toEqual([
+        reason,
+      ]);
+      expect(h.relay.room('x')).toBeUndefined();
+    },
+  );
+
+  it('refused by canJoin leaves no room behind', () => {
+    const h = rig({
+      canJoin: () => false,
+      onReject: () => {
+        throw new Error('audit store down');
+      },
+    });
+    const a = h.open('a', 'tab-a', 'x');
+    expect(() => a.hello()).toThrow('audit store down');
+    expect(h.relay.room('x')).toBeUndefined();
+  });
+});
+
+describe('a hello that onViolation sends on the offending connection', () => {
+  it.each(['writer', 'connection'] as const)(
+    'with ejection %s is refused as an ejected one, and takes no seat',
+    (ejection) => {
+      let inside: (() => void) | undefined;
+      const h = rig({
+        ejection,
+        onViolation: () => {
+          const run = inside;
+          inside = undefined;
+          run?.();
+        },
+      });
+      const bob = h.open('bob', 'tab-b');
+      bob.hello();
+      bob.seed();
+      const mallory = h.open('mallory', 'tab-m');
+      mallory.hello();
+      inside = () => mallory.hello({ origin: 'tab-m2' });
+      mallory.send(mallory.env({ origin: 'tab-b' }));
+      expect(mallory.got.filter((m) => m.t === 'welcome')).toHaveLength(1);
+      expect(mallory.got.filter((m) => m.t === 'reject')).toEqual([
+        { t: 'reject', room: 'r', reason: 'unauthorized' },
+      ]);
+      expect(h.relay.room('r')?.members).toBe(1);
+      mallory.send(mallory.env({ origin: 'tab-m2', version: 1 }));
+      expect(h.commits.map((e) => e.origin)).toEqual(['tab-b']);
+    },
+  );
+});
+
+describe('a rejected hello and the room it named', () => {
+  it('inside onReject a fresh room is already gone and a room with members is still there', () => {
+    const seen: unknown[] = [];
+    const box: { relay?: ReturnType<typeof createRelay> } = {};
+    const h = rig({
+      canJoin: (_c, _r, origin) => origin !== 'bad',
+      onReject: (room) => void seen.push(box.relay?.room(room)?.members),
+    });
+    box.relay = h.relay;
+    const a = h.open('a', 'a', 'q');
+    a.hello();
+    h.open('b', 'bad', 'q').hello();
+    h.open('c', 'bad', 'fresh').hello();
+    expect(seen).toEqual([1, undefined]);
+    expect(h.relay.room('q')?.members).toBe(1);
+  });
+
+  it('refused for a second room on one connection, it drops only that room', () => {
+    const h = rig({ canJoin: (_c, room) => room !== 'other' });
+    const a = h.open('a', 'tab-a', 'q');
+    a.hello();
+    a.hello({ room: 'other' });
+    expect(a.got.at(-1)).toEqual({
+      t: 'reject',
+      room: 'other',
+      reason: 'unauthorized',
+    });
+    expect(h.relay.room('other')).toBeUndefined();
+    expect(h.relay.room('q')?.members).toBe(1);
   });
 });

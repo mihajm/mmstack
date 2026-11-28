@@ -12,7 +12,7 @@ import { DocSection } from '../../../layout/doc-section';
       title="Mesh"
       experimental
       pkg="@mmstack/mesh"
-      lead="Multiplayer for signal stores. meshSync replicates a store across clients through a relay, and a synced store reads exactly like a local one: synchronous, no new nullability, no callbacks in your components. Connection state surfaces through a status signal and the transition scope, never as an exception from a read."
+      lead="Local-first sync for signal stores. meshSync replicates a store across clients through a relay. Several writers can edit it at once and converge on the same state. Writes made offline are kept and rebased onto the room when the client reconnects. A synced store reads exactly like a local one: synchronous, no new nullability, no callbacks in your components. You never emit a change by hand: once per tick the client diffs the committed store and derives the ops from that diff, so app code only ever writes to the store. Connection state surfaces through a status signal and the transition scope, never as an exception from a read."
     >
       <p>
         The relay is
@@ -23,6 +23,22 @@ import { DocSection } from '../../../layout/doc-section';
         a dumb pipe while the clients stay smart. Conflict resolution happens
         per path on the client, so two people editing different fields of one
         record never collide.
+      </p>
+
+      <p>
+        For a meshed store, the <code>outbox</code> takes the place of
+        <code>persist</code>. It saves each of your writes before it is sent, in
+        a journal where storage decides between tabs, while
+        <code>persist</code>
+        stays the tool for a store that is only ever local. See
+        <a mmLink="/docs/mesh/client" fragment="outbox"
+          >Offline and durable outbox</a
+        >,
+        <a mmLink="/docs/mesh/client" fragment="whenReady"
+          >Assemble a base before connecting</a
+        >
+        and
+        <a mmLink="/docs/mesh/client" fragment="tabs">Multiple tabs</a>.
       </p>
 
       <docs-code [code]="install" lang="bash" />

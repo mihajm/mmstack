@@ -22,8 +22,8 @@ Everything that is not a directive or component is also exported from `@mmstack/
 - [Reactive collections](#reactive-collections) — `indexArray`, `mapArray`, `mapObject`, `projection`
 - [Effects](#effects) — `nestedEffect`
 - [Concurrency & transitions](#concurrency--transitions) — `keepPrevious`, keep-alive (`MmActivity`), `pausable*` / `providePausableOptions`, Suspense & the census (`mm-suspense`, error slots, `mmRetryFailed`, `*mmSuspenseError`, retry rounds), hold-and-swap (`*mmTransition`), per-element morphs (`mmViewTransitionName`), async derivations (`latest` / `use` / `useAll`), `deferredValue`, `startTransition` / `startTransaction`, optimistic writes (`guessable`, `optimistic`, `optimisticStore`), `holdUntilReady`
-- [History & persistence](#history--persistence) — `withHistory`, `storeHistory`, `stored`, `persistedStore`, `tabSync`, `opLog`
-- [Sync & convergence](#sync--convergence) — `opSync`, `tabSync(store)`, merge policies (`lww`, `mergeThree`, `keyedArray`, `preserve`), `Conflicted`, keyed containers (`keyedContainer`, `wrappedContainer`, `orderedEntries`, `posBetween`), `rebaseOps`, `policyStrategy`, `syncedFork`
+- [History & persistence](#history--persistence) — `withHistory`, `storeHistory`, `stored`, `persistedStore`, `createJournal`, `tabSync`, `opLog`
+- [Sync & convergence](#sync--convergence) — `opSync`, `tabSync(store)`, merge policies (`lww`, `mergeThree`, `keyedArray`, `preserve`), `Conflicted` / `isDeleted`, keyed containers (`keyedContainer`, `wrappedContainer`, `orderedEntries`, `posBetween`), `rebaseOps`, `policyStrategy`, `syncedFork`
 - [Async state values & sentinels](#async-state-values--sentinels) — `loading` / `error` / `done`, `joined` / `settle`, precedence & `joinAbsorbers`, strict sentinels, the `/algebra` kit
 - [Observability](#observability) — `provideConcurrencyInstrumentation`, `perfCustomTracks`, failure / retry / dismiss hooks
 - [Performance helpers](#performance-helpers) — `chunked`, `pooled` / `pooledArray` / `pooledMap` / `pooledSet`
@@ -1033,7 +1033,7 @@ Batching is per tick (two writes to one leaf in a tick emit one composed op), `p
 
 An `opLog` can also run with no Angular injector, which is what lets the graph mirror into a Web Worker. Pass `driver: microtaskOpLogDriver()` to drive emission off the microtask queue instead of an `effect()`, and build the store with `createStoreContext()` (a self-contained proxy cache) so `store` and `opLog` work in a worker or a plain Node process. The pure helpers `applyOps(root, ops)` and `diffOps(prev, next)` apply and produce batches without owning a log. [`@mmstack/worker`](https://www.npmjs.com/package/@mmstack/worker) is built directly on these seams.
 
-`diffOps(prev, next, { added: 'leaves' })` changes how a record key absent in `prev` is emitted. The default (`'whole'`, byte-identical to before) is one `set` of the whole value, which under `opSync` makes the container path one register: two replicas adding the same new container concurrently keep only one of the two values. `'leaves'` emits an added plain record as an empty-record anchor `set` followed by its children, recursively, so every leaf is its own register and the two adds merge key by key. The anchor is what makes the leaves visible on peers: the converging register only grafts a deep write through containers that exist in the nearest ancestor register's value, so leaves without it vanish under any ancestor register. Arrays, opaque values and a record replacing an existing slot stay whole. The batch round-trips exactly (an added empty record is its anchor) and `invertBatch` removes anchors too, so absent and empty never need to be treated as the same: undo leaves no empty containers behind. `added` also takes a per-path predicate, `(path, value) => 'whole' | 'leaves'`. It is asked for every added plain record, nested ones included, so a collection can be leafy while its entries stay one atomic `set`. The same option is reachable on every write lane: `opLog(source, { emit: { added } })`, `opSync(source, { emit })` and `tabSync(store, { emit })`. Without it, emission is byte-identical to before. `OpSync.appliedFrontier()` returns what a replica has applied (the highest stamp per origin), and `frontierEquals(a, b)` compares two of them: equal frontiers mean the same applied op set, so by convergence the same state. That vector survives `hydrate` (it is knowledge, not state), so compare frontiers only within one room generation; `@mmstack/worker` scopes it per owner for you.
+`diffOps(prev, next, { added: 'leaves' })` changes how a record key absent in `prev` is emitted. The default (`'whole'`, byte-identical to before) is one `set` of the whole value, which under `opSync` makes the container path one register: two replicas adding the same new container concurrently keep only one of the two values. `'leaves'` emits an added plain record as an empty-record anchor `set` followed by its children, recursively, so every leaf is its own register and the two adds merge key by key. The anchor is what makes the leaves visible on peers: the converging register only grafts a deep write through containers that exist in the nearest ancestor register's value, so leaves without it vanish under any ancestor register. Arrays, opaque values and a record replacing an existing slot stay whole. The batch round-trips exactly (an added empty record is its anchor) and `invertBatch` removes anchors too, so absent and empty never need to be treated as the same: undo leaves no empty containers behind. `added` also takes a per-path predicate, `(path, value) => 'whole' | 'leaves'`. It is asked for every added plain record, nested ones included, so a collection can be leafy while its entries stay one atomic `set`. The same option is reachable on every write path: `opLog(source, { emit: { added } })`, `opSync(source, { emit })` and `tabSync(store, { emit })`. Without it, emission is byte-identical to before. `OpSync.appliedFrontier()` returns what a replica has applied (the highest stamp per origin), and `frontierEquals(a, b)` compares two of them: equal frontiers mean the same applied op set, so by convergence the same state. That vector survives `hydrate` (it is knowledge, not state), so compare frontiers only within one room generation; `@mmstack/worker` scopes it per owner for you.
 
 ### `storeHistory`
 
@@ -1101,6 +1101,64 @@ persist(doc, { key: 'draft', store: idbKeyval }); // durable to IndexedDB
 meshSync(doc, { room: 'doc-42', writer, transport }); // and synced to peers
 ```
 
+### `createJournal`
+
+An ordered, durable journal of records folded into a state, for data where a write must not be lost once it was reported saved: `record()` resolves only once its record is on storage. `persistedStore` saves the latest value; a journal saves every record, in order, and folds them on load. `@mmstack/mesh` keeps its outbox in one.
+
+```typescript
+import * as idbKeyval from 'idb-keyval';
+import {
+  createJournal,
+  journalStore,
+  storeJournalPort,
+} from '@mmstack/primitives';
+
+type Note = { readonly id: string; readonly text: string };
+
+const notes = createJournal<Note, readonly Note[]>(
+  storeJournalPort(journalStore(idbKeyval), 'notes'),
+  {
+    initial: [],
+    fold: (list, note) => [...list, note],
+    isRecord: (v): v is Note =>
+      typeof v === 'object' && v !== null && typeof (v as Note).id === 'string',
+    isState: (v): v is readonly Note[] => Array.isArray(v),
+  },
+);
+
+await notes.load(); // { state, tip }: the fold of the snapshot and every batch above it
+await notes.record({ id: 'n1', text: 'Hi' }); // resolves once its batch is stored
+notes.durable(); // the fold of everything known to be stored
+await notes.compact(); // snapshot the stored state; the next append trims the batches it covers
+```
+
+A journal writes through a `JournalStore`. `get(key)` returns the stored value with its rank, or `undefined` for a missing key. `claim(key, value, rank)` stores the value only when the key is empty or holds a lower rank, in one atomic step, and answers `true` when it stored it and `false` when the key holds an equal or higher rank. Anything else (an error, a timeout, a write whose fate is not known) must throw or reject, never answer `false`. A store keeps its own copy of each value it is given, as IndexedDB does, and never changes one. `journalStore(kv)` builds a `JournalStore` over a store of idb-keyval's shape (`get`, `update` and an optional `del`), whose `update` runs its updater in one read-write transaction. `storeJournalPort(store, key)` keeps two keys, `<key>:log` and `<key>:snap`; `memoryJournalPort()` keeps the same format in memory, for tests and for journals that need no durability.
+
+Any number of journals may write the same keys, in one page or in many tabs. Each append claims the log under the next sequence number. When another journal took that number first, the store refuses the claim, the append's records reject with `'moved'` (they were not stored), and the journal stops; to go on, create and load a new one. The store decides every place, so a lock between tabs adds no safety: take one only to keep journals from stopping each other.
+
+Call `load()` first: until it resolves, `record()`, `compact()` and `clear()` reject with `'not loaded'`. It resolves with `{ state, tip }`, the fold of the snapshot and every batch above it and the position it read (the rank of the last batch and the journal that wrote it); a second call returns the same promise. `fold`, `isRecord` and `isState` must be pure and must not call the journal (one that does is promised only that every promise settles); `isRecord` and `isState` check everything read back, and a value they refuse makes `load()` reject with `'unreadable'`, writing nothing (as does a failed read or an unknown or newer format). `record()` takes one record or an array as one group (so a record type must not be an array). A group goes in one batch, records made in one synchronous turn share a batch, and the journal makes one store call at a time. The group is taken at the call: it is copied with one structured clone and each copy is checked with `isRecord`, so changing the records afterwards changes nothing. A group that cannot be copied or that `isRecord` refuses rejects with `'invalid'` at once, and the journal goes on.
+
+`durable()` is the fold of everything this journal knows is stored (the initial state before the load). It is the journal's own object, so do not change it; it is a new object whenever the stored state changes, so you can compare it by identity. `tip()` is the last position known to be stored, or `null` before the load. `compact()` writes a snapshot of the stored state, and the next append drops the batches it covers from the log; the journal also compacts on its own once the log holds more than `compactAfter` batches (default 32, `Infinity` for never). `clear()` discards everything: it stops taking records at the call (records not yet in the store's hands reject with `'cleared'`) and resolves when its clear batch is stored. `close()` stops the journal at once: no record is taken after it, and every open promise rejects with `'closed'`, though a batch already in the store's hands may still be stored. What the journal was given and has not yet sent (the records since the last append, or a `clear()` whose batch has not gone out) is handed to storage inside the call as one last append, but only when no append, clear batch or load read is in the store's hands; records queued behind one still out are not sent. Nobody is told whether that last append is stored: its records reject with `'closed'` like the rest. No store call is made after `close()` returns.
+
+A journal that stops gives the first reason it stopped for to every later call, and `failed()` returns it (`null` while it runs; `clear()` and `close()` do not set it). Every rejection is an `Error` whose message is one of:
+
+- `'not loaded'`: the load has not resolved, or it was refused.
+- `'unreadable'`: the load refused what storage holds, a read failed, or `fold` threw at load.
+- `'moved'`: another journal took the place this one claimed.
+- `'cleared'`, `'closed'`: after `clear()` or `close()`.
+- `'exhausted'`: the sequence numbers ran out.
+- `'invalid'`: a record refused at the call; the journal goes on.
+- the store's own reason, for a write whose fate is not known: its records may or may not be stored. The `cause` is what the store threw, a reason that is one of the words above comes as `'storage: <word>'`, and a thrown value with no string form reads `'unknown'`.
+- the reason of a `fold` that threw on a stored batch, given as `'fold: <word>'` the same way.
+
+`onEnd(listener)` calls the listener once, at the moment the journal stops, with the reason later calls reject with: `'moved'`, `'exhausted'`, `'unreadable'` for a refused load, the store's or the fold's reason, `'cleared'` when `clear()` is called (not when its batch is stored), or `'closed'`. It runs synchronously, after the other calls already answer as stopped and before the promises the stop rejects are rejected; a listener added after the stop is called at once. Listeners run in the order they were added, and one that throws does not change the stop or keep the others from running: its error is reported as an uncaught error. `onEnd` returns a function that removes the listener.
+
+`instance()` is the name this journal writes its batches under, the `instance` of its `tip()` once it has stored a batch. It can be read as soon as the journal is created, stays the same for the journal's whole life, and differs for every journal created.
+
+Besides `JournalStore`, the exported types are `Journal` (what `createJournal` returns), `JournalOptions` (its options), `JournalLoad` (what `load()` resolves with), `JournalTip` (a position: a rank and an instance), `JournalEntry` (a stored value and its rank), `JournalKeyValueStore` (the idb-keyval shape `journalStore` takes), `JournalPort` (where a journal keeps its two stored values) and `JournalPart` (`'log'` or `'snap'`, the value a port reads or claims).
+
+Nothing is ever deleted from the two keys. Each append rewrites the log with every batch since the last snapshot, so `compactAfter` bounds how much one append writes, and the snapshot key holds one folded state.
+
 ## Sync & convergence
 
 The op-log is the substrate; these keep two copies of a store in agreement across a boundary (tabs, a worker, a network). `opSync` wires a store to a transport: local writes emit stamped envelopes, received envelopes fold in through a per-path register map, ordered by a hybrid logical clock so any arrival order converges to the same state. A changed array travels as ONE op carrying its previous and next value (an array written where no value was has no previous value); with no merge policy, concurrent writes of a path keep the last writer's value, except arrays, which merge position by position (see below). `tabSync(store, { id })` is `opSync` over `BroadcastChannel` with a join handshake.
@@ -1123,7 +1181,16 @@ const board = tabSync(store({ title: 'Board', todos: [] }), {
 });
 ```
 
-A **merge policy** decides the result when two peers change one path at once: `lww` (the last writer's value, whole), `replace` (as `lww`, and the path keeps no ancestor: a `set` there travels without its `prev`, so a register holds the value alone — for records that are swapped whole, where the ancestor would only double what is stored), `mergeThree` (three-way, against the value the other write replaced), `keyedArray(idFn)` (list reconcile by identity), or `preserve` (both sides survive as a `Conflicted` value; `isConflicted(v)` narrows it, resolution is a later write; its `ancestor` is the runner-up's previous value, not a common ancestor, and absent when the runner-up is a delete). The merges that look for an unchanged side (`mergeThree`, the positional default, `undoMerge`, the `keyedArray` merge policy) decide it by value: a side that equals what it replaced made no change, even as a fresh copy. `lww` and `preserve` do not look for one: `lww` always keeps the winner, `preserve` always keeps both.
+A **merge policy** decides the result when two peers change one path at once: `lww` (the last writer's value, whole), `replace` (as `lww`, and the path keeps no ancestor: a `set` there travels without its `prev`, so a register holds the value alone — for records that are swapped whole, where the ancestor would only double what is stored), `mergeThree` (three-way, against the value the other write replaced), `keyedArray(idFn)` (list reconcile by identity), or `preserve` (both sides survive as a `Conflicted` value; `isConflicted(v)` narrows it, resolution is a later write; a side that deleted the value is a `Deleted` marker, never `undefined`, and `isDeleted(side)` tells it apart, so the value survives JSON and structured clone whenever its values do; its `ancestor` is the runner-up's previous value, not a common ancestor, and the key is left out when the runner-up is a delete or replaced nothing). The merges that look for an unchanged side (`mergeThree`, the positional default, `undoMerge`, the `keyedArray` merge policy) decide it by value: a side that equals what it replaced made no change, even as a fresh copy. `lww` and `preserve` do not look for one: `lww` always keeps the winner, `preserve` always keeps both.
+
+```typescript
+import { isConflicted, isDeleted } from '@mmstack/primitives';
+
+const title = board.title();
+if (isConflicted<string>(title)) {
+  const options = title.siblings.map((s) => (isDeleted(s) ? '(deleted)' : s));
+}
+```
 
 **With no policy**, a path keeps the last writer's value, except an array, which merges position by position (`positional`): when both arrays have the base's length and neither side moved a value, a slot only one side changed takes that side's value and a slot both changed merges like `mergeThree`, so base `[0, 0]` with `[1, 0]` and `[0, 2]` gives `[1, 2]` on every peer. If a length changed or a value moved (a changed slot now holds what another changed slot held), the last writer's array wins whole. The merge does not know identities, which shows in two cases: a reorder that also edits every moved element is read as edits in place, so a concurrent edit lands on whichever element now sits in its slot; and replacing an element while someone edits it merges the two field by field. Lists like that want the `keyedArray` merge policy or a keyed container. To keep the pre-22.23 behaviour for one array (last writer, whole), give it `{ path, merge: lww }`.
 
@@ -1132,6 +1199,14 @@ The `keyedArray` merge policy matches items by identity; items that share an ide
 `rebaseOps(root, pending, remote, policies)` is the pure invert-apply-reapply routine behind optimistic updates and offline queues, and `policyStrategy(policies)` gives a `forkStore` the same per-path resolution (arrays diff as units, so array policies and the positional default apply). A `syncedFork` previews its staged value, but its commit is a concurrent write that the policy folds with what landed meanwhile, so the committed value can differ from the preview: a fork showing `[1, 0]` can commit to `[1, 2]` next to a peer's `[0, 2]`. Once `commit()` returns, the committing store shows that folded value, as every peer does. `emitOps` works the same way: the store shows what the registers hold after the write, not the raw ops. Its batch must be well-formed: every path one that can travel (no empty, control-character or `__proto__` segment, no root delete or clear), each path once, and an op under another op's path only after a `set` of a plain record there. `validateOps(ops)` tells you why a batch is not, and `emitOps` throws on one before anything changes. This is what [`@mmstack/mesh`](https://www.npmjs.com/package/@mmstack/mesh) wraps for multiplayer.
 
 **Protocol 4.** The fold changes above make 22.23 / 21.23 protocol 4 (`OP_PROTO_VERSION`): replicas on protocol 3 and 4 must not share a room, and envelopes of another version are dropped. A checkpoint (`snapshot()`) records its protocol; `hydrate` loads an unversioned or protocol 3 checkpoint (and a current one) and re-derives the store from its registers under the new fold; any other version throws. `restore` drops outbox envelopes of another protocol (`onReject` reports them), so an offline tail written before the upgrade is not replayed: export anything you need from it first.
+
+**Protocol 6.** `OP_PROTO_VERSION` is 6: the relay handshake carries a request id, and an envelope may carry `seed: true` to mark the write that creates a room's document. A seed is exactly one root `set` that cites nothing, at epoch 0; a `seed` mark on any other envelope is rejected as `'seed-shape'` by `validateEnvelope`. `hydrate` loads checkpoints of protocol 3 (or unversioned), 4, 5 and 6; the register shape did not change.
+
+`seed()` starts a new lineage from the store as it stands, for the client that creates a room. It flushes pending local writes first (they emit as ordinary writes), then drops every register, the recent own envelopes `hydrate` would replay, and this replica's own emission floors, and emits one envelope marked `seed: true`: a single root `set` of the current root, citing nothing, at epoch 0, also inside `override` or a `commitScope`. The next write cites the seed. It is not a way to replace the root of a live document; write the root through the store for that.
+
+`restore(envs, highWater?, floors?, clock?)` continues a writer on boot from what it saved, without minting new versions: each envelope of the saved tail is registered as a local write and the store shows what the registers then hold. It hands nothing to subscribers: the caller holds the tail it saved and resends it unchanged itself. `highWater` is the emit high-water: of the tail's origin when envelopes are kept, of this instance's own origin when none is given or kept, so the next write is minted above it either way. `clock` is the saved clock high-water, so the next write is stamped after every restored one. Call it once, first, on a fresh instance.
+
+A writer that keeps its own records in a journal has two hooks; most code never needs them. `emissionFloor: (path) => number` in the `opSync` options is asked for the floor at a path at every stamp, and the instance then keeps no floors of its own (`floors()` is empty and `restore` ignores its floors argument). It must return a finite number that is not negative; anything else throws a `TypeError` from the write, and that write is not sent. `ownEpochs(registers, origin)` reads, from a checkpoint's registers, the epochs of one origin's writes, so a writer can record what a snapshot holds of its own before it replays its pending writes over it.
 
 ### Keyed containers
 

@@ -24,6 +24,13 @@ import { DocSection } from '../../../layout/doc-section';
         </p>
         <docs-code [code]="seat" lang="ts" />
         <p>
+          The seat starts a moment after <code>agentSeat</code> returns: it
+          keeps its writes in a journal held in memory and opens it before it
+          connects. Writes made before the start are held and sent once it
+          starts; until then <code>acked()</code> reads <code>false</code> and
+          <code>whenAcked()</code> waits.
+        </p>
+        <p>
           One seat is one identity. For several agents in one room, a drafting
           assistant and an adversarial reviewer say, open a seat per agent and
           scope each with the relay policy. Roles are a policy question, not an
@@ -63,12 +70,12 @@ import { DocSection } from '../../../layout/doc-section';
           cacheable base and an append-only tail.
           <code>stableSnapshot()</code> returns the document stamped with the
           relay sequence number it is provably the fold of, or
-          <code>null</code> while one of the seat's own writes is still in
-          flight. A non-null result is byte-stable for its seq: any replica at
-          that seq holds exactly this document, which is what makes it safe to
-          cache. <code>changes</code> then delivers everything after that seq in
-          order, and <code>describeOp</code> turns each op into a line of plain
-          English for the model.
+          <code>null</code> before the first welcome and while one of the seat's
+          own writes is still in flight. A non-null result is byte-stable for
+          its seq: any replica at that seq holds exactly this document, which is
+          what makes it safe to cache. <code>changes</code> then delivers
+          everything after that seq in order, and <code>describeOp</code> turns
+          each op into a line of plain English for the model.
         </p>
         <docs-code [code]="context" lang="ts" />
         <p>
@@ -89,6 +96,11 @@ import { DocSection } from '../../../layout/doc-section';
           narrower <code>ctx</code> and a <code>policy</code>, and the relay
           ejects any write outside its scope, the same
           <a mmLink="/docs/mesh/client">tripwire</a> that guards a human peer.
+          <code>onEject</code> is called once when the seat ends by itself, with
+          the reason, and when a <code>clearOutbox()</code> ends it, with
+          <code>'cleared'</code>; never for <code>close()</code>. Inside it
+          <code>status()</code> already reads <code>'ejected'</code>, or
+          <code>'closed'</code> after a clear.
         </p>
         <docs-code [code]="peer" lang="ts" />
         <p>
@@ -156,6 +168,8 @@ const prompt = { doc: base?.doc, activity: sinceBase };`;
   transport,
   ctx: { kind: 'agent', claims: { scope: 'pricing' } },
   policy: pricingScopeOnly, // the relay ejects a write outside 'pricing'
-  onEject: (reason) => log.warn('agent ejected', reason),
+  onEject: (reason) => {
+    if (reason !== 'cleared') log.warn('agent ejected', reason);
+  },
 });`;
 }

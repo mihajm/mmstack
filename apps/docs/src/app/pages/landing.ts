@@ -67,7 +67,7 @@ const PACKAGES: Pkg[] = [
     name: '@mmstack/mesh',
     link: '/docs/mesh',
     blurb:
-      'Multiplayer for signal stores. Sync a store across tabs, a worker, a relay or peers. Reads exactly like a local store.',
+      'Local-first sync for signal stores. Sync a store across tabs, a worker, a relay or peers. Reads exactly like a local store.',
     experimental: true,
   },
 ];

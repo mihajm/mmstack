@@ -1,6 +1,7 @@
 {
   "name": "@mmstack/mesh",
   "version": "22.15.2",
+  "description": "Local-first sync for signal stores: multi-writer, offline-capable, reads like a local store.",
   "keywords": [
     "angular",
     "signals",
@@ -9,7 +10,10 @@
     "multiplayer",
     "collaboration",
     "local-first",
-    "presence"
+    "presence",
+    "offline-first",
+    "crdt",
+    "realtime"
   ],
   "license": "MIT",
   "repository": {

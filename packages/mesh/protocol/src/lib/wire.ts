@@ -40,9 +40,13 @@ export type SyncOp = StoreOp & {
  * journal keeps only its current-version suffix (see `Relay.hydrate`). Version 5 introduces the
  * generation cut: snapshot welcomes carry the generation record (a cut's own welcome its seed
  * instead of `registers`), citations and unauthorized bumps are refused with a `drop` that carries
- * the room's sequence, and an empty path segment is malformed.
+ * the room's sequence, and an empty path segment is malformed. Version 6: the handshake carries a request id
+ * that the answering welcome echoes, a hello names the generation its sender holds, and a later hello of one
+ * origin displaces its earlier connection with a `reject`. Every welcome carries the room's lineage, the
+ * generation's index and replay base and whether the room is empty, and an envelope may be marked as the
+ * seed that creates the room.
  */
-export const MESH_PROTO_VERSION = 5;
+export const MESH_PROTO_VERSION = 6;
 
 export type OpEnvelope = {
   readonly proto: number;
@@ -62,9 +66,18 @@ export type OpEnvelope = {
   /**
    * Present only on a MIGRATION envelope: the new `schemaVersion` this envelope
    * establishes. The relay bumps the room's schema + instance when it sequences one; normal
-   * writes omit it.
+   * writes omit it. A marked seed may carry it too: the data shape of the writer that creates the
+   * room. A seed is never a migration; admitted above the room's version, it raises the room's
+   * version and cuts nothing.
    */
   readonly schemaVersion?: number;
+  /**
+   * Marks the write that creates the room's document: exactly one root `set` that cites nothing,
+   * at epoch 0. Present, it must be `true` on that shape, or the envelope is malformed
+   * (`'seed-shape'`). The relay admits a marked seed only while the room is empty; into a room that
+   * is not, it answers `'seeded'`.
+   */
+  readonly seed?: true;
 };
 
 /** An envelope the relay has ordered: `seq` is the room-scoped total order. */
@@ -121,13 +134,29 @@ export type PresenceState = {
 export type HelloMsg = {
   readonly t: 'hello';
   readonly room: string;
+  /** A non-empty string with no control character, as an envelope's origin, or the hello is rejected `'malformed'`. */
   readonly origin: string;
   readonly proto: number;
   readonly policyVersion: number;
   /** Last room seq this client has applied — enables the delta answer on reconnect. */
   readonly seq?: number;
-  /** The data shape this client speaks, older-than-room is rejected `schema`. */
+  /**
+   * The data shape this client speaks, older-than-room is rejected `schema`. Present, it must be
+   * a safe integer of 0 or more, or the hello is rejected `'malformed'`.
+   */
   readonly schemaVersion?: number;
+  /**
+   * The request id: a positive safe integer, greater than every id this connection used before,
+   * in any room. The welcome that answers this hello carries it back. A hello without a valid one
+   * is rejected `'malformed'`.
+   */
+  readonly rid: number;
+  /**
+   * The room generation whose state this client holds; absent when it holds none. Only a hello
+   * that names the room's current generation can be answered `up-to-date` or `delta`. Present, it
+   * must be a non-empty string, or the hello is rejected `'malformed'`.
+   */
+  readonly instance?: string;
 };
 
 export type ClientEnvMsg = {
@@ -207,7 +236,7 @@ export type SnapshotState = GenerationFields & {
   readonly wm: Readonly<Record<string, number>>;
   /** The first stamp admitted from each origin in this generation, as of the welcome's seq. */
   readonly firstStamps: Readonly<Record<string, Hlc>>;
-  /** Admitted versions per origin per generation, carried across cuts (see {@link Receipts}). */
+  /** Admitted versions per origin over the lineage, carried across cuts (see {@link Receipts}). */
   readonly receipts: Receipts;
   /** This generation's admitted-version ranges per origin, as of the welcome's seq. */
   readonly ranges: Readonly<Record<string, readonly VersionRange[]>>;
@@ -226,9 +255,25 @@ export type WelcomeMsg = {
   readonly t: 'welcome';
   readonly room: string;
   readonly seq: number;
-  /** Room-instance nonce: changes when a room is recreated (relay restart, DO eviction),
-   *  so clients know their seq watermark belongs to a dead seq space. */
+  /**
+   * The current generation's nonce: what every envelope written into it must carry. It changes at
+   * every cut, when a room is created anew, and when a checkpoint without a valid generation
+   * record is restored; a restart that restores the record keeps it. A client holding another
+   * instance holds state of another generation, and its seq watermark does not apply here.
+   */
   readonly instance: string;
+  /** The room's lineage: minted when the room is created, kept by every cut. */
+  readonly lineage: string;
+  /** The generation's ordinal in its lineage: 0 at creation, one more at every cut. */
+  readonly index: number;
+  /**
+   * The index of the first generation of the unbroken run of `replay` cuts that ends at this
+   * generation: kept by a `replay` cut, set to the cut's own index by a `discard` cut, 0 at
+   * creation. A pending write of this lineage at index `i` continues here iff `i >= replayBase`.
+   */
+  readonly replayBase: number;
+  /** No envelope was ever admitted in this lineage: a marked seed would be admitted. */
+  readonly empty: boolean;
   /** The room's current data shape. */
   readonly schemaVersion: number;
   readonly peers: readonly PresenceState[];
@@ -236,6 +281,11 @@ export type WelcomeMsg = {
   readonly members: readonly string[];
   /** ICE servers the operator wants peer links to use; replaces any static list. */
   readonly ice?: readonly IceServer[];
+  /**
+   * The request id of the hello this welcome answers. A welcome the relay sends unprompted (after
+   * a cut) has none.
+   */
+  readonly rid?: number;
 } & WelcomeBody;
 
 export type ServerEnvMsg = {
@@ -251,10 +301,22 @@ export type ServerPresenceMsg = {
   readonly gone?: boolean;
 };
 
+/**
+ * The relay refuses a hello, or ends a connection's seat. `'malformed'`: the hello's request id,
+ * origin, instance or schema version is invalid. `'displaced'`: a later hello of the same origin on another connection took
+ * the seat; nothing more of this connection is admitted or answered in the room until a hello on
+ * it takes the seat back.
+ */
 export type RejectMsg = {
   readonly t: 'reject';
   readonly room: string;
-  readonly reason: 'proto' | 'policy-version' | 'unauthorized' | 'schema';
+  readonly reason:
+    | 'proto'
+    | 'policy-version'
+    | 'unauthorized'
+    | 'schema'
+    | 'malformed'
+    | 'displaced';
   readonly expected?: number;
 };
 
@@ -306,15 +368,18 @@ export type SettledMsg = {
 
 /**
  * The relay's answer for an envelope it neither echoed nor ejected: sent to the submitting
- * connection only, never broadcast, never held behind durability (it carries no committed
- * state). `'duplicate'` is an acknowledgement — the room already holds that (origin, version).
+ * connection only, never broadcast. `'generation'` and `'order'` go out at once; every other
+ * reason stands for committed state and is released behind everything the room has not released
+ * yet. `'duplicate'` is an acknowledgement: the room's lineage already holds that (origin,
+ * version).
  * The others refuse an honest writer: `'generation'` (written in another room generation),
  * `'schema'` (a data shape older than the room's), `'order'` (a version below the origin's
  * admitted maximum that was never admitted — impossible on one FIFO connection with in-order
  * resend, so a configuration that violates that assumption), `'epoch-bump'` (an epoch above the
- * room's baseline from a writer the policy does not let raise it) and `'citation'` (a cite the
- * room's state does not cover). The last two are journaled with the room and repeated on every
- * resend. `'compacting'` is a HOST refusal the relay itself never emits: a host may answer a write
+ * room's baseline from a writer the policy does not let raise it), `'citation'` (a cite the
+ * room's state does not cover) and `'seeded'` (a marked seed for a room that is not empty). The
+ * last three are journaled with the room and repeated on every resend. `'compacting'` is a HOST
+ * refusal the relay itself never emits: a host may answer a write
  * from a connection that declared itself ready for the current generation (`compact`) with it,
  * without forwarding the write. A refused write is not in the room; the writer drops it and
  * rehydrates.
@@ -324,6 +389,8 @@ export type DropMsg = {
   readonly room: string;
   readonly origin: string;
   readonly version: number;
+  /** The generation the envelope was stamped with: the sender's own value, not the room's. */
+  readonly instance: string;
   readonly reason:
     | 'duplicate'
     | 'generation'
@@ -331,11 +398,13 @@ export type DropMsg = {
     | 'order'
     | 'citation'
     | 'epoch-bump'
+    | 'seeded'
     | 'compacting';
   /**
    * The room's sequence as of this reply. A refusal journaled by the room (`'citation'`,
-   * `'epoch-bump'`) is answered again, unchanged but for this field, on every resend of the same
-   * envelope; a writer owes itself a snapshot at or past this sequence before trusting its view.
+   * `'epoch-bump'`, `'seeded'`) is answered again, unchanged but for this field, on every resend of
+   * the same envelope; a writer owes itself a snapshot at or past this sequence before trusting its
+   * view.
    */
   readonly seq: number;
 };
@@ -343,13 +412,18 @@ export type DropMsg = {
 /** An inclusive range of admitted envelope versions for one origin. */
 export type VersionRange = readonly [from: number, to: number];
 
-/** Why a generation began. `genesis` is a room's first generation; every other reason is a cut. */
+/**
+ * Why a generation began. `genesis` is a room's first generation; `restore` is the first
+ * generation of a new lineage minted for a checkpoint that lacks valid generation fields; every
+ * other reason is a cut.
+ */
 export type GenerationReason =
   | 'genesis'
   | 'migration'
   | 'compaction'
   | 'rollback'
-  | 'consensus';
+  | 'consensus'
+  | 'restore';
 
 /**
  * What the new generation does with a tail written in the previous one: `discard` (migration,
@@ -359,12 +433,11 @@ export type GenerationReason =
 export type TailPolicy = 'discard' | 'replay';
 
 /**
- * Admitted versions per envelope origin, per generation instance. The one admission evidence a
- * cut never clears: a writer trims its persisted tail by exact membership here.
+ * Admitted versions per envelope origin, over every generation of the room's lineage. The one
+ * admission evidence a cut never clears: a writer trims its persisted tail by exact membership
+ * here, and the relay answers a resend of a version it holds as a duplicate.
  */
-export type Receipts = Readonly<
-  Record<string, Readonly<Record<string, readonly VersionRange[]>>>
->;
+export type Receipts = Readonly<Record<string, readonly VersionRange[]>>;
 
 /** The immutable fields of a generation, carried by every snapshot welcome of it. */
 export type GenerationFields = {
@@ -394,6 +467,10 @@ export type GenerationFields = {
  */
 export type GenerationState = GenerationFields & {
   readonly instance: string;
+  /** The room's lineage (see {@link WelcomeMsg.lineage}). */
+  readonly lineage: string;
+  /** See {@link WelcomeMsg.replayBase}. */
+  readonly replayBase: number;
   readonly seq: number;
   readonly firstStamps: Readonly<Record<string, Hlc>>;
   readonly receipts: Receipts;

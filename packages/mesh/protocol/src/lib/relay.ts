@@ -12,7 +12,12 @@ import {
   pathKey,
   type RegisterStore,
 } from './register';
-import { validateDirect, validateEnvelope } from './validate';
+import {
+  isCleanId,
+  isSchemaVersion,
+  validateDirect,
+  validateEnvelope,
+} from './validate';
 import {
   MESH_PROTO_VERSION,
   type ClientMsg,
@@ -37,9 +42,14 @@ import {
 } from './wire';
 
 /** A refusal the room journals: repeated, unchanged, on every resend of the same envelope. */
-export type JournaledRefusal = 'citation' | 'epoch-bump';
+export type JournaledRefusal = 'citation' | 'epoch-bump' | 'seeded';
 
-/** A cut's row in the room's logical sequence: the whole generation record. */
+/**
+ * A cut's row in the room's logical sequence: the whole generation record. A restore row
+ * (`record.reason` `'restore'`) opens the new lineage of a checkpoint restored without valid
+ * generation fields: its `record.seed` is the checkpoint's registers, so loading it changes no
+ * register, and it drops nothing.
+ */
 export type CutRow = {
   readonly kind: 'cut';
   readonly seq: number;
@@ -178,8 +188,8 @@ export type RelayOptions = {
    * settled notices, the `'duplicate'` and journaled refusal answers) is released behind this
    * envelope, never before it: with a hook that returns `void`, by the time the outermost call
    * into the relay returns; with a promise, once it resolves. Membership, presence, signal,
-   * direct and ejection messages, and the `'generation'`, `'schema'` and `'order'` drops, go
-   * out at once, from inside the hook.
+   * direct and ejection messages, and the `'generation'` and `'order'` drops, go out at once,
+   * from inside the hook.
    */
   readonly onCommit?: (
     room: string,
@@ -246,11 +256,13 @@ export type RelayOptions = {
   /**
    * Observation of an envelope the relay refused without ejecting anyone; the submitter is
    * told the same thing through a `drop` message. `'duplicate'` is a resend of a version the
-   * room already holds, answered as the acknowledgement it is, so that `drop` waits like the
-   * echo, behind everything the room has not released yet; `'generation'` an envelope
-   * written in another room generation; `'schema'` a stale-schema straggler after a
-   * migration; `'order'` a version below the origin's admitted maximum that was never
-   * admitted; those three `drop`s go out at once. None of the senders is malicious. Pure
+   * room's lineage already holds, answered as the acknowledgement it is, so that `drop` waits
+   * like the echo, behind everything the room has not released yet; `'schema'` a data shape
+   * older than the room's, which waits the same way, since the room's version is committed
+   * state; `'seeded'` a marked seed for a room that is not empty, journaled like `'citation'`
+   * and `'epoch-bump'`; `'generation'` an envelope written in another room generation;
+   * `'order'` a version below the origin's admitted maximum that was never admitted; those last
+   * two `drop`s go out at once. None of the senders is malicious. Pure
    * observation, zero semantic effect; fired when the envelope is refused, synchronous and never
    * awaited, like {@link RelayOptions.onCommit}. (`'compacting'` is a host's refusal, never
    * the relay's.)
@@ -261,7 +273,8 @@ export type RelayOptions = {
     reason: Exclude<DropMsg['reason'], 'compacting'>,
   ) => void;
   /**
-   * Observation of a rejected hello: an ejected writer knocking again (`'unauthorized'`), or
+   * Observation of a rejected hello: an ejected writer knocking again (`'unauthorized'`), a
+   * hello whose request id, origin, instance or schema version is invalid (`'malformed'`), or
    * a client whose proto / policy-version / schema pin is behind the room's. The client
    * already receives the `reject` message; this is the server-side trace for an audit
    * adapter, with `expected` carrying the room's version where one applies. Pure
@@ -296,6 +309,11 @@ export type RoomState = {
   readonly seq: number;
   readonly instance: string;
   /**
+   * No envelope was ever admitted in the room's lineage (a refusal does not end it). Persist it
+   * with the checkpoint and hand it back through {@link RoomSnapshot.empty}.
+   */
+  readonly empty: boolean;
+  /**
    * The room's retained per-path register state, never a folded value. A thunk because
    * walking every register on every commit is the dominant cost of a room under load and
    * most commits do not checkpoint: call it only when you are about to store one.
@@ -322,8 +340,9 @@ export type RoomState = {
   readonly schemaVersion: number;
   /**
    * The current generation, its `firstStamps` and `receipts` as of this commit, without the seed
-   * (that is the cut row's; see {@link GenerationState}). Persist it with the checkpoint; hand it
-   * back through {@link RoomSnapshot.generation}.
+   * (that is the cut row's; see {@link GenerationState}). Every room carries one, a room that never
+   * cut included. Persist it with the checkpoint as it is, never deriving one field from another;
+   * hand it back through {@link RoomSnapshot.generation}.
    */
   readonly generation: GenerationState;
   /** Per origin, the highest stamp the room ever held: the next cut's `preCutMax`. */
@@ -332,7 +351,14 @@ export type RoomState = {
   readonly refused: Readonly<Record<string, JournaledRefusal>>;
 };
 
-/** A persisted room to restore via {@link Relay.hydrate}. */
+/**
+ * A persisted room to restore via {@link Relay.hydrate}. A host must store the generation record
+ * ({@link RoomState.generation}) whole and `empty` with every checkpoint, and hand both back. A
+ * checkpoint without a valid record restores as a new lineage, and a client holding writes it has
+ * not seen acknowledged discards every one of them when it joins a new lineage: a host that stores
+ * only `seq`, the registers, `wm` and `schemaVersion` discards every client's pending writes at
+ * every restart.
+ */
 export type RoomSnapshot = {
   readonly seq: number;
   /** The retained register state captured at the checkpoint. */
@@ -340,9 +366,9 @@ export type RoomSnapshot = {
   /** Per-origin envelope-version high-water marks captured at the checkpoint. */
   readonly wm?: Readonly<Record<string, number>>;
   /**
-   * Restore the persisted instance nonce so clients reconnecting across the restart keep
-   * their seq watermark and get a `delta` answer; omit to mint a fresh one (they re-snapshot
-   * instead).
+   * Ignored: the instance is restored from {@link RoomSnapshot.generation}, and a checkpoint
+   * without a valid generation record restores under a fresh one.
+   * @deprecated
    */
   readonly instance?: string;
   /** Restore the persisted schema version (a compacted snapshot is post-migration). */
@@ -355,17 +381,34 @@ export type RoomSnapshot = {
   /** The settled vector captured with the checkpoint (see {@link RoomState.settled}). */
   readonly settled?: Readonly<Record<string, Hlc>>;
   /**
-   * The generation record captured with the checkpoint (see {@link RoomState.generation}). Its
-   * `instance` wins over {@link RoomSnapshot.instance}; journal entries before its `seq` belong to
-   * an earlier generation and are not served, and an entry after it from another generation is an
-   * inconsistent checkpoint: hydrate throws. A checkpoint written when the record still carried
-   * its seed is read the same: the seed is ignored.
+   * The generation record captured with the checkpoint (see {@link RoomState.generation}). It is
+   * restored exactly when `lineage` and `instance` are non-empty strings, `index` is a safe
+   * integer of 0 or more, `replayBase` a safe integer from 0 to `index`, and `receipts` one list
+   * of version ranges per origin, each `[from, to]` of safe integers with `from` from 1 to `to`,
+   * and the rest of the record well formed: `seq` a safe integer of 0 or more, `reason` and
+   * `policy` known values, `firstStamps` and `preCutMax` one stamp per origin, `extent` one such
+   * record per register path key; journal entries before its `seq` belong to an earlier generation and are not served, and an entry after it
+   * from another generation is an inconsistent checkpoint: hydrate throws. A checkpoint written
+   * when the record still carried its seed is read the same: the seed is ignored.
+   *
+   * Any other checkpoint, one without the record or written by an older protocol included,
+   * restores as a new lineage: a fresh lineage and instance at index 0 with replay base 0, its
+   * registers, schema version, sequence and `empty`, and nothing of its admission evidence,
+   * settled vector, maxima, refusals, receipts or journal. Such a room owes one restore row
+   * ({@link CutRow}) at the next sequence, handed to `onRow` before the first row or answer the
+   * room produces after the restore, never from inside `hydrate`; every welcome and answer of
+   * committed state waits for its durability.
    */
   readonly generation?: GenerationState;
   /** See {@link RoomState.everMax}. */
   readonly everMax?: Readonly<Record<string, Hlc>>;
   /** See {@link RoomState.refused}. */
   readonly refused?: Readonly<Record<string, JournaledRefusal>>;
+  /**
+   * See {@link RoomState.empty}. Restored true only when stored true and no register holds a live
+   * `set`; absent, the room is not empty.
+   */
+  readonly empty?: boolean;
 };
 
 export type RelayConnection = {
@@ -379,6 +422,11 @@ export type RoomInfo = {
   readonly instance: string;
   readonly members: number;
   readonly journal: number;
+  /**
+   * The room holds nothing yet: no write was ever admitted in its lineage and no cut supplied it a
+   * document. A refused write does not end it. The same value every welcome carries as `empty`.
+   */
+  readonly empty: boolean;
   /**
    * A durability promise for this room rejected (or a persistence hook threw), so its release
    * queue has stopped: nothing queued behind the failed head will ever be released, and every
@@ -398,10 +446,14 @@ export type Relay = {
    * (`false`) once the room has state or members: hydrating a live seq space would corrupt
    * it. Load asynchronously at the adapter layer, then hydrate synchronously. Journal entries
    * before the first one stamped {@link MESH_PROTO_VERSION} are dropped (written before an
-   * upgrade, they fold differently), then the newest `journalLimit` are kept. A client BEHIND the
-   * room (`msg.seq < room.seq`) is answered with deltas exactly when the kept journal is non-empty
-   * and `msg.seq >= firstKept.seq - 1` (the last dropped seq itself still gets the kept suffix as
-   * deltas), otherwise with a snapshot; a client at `room.seq` is up to date. PRECONDITION, not
+   * upgrade, they fold differently), then the newest `journalLimit` are kept; a checkpoint
+   * restored as a new lineage keeps no journal. A hello that names the room's instance is answered
+   * up to date at `room.seq`; BEHIND the room (`msg.seq < room.seq`) it is answered with deltas
+   * exactly when the kept journal is non-empty and `msg.seq >= firstKept.seq - 1` (the last
+   * dropped seq itself still gets the kept suffix as deltas). Every other hello, one naming
+   * another instance or none, one without a `seq`, or one ahead of the room, is answered with a
+   * snapshot. A hydrated room is never evicted by the relay: it stays in memory until
+   * {@link Relay.unload} drops it. PRECONDITION, not
    * validated: protocol versions only rise along a journal (an upgrade is monotone), so old-proto
    * entries form a prefix; an old entry after a current one would be kept and served.
    */
@@ -412,6 +464,11 @@ export type Relay = {
    * the relay cannot know what a journal has written — and promises to hydrate it from that
    * substrate before serving the name again: a fresh room under a persisted name seeds a new
    * sequence space into an old history, and the two then read as one.
+   *
+   * The relay evicts on its own only a room the host knows nothing of: no members, empty, at
+   * schema version 0, nobody ejected, never hydrated, and no row ever handed to the host. Every
+   * other room, an empty one that only refused or was hydrated included, stays in memory until the
+   * host calls this, so a host that serves many rooms calls it for each room that has gone quiet.
    *
    * Refused (`false`) for a room with members, or with messages its release queue has not let go
    * of yet, so no client is dropped mid-answer; and for a name this relay is not holding.
@@ -437,7 +494,7 @@ export type Relay = {
   cut(
     name: string,
     options: {
-      readonly reason: Exclude<GenerationReason, 'genesis'>;
+      readonly reason: Exclude<GenerationReason, 'genesis' | 'restore'>;
       readonly seed?: readonly RegisterCheckpoint[];
     },
   ): boolean;
@@ -453,6 +510,11 @@ export type Relay = {
 type Release = {
   /** An answer with no durability of its own: released behind everything queued ahead of it. */
   submit(run: () => void): void;
+  /**
+   * Takes the next place for an answer whose content is already captured, before callbacks that
+   * may queue more run. Nothing at or behind the place is released until it is filled.
+   */
+  hold(): (run: () => void) => void;
   /**
    * Takes the next place for a row whose persistence hook is about to run, so whatever the hook
    * submits re-entrantly queues behind the row. Nothing at or behind the place is released until
@@ -547,6 +609,15 @@ const createRelease = (
       queue.push({ run });
       if (!stalled) void drain();
     },
+    hold: () => {
+      const item: Item = { run: () => undefined, open: true };
+      queue.push(item);
+      return (run) => {
+        item.run = run;
+        item.open = false;
+        if (!stalled) void drain();
+      };
+    },
     reserve: (held) => {
       const item: Item = { run: () => undefined, open: true };
       queue.push(item);
@@ -594,6 +665,7 @@ type Member = {
 type Head = {
   readonly seq: number;
   readonly index: number;
+  readonly replayBase: number;
   readonly reason: GenerationReason;
   readonly policy: TailPolicy;
   readonly extent: Readonly<Record<string, Readonly<Record<string, Hlc>>>>;
@@ -602,6 +674,7 @@ type Head = {
 const GENESIS: Head = {
   seq: 0,
   index: 0,
+  replayBase: 0,
   reason: 'genesis',
   policy: 'discard',
   extent: {},
@@ -613,6 +686,12 @@ type Bucket = { tokens: number; last: number };
 type Room = {
   seq: number;
   instance: string;
+  /** Minted with the room, kept by every cut. */
+  lineage: string;
+  /** No envelope was ever admitted in this lineage. */
+  empty: boolean;
+  /** The host was handed a row for this room, or hydrated it: it is never evicted. */
+  known: boolean;
   schemaVersion: number;
   registers: RegisterStore;
   /** Admitted versions per origin: the admission evidence. */
@@ -622,8 +701,10 @@ type Room = {
   head: Head;
   firstStamps: Map<string, Hlc>;
   everMax: Map<string, Hlc>;
-  receipts: Map<string, Map<string, Ranges>>;
+  receipts: Map<string, Ranges>;
   refused: Map<string, JournaledRefusal>;
+  /** A restore row owed by a hydrate: handed to the host before the room's next row or answer. */
+  restore?: () => void;
   /** Over the soft budget: cut at the next commit that finds nothing in flight. */
   softDue: boolean;
   /** The percent of the hard budget the last notice carried: a commit that keeps it sends none. */
@@ -639,7 +720,95 @@ type Room = {
   release: Release;
 };
 
-let instanceCounter = 0;
+const isId = (v: unknown): v is string => typeof v === 'string' && v !== '';
+const isCount = (v: unknown): v is number =>
+  Number.isSafeInteger(v) && (v as number) >= 0;
+const isRangeList = (v: unknown): boolean =>
+  Array.isArray(v) &&
+  v.every(
+    (r) =>
+      Array.isArray(r) &&
+      r.length === 2 &&
+      isCount(r[0]) &&
+      isCount(r[1]) &&
+      r[0] >= 1 &&
+      r[0] <= r[1],
+  );
+const isRecordOf =
+  (item: (v: unknown) => boolean) =>
+  (v: unknown): boolean =>
+    typeof v === 'object' &&
+    v !== null &&
+    !Array.isArray(v) &&
+    Object.values(v).every(item);
+/** The stamp shape `validateEnvelope` accepts: finite `p` and `l`. */
+const isStamp = (h: unknown): boolean =>
+  typeof h === 'object' &&
+  h !== null &&
+  Number.isFinite((h as { p?: unknown }).p) &&
+  Number.isFinite((h as { l?: unknown }).l);
+/** One list of version ranges per origin: the receipts of a lineage. */
+const isReceipts = isRecordOf(isRangeList);
+const isStamps = isRecordOf(isStamp);
+const isExtent = isRecordOf(isStamps);
+const REASONS: readonly unknown[] = [
+  'genesis',
+  'migration',
+  'compaction',
+  'rollback',
+  'consensus',
+  'restore',
+] satisfies readonly GenerationReason[];
+const POLICIES: readonly unknown[] = [
+  'discard',
+  'replay',
+] satisfies readonly TailPolicy[];
+/**
+ * A stored generation record names its lineage only when every part `hydrate` restores from it
+ * is well formed: the four generation fields, `seq`, `reason`, `policy`, `extent`, `preCutMax`,
+ * `firstStamps` and `receipts`.
+ */
+const hasGenerationFields = (g: GenerationState): boolean => {
+  const {
+    lineage,
+    instance,
+    index,
+    replayBase,
+    seq,
+    reason,
+    policy,
+    extent,
+    preCutMax,
+    firstStamps,
+    receipts,
+  } = g as {
+    readonly [field: string]: unknown;
+  };
+  return (
+    isId(lineage) &&
+    isId(instance) &&
+    isCount(index) &&
+    isCount(replayBase) &&
+    replayBase <= index &&
+    isCount(seq) &&
+    REASONS.includes(reason) &&
+    POLICIES.includes(policy) &&
+    isExtent(extent) &&
+    isStamps(preCutMax) &&
+    isStamps(firstStamps) &&
+    isReceipts(receipts)
+  );
+};
+
+const mintId = (): string => {
+  const c = globalThis.crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  if (c?.getRandomValues)
+    return Array.from(c.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
+  return Date.now().toString(36) + Math.random().toString(36).substring(2);
+};
 
 /**
  * The reference relay core: room-scoped sequencing, journal + register-state compaction, the
@@ -651,11 +820,11 @@ let instanceCounter = 0;
  * peers. Snapshots therefore ship register state, never a value tree. It also never mints
  * identity: `writer` comes from the adapter's auth.
  *
- * Room-initialization contract: a fresh room (seq 0) answers `up-to-date`; the first client
- * then SEEDS it with a root-set envelope so the room's register state is complete (joiners
- * hydrate from it). Near-simultaneous first-joins of a brand-new room may race their seeds
- * (the register retains both as concurrent siblings); rooms created by a single client first
- * (the overwhelmingly common case) are unaffected.
+ * Room-initialization contract: a room is EMPTY until the first envelope is admitted in its
+ * lineage, and every welcome says so. A client that finds it empty SEEDS it with a marked envelope
+ * (`seed: true`, one root `set`), so the room's register state is complete (joiners hydrate from
+ * it). The relay admits one seed per lineage: a marked seed for a room that is no longer empty is
+ * answered `'seeded'`, journaled like a refused citation, and its sender stays in the room.
  */
 export function createRelay(opt: RelayOptions = {}): Relay {
   const armed = !!opt.compaction?.budget || !!opt.compaction?.consensus;
@@ -680,15 +849,15 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   const now = opt.now ?? Date.now;
   const ejection = opt.ejection ?? 'writer';
 
-  const mintInstance = (): string =>
-    `${now().toString(36)}-${(++instanceCounter).toString(36)}`;
-
   const roomOf = (name: string): Room => {
     let room = rooms.get(name);
     if (!room) {
       room = {
         seq: 0,
-        instance: mintInstance(),
+        instance: mintId(),
+        lineage: mintId(),
+        empty: true,
+        known: false,
         schemaVersion: 0,
         registers: createRegisterStore(),
         ranges: new Map(),
@@ -719,9 +888,10 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     if (
       room &&
       room.members.size === 0 &&
-      room.seq === 0 &&
+      room.empty &&
       room.schemaVersion === 0 &&
-      room.ejected.size === 0
+      room.ejected.size === 0 &&
+      !room.known
     ) {
       rooms.delete(name);
     }
@@ -824,32 +994,18 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     return false;
   };
 
-  const wmOf = (room: Room): Record<string, number> => {
-    const out: Record<string, number> = {};
-    for (const [origin, r] of room.ranges) out[origin] = r.max();
-    return out;
-  };
-  const rangesRecord = (
-    room: Room,
-  ): Record<string, readonly VersionRange[]> => {
-    const out: Record<string, readonly VersionRange[]> = {};
-    for (const [origin, r] of room.ranges) out[origin] = r.toJSON();
-    return out;
-  };
+  // built as own properties, never by assignment: an origin named `__proto__` stays a key
+  const wmOf = (room: Room): Record<string, number> =>
+    Object.fromEntries([...room.ranges].map(([o, r]) => [o, r.max()]));
+  const rangesRecord = (room: Room): Record<string, readonly VersionRange[]> =>
+    Object.fromEntries([...room.ranges].map(([o, r]) => [o, r.toJSON()]));
   const settledRecord = (room: Room): Record<string, Hlc> =>
     Object.fromEntries(room.settled);
 
   const recordOf = (m: ReadonlyMap<string, Hlc>): Record<string, Hlc> =>
     Object.fromEntries(m);
-  const receiptsRecord = (room: Room): Receipts => {
-    const out: Record<string, Record<string, readonly VersionRange[]>> = {};
-    for (const [origin, byInstance] of room.receipts) {
-      out[origin] = {};
-      for (const [instance, r] of byInstance)
-        out[origin][instance] = r.toJSON();
-    }
-    return out;
-  };
+  const receiptsRecord = (room: Room): Receipts =>
+    Object.fromEntries([...room.receipts].map(([o, r]) => [o, r.toJSON()]));
   const coverCtx = (room: Room): CoverContext => ({
     extent: room.head.extent,
     preCutMax: room.head.preCutMax,
@@ -858,6 +1014,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   });
   const generationOf = (room: Room): GenerationState => ({
     instance: room.instance,
+    lineage: room.lineage,
+    replayBase: room.head.replayBase,
     seq: room.head.seq,
     index: room.head.index,
     reason: room.head.reason,
@@ -870,6 +1028,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   const stateOf = (room: Room): RoomState => ({
     seq: room.seq,
     instance: room.instance,
+    empty: room.empty,
     checkpoint: () => room.registers.checkpoint(),
     wm: wmOf(room),
     ranges: rangesRecord(room),
@@ -879,6 +1038,17 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     everMax: recordOf(room.everMax),
     refused: Object.fromEntries(room.refused),
   });
+  /** What every welcome carries besides its body, read now. */
+  const welcomeOf = (room: Room) =>
+    ({
+      seq: room.seq,
+      instance: room.instance,
+      lineage: room.lineage,
+      index: room.head.index,
+      replayBase: room.head.replayBase,
+      empty: room.empty,
+      schemaVersion: room.schemaVersion,
+    }) as const;
   /** What every snapshot welcome carries besides its registers or seed, read now. */
   const snapshotOf = (room: Room) =>
     ({
@@ -897,6 +1067,11 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   /** The rootedness precondition of a cut that keeps dots: the root register holds a live `set`. */
   const rooted = (registers: RegisterStore): boolean =>
     registers.siblings([]).some((s) => s.kind === 'set');
+  /** Does any register hold a live `set`? */
+  const holdsValue = (registers: RegisterStore): boolean =>
+    registers
+      .checkpoint()
+      .some((r) => registers.siblings(r.path).some((s) => s.kind === 'set'));
   /** The count as whole percent of the hard budget: the notice cadence after a commit. */
   const percentOf = (room: Room, count: number): number => {
     const hard = hardBudget(room);
@@ -919,7 +1094,20 @@ export function createRelay(opt: RelayOptions = {}): Relay {
       budget: hardBudget(room),
       ready: [...room.members].filter((m) => m.ready).map((m) => m.origin),
     };
-    room.release.submit(() => broadcast(room, msg));
+    queueOf(room).submit(() => broadcast(room, msg));
+  };
+
+  /**
+   * The room's release queue, with the restore row a hydrate owes placed in it first: whatever
+   * the caller queues next waits behind that row's durability.
+   */
+  const queueOf = (room: Room): Release => {
+    const owed = room.restore;
+    if (owed) {
+      room.restore = undefined;
+      owed();
+    }
+    return room.release;
   };
 
   /**
@@ -933,7 +1121,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     held: SeqEnvelope | RelayRow,
     hook: () => void | Promise<void>,
   ): ((run: () => void) => void) => {
-    const slot = room.release.reserve(held);
+    const slot = queueOf(room).reserve(held);
+    room.known = true;
     let done: void | Promise<void>;
     try {
       done = hook();
@@ -953,7 +1142,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
    */
   const cutRoom = (
     room: Room,
-    reason: Exclude<GenerationReason, 'genesis'>,
+    reason: Exclude<GenerationReason, 'genesis' | 'restore'>,
     supplied: readonly RegisterCheckpoint[] | undefined,
     row?: SeqEnvelope,
   ) => {
@@ -967,7 +1156,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
         if (!cur || !stampLte(x.hlc, cur)) preCutMax.set(x.origin, x.hlc);
       }
     }
-    room.instance = mintInstance();
+    room.instance = mintId();
+    // a supplied seed is a document: the lineage is no longer empty
+    if (!replay) room.empty = false;
     room.registers.reset();
     room.registers.load(seed);
     room.ranges.clear();
@@ -977,9 +1168,11 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     for (const [origin, h] of preCutMax) room.everMax.set(origin, h);
     for (const m of room.members) m.ready = false;
     room.softDue = false;
+    const index = room.head.index + 1;
     room.head = {
       seq: row ? row.seq : ++room.seq,
-      index: room.head.index + 1,
+      index,
+      replayBase: replay ? room.head.replayBase : index,
       reason,
       policy: replay ? 'replay' : 'discard',
       extent: extentOf(seed),
@@ -987,9 +1180,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     };
     room.journal = row ? [row] : [];
     const doc = {
-      seq: room.seq,
-      instance: room.instance,
-      schemaVersion: room.schemaVersion,
+      ...welcomeOf(room),
       ...snapshotOf(room),
       seed,
     } as const;
@@ -1016,9 +1207,11 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   const cutNow = (
     name: string,
     room: Room,
-    reason: Exclude<GenerationReason, 'genesis'>,
+    reason: Exclude<GenerationReason, 'genesis' | 'restore'>,
     seed?: readonly RegisterCheckpoint[],
   ): void => {
+    // an owed restore row describes the room before this cut, so it is handed over first
+    queueOf(room);
     const cut = cutRoom(room, reason, seed);
     const row: CutRow = {
       kind: 'cut',
@@ -1113,6 +1306,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             instance: room.instance,
             members: room.members.size,
             journal: room.journal.length,
+            empty: room.empty,
             stalled: room.release.stalled(),
           }
         : undefined;
@@ -1150,27 +1344,33 @@ export function createRelay(opt: RelayOptions = {}): Relay {
       const room = roomOf(name);
       if (room.seq !== 0 || room.members.size > 0 || room.journal.length > 0)
         return false;
+      room.known = true;
       room.seq = snapshot.seq;
       room.registers.load(snapshot.registers ?? []);
-      if (snapshot.ranges) {
-        for (const [origin, r] of Object.entries(snapshot.ranges)) {
-          room.ranges.set(origin, createRanges(r));
-        }
-      } else {
-        for (const [origin, v] of Object.entries(snapshot.wm ?? {})) {
-          if (v > 0) room.ranges.set(origin, createRanges([[1, v]]));
-        }
-      }
-      for (const [origin, h] of Object.entries(snapshot.settled ?? {})) {
-        room.settled.set(origin, h);
-      }
-      if (snapshot.instance !== undefined) room.instance = snapshot.instance;
+      // a stored `empty` beside a document is not believed: a seed would replace the document
+      room.empty = snapshot.empty === true && !holdsValue(room.registers);
+      if (snapshot.schemaVersion !== undefined)
+        room.schemaVersion = snapshot.schemaVersion;
       const g = snapshot.generation;
-      if (g) {
+      if (g && hasGenerationFields(g)) {
+        if (snapshot.ranges) {
+          for (const [origin, r] of Object.entries(snapshot.ranges)) {
+            room.ranges.set(origin, createRanges(r));
+          }
+        } else {
+          for (const [origin, v] of Object.entries(snapshot.wm ?? {})) {
+            if (v > 0) room.ranges.set(origin, createRanges([[1, v]]));
+          }
+        }
+        for (const [origin, h] of Object.entries(snapshot.settled ?? {})) {
+          room.settled.set(origin, h);
+        }
         room.instance = g.instance;
+        room.lineage = g.lineage;
         room.head = {
           seq: g.seq,
           index: g.index,
+          replayBase: g.replayBase,
           reason: g.reason,
           policy: g.policy,
           extent: g.extent,
@@ -1178,76 +1378,102 @@ export function createRelay(opt: RelayOptions = {}): Relay {
         };
         for (const [origin, h] of Object.entries(g.firstStamps))
           room.firstStamps.set(origin, h);
-        for (const [origin, byInstance] of Object.entries(g.receipts)) {
-          const held = new Map<string, Ranges>();
-          for (const [instance, r] of Object.entries(byInstance)) {
-            held.set(instance, createRanges(r));
+        for (const [origin, r] of Object.entries(g.receipts))
+          room.receipts.set(origin, createRanges(r));
+        for (const [origin, h] of Object.entries(snapshot.everMax ?? {}))
+          room.everMax.set(origin, h);
+        for (const [key, why] of Object.entries(snapshot.refused ?? {}))
+          room.refused.set(key, why);
+        if (snapshot.journal) {
+          const head = room.head.seq;
+          const journal = snapshot.journal
+            .filter((e) => e.seq <= snapshot.seq && e.seq >= head)
+            .sort((a, b) => a.seq - b.seq);
+          // the first entry may be the migration envelope that cut the generation; every later one
+          // belongs to it, or the checkpoint mixes generations and the room must not boot
+          const stray = journal.find(
+            (e) => e.seq > head && e.instance !== room.instance,
+          );
+          if (stray) {
+            rooms.delete(name);
+            throw new Error(
+              `mesh relay: room ${name} refused — inconsistent checkpoint, seq ${stray.seq} belongs to generation ${stray.instance}, not ${room.instance}`,
+            );
           }
-          room.receipts.set(origin, held);
+          // entries written under an older protocol form a prefix (the version changes only at an
+          // upgrade); a delta answer must never serve them, so the journal starts at the first
+          // current-version entry and a client behind it is answered with a snapshot instead
+          const first = journal.findIndex(
+            (e) => e.proto === MESH_PROTO_VERSION,
+          );
+          room.journal = keepTail(first === -1 ? [] : journal.slice(first));
         }
       } else {
-        // a snapshot from before generation records: the room never cut, so it has no pre-cut dots
-        // and floor 0 leaves the settled exemption exactly the within-generation rule
-        for (const origin of Object.keys(snapshot.settled ?? {})) {
-          room.firstStamps.set(origin, { p: 0, l: 0 });
-        }
-      }
-      for (const [origin, h] of Object.entries(snapshot.everMax ?? {}))
-        room.everMax.set(origin, h);
-      for (const [key, why] of Object.entries(snapshot.refused ?? {}))
-        room.refused.set(key, why);
-      if (snapshot.schemaVersion !== undefined)
-        room.schemaVersion = snapshot.schemaVersion;
-      if (snapshot.journal) {
-        const head = room.head.seq;
-        const journal = snapshot.journal
-          .filter((e) => e.seq <= snapshot.seq && e.seq >= head)
-          .sort((a, b) => a.seq - b.seq);
-        // the first entry may be the migration envelope that cut the generation; every later one
-        // belongs to it, or the checkpoint mixes generations and the room must not boot
-        const stray =
-          g &&
-          journal.find((e) => e.seq > head && e.instance !== room.instance);
-        if (stray) {
-          rooms.delete(name);
-          throw new Error(
-            `mesh relay: room ${name} refused — inconsistent checkpoint, seq ${stray.seq} belongs to generation ${stray.instance}, not ${room.instance}`,
+        // no evidence that names a lineage: a new one starts here, holding the registers and
+        // nothing that judged them, and its first row is owed before anything names it
+        room.instance = mintId();
+        room.lineage = mintId();
+        room.head = {
+          seq: ++room.seq,
+          index: 0,
+          replayBase: 0,
+          reason: 'restore',
+          policy: 'discard',
+          extent: {},
+          preCutMax: {},
+        };
+        const seed = room.registers.checkpoint();
+        room.restore = () => {
+          const row: CutRow = {
+            kind: 'cut',
+            seq: room.head.seq,
+            record: { ...generationOf(room), seed },
+            dropped: 0,
+          };
+          persist(room, row, () => opt.onRow?.(name, row, stateOf(room)))(
+            () => undefined,
           );
-        }
-        // entries written under an older protocol form a prefix (the version changes only at an
-        // upgrade); a delta answer must never serve them, so the journal starts at the first
-        // current-version entry and a client behind it is answered with a snapshot instead
-        const first = journal.findIndex((e) => e.proto === MESH_PROTO_VERSION);
-        room.journal = keepTail(first === -1 ? [] : journal.slice(first));
+        };
       }
       // a cut that keeps dots needs a live root `set`: an unrooted room is served, never cut
       // (`budget`, `census` and `cut` check it at every decision)
-      if (armed && room.seq > 0 && !rooted(room.registers)) {
+      if (armed && snapshot.seq > 0 && !rooted(room.registers)) {
         opt.onUncuttable?.(name, 'unrooted');
       }
       return true;
     },
     connect: (socket, ctx) => {
       const joined = new Map<string, Member>();
+      /** The highest request id this connection has used, in any room. */
+      let usedRid = 0;
+      let gone = false;
+      const validRid = (rid: unknown): rid is number =>
+        typeof rid === 'number' && Number.isSafeInteger(rid) && rid > usedRid;
+
+      /** The member leaves as a disconnect lets it go: the others are told, the census reruns. */
+      const letGo = (name: string, room: Room, member: Member): void => {
+        room.members.delete(member);
+        dropPresence(name, room, member);
+        broadcast(room, {
+          t: 'member',
+          room: name,
+          origin: member.origin,
+          gone: true,
+        });
+        left(name, room);
+      };
 
       const disconnect = (): void => {
         // every room lets the member go before a throw from one of them (a hook in a cut its
         // census took) reaches the caller
+        gone = true;
         let thrown: { readonly cause: unknown } | undefined;
         for (const [name, member] of joined) {
           const room = rooms.get(name);
           if (!room || !room.members.has(member)) continue;
           try {
-            room.members.delete(member);
-            dropPresence(name, room, member);
-            broadcast(room, {
-              t: 'member',
-              room: name,
-              origin: member.origin,
-              gone: true,
-            });
-            left(name, room);
-            maybeEvictEmpty(name); // last member left a never-seeded room: reclaim it
+            letGo(name, room, member);
+            maybeEvictEmpty(name); // last member left a room the host knows nothing of
           } catch (cause) {
             thrown ??= { cause };
           }
@@ -1265,6 +1491,10 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           if (!room) return;
 
           if (msg.t === 'hello') {
+            const rid: unknown = msg.rid;
+            const ridOk = validRid(rid);
+            // a valid id counts as used whatever the hello is rejected for
+            if (ridOk) usedRid = rid;
             if (room.ejected.has(ctx.writer) || joined.get(msg.room)?.ejected) {
               socket.send({
                 t: 'reject',
@@ -1285,6 +1515,20 @@ export function createRelay(opt: RelayOptions = {}): Relay {
               maybeEvictEmpty(msg.room);
               return;
             }
+            const holds: unknown = msg.instance;
+            if (
+              !ridOk ||
+              !isCleanId(msg.origin) ||
+              (msg.schemaVersion !== undefined &&
+                !isSchemaVersion(msg.schemaVersion)) ||
+              (holds !== undefined &&
+                (typeof holds !== 'string' || holds === ''))
+            ) {
+              socket.send({ t: 'reject', room: msg.room, reason: 'malformed' });
+              opt.onReject?.(msg.room, ctx, 'malformed');
+              maybeEvictEmpty(msg.room);
+              return;
+            }
             if (msg.policyVersion !== policyVersion) {
               socket.send({
                 t: 'reject',
@@ -1300,22 +1544,44 @@ export function createRelay(opt: RelayOptions = {}): Relay {
               msg.schemaVersion !== undefined &&
               msg.schemaVersion < room.schemaVersion
             ) {
-              socket.send({
-                t: 'reject',
-                room: msg.room,
-                reason: 'schema',
-                expected: room.schemaVersion,
+              // the room's version can come from a migration not durable yet: the answer waits for it
+              const expected = room.schemaVersion;
+              queueOf(room).submit(() => {
+                if (!gone) {
+                  deliver(socket, {
+                    t: 'reject',
+                    room: msg.room,
+                    reason: 'schema',
+                    expected,
+                  });
+                }
+                maybeEvictEmpty(msg.room);
               });
-              opt.onReject?.(msg.room, ctx, 'schema', room.schemaVersion);
-              maybeEvictEmpty(msg.room);
+              opt.onReject?.(msg.room, ctx, 'schema', expected);
               return;
             }
 
+            const earlier = joined.get(msg.room);
+            if (
+              earlier &&
+              earlier.origin !== msg.origin &&
+              room.members.has(earlier)
+            ) {
+              letGo(msg.room, room, earlier);
+            }
             for (const prior of [...room.members]) {
               if (prior.origin !== msg.origin) continue;
               room.members.delete(prior);
               dropPresence(msg.room, room, prior);
-              if (prior.socket !== socket) prior.socket.close?.();
+              // a later hello on the same connection replaces its earlier one and is no displacement
+              if (prior.socket !== socket) {
+                deliver(prior.socket, {
+                  t: 'reject',
+                  room: msg.room,
+                  reason: 'displaced',
+                });
+                prior.socket.close?.();
+              }
             }
 
             const member: Member = {
@@ -1327,26 +1593,25 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             };
             joined.set(msg.room, member);
             room.members.add(member);
-            opt.onJoin?.(msg.room, ctx, msg.origin);
-            broadcast(
-              room,
-              { t: 'member', room: msg.room, origin: msg.origin },
-              member,
-            );
+            // an owed restore row goes after the seat is taken: a hello its hook delivers is later
+            // than this one and displaces it
+            const queue = queueOf(room);
+            if (!room.members.has(member)) return;
 
-            // The document half of the answer is read NOW: room state is exactly what the
-            // adapter has been handed so far, so holding this payload behind the release
-            // queue makes it durable by the time it is sent. Reading it at release time
-            // instead would fold in envelopes ingested since, which are not.
-            const doc = {
-              seq: room.seq,
-              instance: room.instance,
-              schemaVersion: room.schemaVersion,
-            } as const;
+            // The document half of the answer is read NOW, and its place in the release queue
+            // taken before any join callback runs: room state is exactly what the adapter has
+            // been handed so far, so holding this payload behind the release queue makes it
+            // durable by the time it is sent, and a cut or write a callback causes is released
+            // behind the answer and is not in it.
+            const doc = { ...welcomeOf(room), rid } as const;
+            // only state of the current generation can be caught up without a snapshot
+            const current = holds === room.instance;
             const body: WelcomeBody =
-              room.seq === 0 || msg.seq === room.seq
+              current && msg.seq === room.seq
                 ? { mode: 'up-to-date' }
-                : msg.seq !== undefined &&
+                : current &&
+                    msg.seq !== undefined &&
+                    msg.seq < room.seq &&
                     room.journal.length > 0 &&
                     msg.seq >= room.journal[0].seq - 1
                   ? {
@@ -1359,10 +1624,24 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                       ...snapshotOf(room),
                       registers: room.registers.checkpoint(),
                     };
-
+            const answer = queue.hold();
+            try {
+              opt.onJoin?.(msg.room, ctx, msg.origin);
+              // the hook may have let the joiner go already: a join told after its leave would stay
+              if (room.members.has(member)) {
+                broadcast(
+                  room,
+                  { t: 'member', room: msg.room, origin: msg.origin },
+                  member,
+                );
+              }
+            } catch (cause) {
+              answer(() => undefined);
+              throw cause;
+            }
             // the roster is NOT document state: read it when the welcome actually goes out,
             // so a join or presence update that passed in the meantime is not undone by it
-            room.release.submit(() => {
+            answer(() => {
               if (!room.members.has(member) || member.ejected) return;
               socket.send({
                 t: 'welcome',
@@ -1476,27 +1755,30 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           // hears them, at once, whatever is still waiting for durability ('order' is judged
           // against versions admitted but possibly not durable yet; an honest client on one
           // in-order connection never receives it).
-          const refuse = (reason: 'generation' | 'schema' | 'order'): void => {
+          const refuse = (reason: 'generation' | 'order'): void => {
             opt.onDrop?.(msg.room, env, reason);
             member.socket.send({
               t: 'drop',
               room: msg.room,
               origin: env.origin,
               version: env.version,
+              instance: env.instance,
               reason,
               seq: room.seq,
             });
           };
           // A drop that stands for committed state: a duplicate is its version's acknowledgement,
-          // a journaled refusal its row's verdict (answered again on every resend). It is released
-          // behind everything queued ahead of it, to the member only while it is still in the
-          // room, with the room's sequence as of the reply.
-          const reply = (reason: 'duplicate' | JournaledRefusal) => {
+          // a schema drop answers for the room's version, a journaled refusal is its row's verdict
+          // (answered again on every resend). It is released behind everything queued ahead of
+          // it, to the member only while it is still in the room, with the room's sequence as of
+          // the reply.
+          const reply = (reason: 'duplicate' | 'schema' | JournaledRefusal) => {
             const out: ServerMsg = {
               t: 'drop',
               room: msg.room,
               origin: env.origin,
               version: env.version,
+              instance: env.instance,
               reason,
               seq: room.seq,
             };
@@ -1504,48 +1786,16 @@ export function createRelay(opt: RelayOptions = {}): Relay {
               if (room.members.has(member)) member.socket.send(out);
             };
           };
-          const answer = (reason: 'duplicate' | JournaledRefusal): void => {
+          const answer = (
+            reason: 'duplicate' | 'schema' | JournaledRefusal,
+          ): void => {
             opt.onDrop?.(msg.room, env, reason);
-            room.release.submit(reply(reason));
+            queueOf(room).submit(reply(reason));
           };
-          // the generation fence first: nothing written in another generation is answered by
-          // this generation's evidence, not even as a duplicate
-          if (env.instance !== room.instance) return refuse('generation');
-          if (
-            env.schemaVersion !== undefined &&
-            env.schemaVersion < room.schemaVersion
-          ) {
-            return refuse('schema');
-          }
-          // read, never opened here: an origin gets an entry when a version of its is admitted,
-          // so a refused or ejected writer leaves nothing for a checkpoint to carry
-          const ranges = room.ranges.get(env.origin);
-          // admission evidence: a version the room holds is a resend, and the answer is its
-          // acknowledgement — never a second sequence number
-          if (ranges?.has(env.version)) return answer('duplicate');
-          // refused stays refused for the generation, and the writer hears it again
           const key = `${env.origin}#${env.version}`;
-          const was = room.refused.get(key);
-          if (was) return answer(was);
-          // below the maximum yet never admitted: not a loss in transit on one FIFO connection
-          // with in-order resend, so a configuration that violates that assumption
-          if (ranges && env.version < ranges.max()) return refuse('order');
-          // after the refusals: a refused envelope never ingests, so neither its epochs and cites
-          // nor the room state a rule reads gate anything. The policy runs here too, not with the
-          // shape checks above: a resend of an admitted write is acknowledged as a duplicate, never
-          // judged again against a room that has moved on since (an outdated client stays
-          // outdated, not ejected)
-          const info: PolicyRoomInfo = {
-            seq: room.seq, // before this envelope is sequenced: 0 on an empty room
-            siblings: (path) => room.registers.siblings(path),
-          };
-          const judged = checkEnvelope(opt.policy, env, ctx, msg.room, info);
-          if (judged) {
-            eject(msg.room, room, member, judged);
-            return;
-          }
-          const refused = gate(msg.room, room, env, ctx, info);
-          if (refused) {
+          // a journaled refusal: its own row, remembered for the generation, its verdict released
+          // behind the row
+          const journal = (refused: JournaledRefusal): void => {
             room.refused.set(key, refused);
             const row: RefuseRow = {
               kind: 'refuse',
@@ -1565,8 +1815,52 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             } finally {
               release(reply(refused));
             }
+          };
+          // the generation fence first: nothing written in another generation is answered by
+          // this generation's evidence, not even as a duplicate
+          if (env.instance !== room.instance) return refuse('generation');
+          if (
+            env.schemaVersion !== undefined &&
+            env.schemaVersion < room.schemaVersion
+          ) {
+            return answer('schema');
+          }
+          // read, never opened here: an origin gets an entry when a version of its is admitted,
+          // so a refused or ejected writer leaves nothing for a checkpoint to carry
+          const ranges = room.ranges.get(env.origin);
+          // admission evidence: a version the lineage holds, from this generation or an earlier
+          // one, is a resend, and the answer is its acknowledgement, never a second sequence
+          // number
+          if (
+            ranges?.has(env.version) ||
+            room.receipts.get(env.origin)?.has(env.version)
+          )
+            return answer('duplicate');
+          // refused stays refused for the generation, and the writer hears it again
+          const was = room.refused.get(key);
+          if (was) return answer(was);
+          // below the maximum yet never admitted: not a loss in transit on one FIFO connection
+          // with in-order resend, so a configuration that violates that assumption
+          if (ranges && env.version < ranges.max()) return refuse('order');
+          // one seed per lineage: a well-formed seed that comes too late is refused, never ejected
+          if (env.seed === true && !room.empty) return journal('seeded');
+          // after the refusals: a refused envelope never ingests, so neither its epochs and cites
+          // nor the room state a rule reads gate anything. The policy runs here too, not with the
+          // shape checks above: a resend of an admitted write is acknowledged as a duplicate, never
+          // judged again against a room that has moved on since (an outdated client stays
+          // outdated, not ejected)
+          const info: PolicyRoomInfo = {
+            seq: room.seq,
+            empty: room.empty,
+            siblings: (path) => room.registers.siblings(path),
+          };
+          const judged = checkEnvelope(opt.policy, env, ctx, msg.room, info);
+          if (judged) {
+            eject(msg.room, room, member, judged);
             return;
           }
+          const refused = gate(msg.room, room, env, ctx, info);
+          if (refused) return journal(refused);
           // quiet: this commit arrives at least `quietMs` after the room's previous admitted commit
           const at = now();
           const quiet =
@@ -1577,9 +1871,15 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           room.journal.push(seqEnv);
           // a migration is a generation cut whose row is its own envelope: admitted (and
           // receipted) in the generation it closes, its root write is the new generation's seed
-          const migrates =
+          const above =
             env.schemaVersion !== undefined &&
             env.schemaVersion > room.schemaVersion;
+          // a marked seed is never a migration: admitted above the room's version, it raises the
+          // room's version in the generation that is there
+          const migrates = above && env.seed !== true;
+          if (above && !migrates)
+            room.schemaVersion = env.schemaVersion as number;
+          room.empty = false;
           recordAdmission(room, env);
           let cut: ReturnType<typeof cutRoom> | undefined;
           if (migrates) {

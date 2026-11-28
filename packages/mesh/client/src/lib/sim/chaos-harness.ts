@@ -5,6 +5,8 @@ import {
   type OpPolicy,
   type RegisterCheckpoint,
   type Relay,
+  type RelayRow,
+  type RoomState,
   type SeqEnvelope,
 } from '@mmstack/mesh-protocol';
 import { vi } from 'vitest';
@@ -16,6 +18,7 @@ import {
   applyWrites,
   BASE_TIME,
   installRng,
+  settle,
   simStore,
   type SimDoc,
 } from './model';
@@ -45,7 +48,9 @@ export type ChaosOptions = {
  * it reconnects and resumes via delta/snapshot. Drains to quiescence, then returns the invariant
  * material. A pure function of `seed` + `faults`.
  */
-export function runChaosSimulation(opt: ChaosOptions): SimResult {
+export async function runChaosSimulation(
+  opt: ChaosOptions,
+): Promise<SimResult> {
   const app = prng(opt.seed);
   const net = prng((opt.seed ^ NETWORK_SALT) >>> 0);
   const opsPerRound = opt.opsPerRound ?? 3;
@@ -54,11 +59,15 @@ export function runChaosSimulation(opt: ChaosOptions): SimResult {
   vi.setSystemTime(BASE_TIME);
   try {
     const journal: SeqEnvelope[] = [];
+    const rows: RelayRow[] = [];
     let relayRegisters: readonly RegisterCheckpoint[] = [];
     const relay = createRelay({
       onCommit: (_room, env, state) => {
         journal.push(env);
         relayRegisters = state.checkpoint();
+      },
+      onRow: (_room, row) => {
+        rows.push(row);
       },
     });
 
@@ -86,7 +95,7 @@ export function runChaosSimulation(opt: ChaosOptions): SimResult {
       });
     });
 
-    drain(); // initial joins settle through the faulty links
+    await drain(); // initial joins settle through the faulty links
 
     for (let round = 0; round < opt.rounds; round++) {
       const p = opt.partition;
@@ -94,20 +103,21 @@ export function runChaosSimulation(opt: ChaosOptions): SimResult {
       if (p && round === p.atRound + p.forRounds) peers[p.index].link.heal();
 
       for (const peer of peers) applyWrites(peer.s, app, opsPerRound);
-      TestBed.tick();
+      await settle();
 
       // a cut peer reconnect-loops forever, so bound the steps while partitioned
-      if (peers.some((pe) => pe.link.isCut())) step(200);
-      else drain();
+      if (peers.some((pe) => pe.link.isCut())) await step(200);
+      else await drain();
     }
 
     for (const peer of peers) peer.link.heal(); // heal anything still cut, then converge
-    drain();
+    await drain();
 
     const result: SimResult = {
       roots: peers.map((pe) => pe.s()),
       relayRegisters,
       journal,
+      rows,
       seq: relay.room('sim')?.seq ?? 0,
       statuses: peers.map((pe) => pe.status()),
       seed: opt.seed,
@@ -137,8 +147,9 @@ export type RestartOptions = {
   readonly opsPerRound?: number;
   readonly faults?: Faults;
   readonly restartRound: number;
-  /** Restore the room instance nonce so returning clients keep their watermark (delta resume);
-   *  else they meet a fresh instance and re-snapshot. */
+  /** The host stores the generation record (and `empty`, the admission evidence and the
+   *  refusals) with the checkpoint, so returning clients keep their generation and watermark
+   *  (delta resume); else the checkpoint restores as a new lineage and they re-snapshot. */
   readonly preserveInstance?: boolean;
 };
 
@@ -149,7 +160,9 @@ export type RestartOptions = {
  * Exercises the persistence round-trip under live clients + the seq-space continuity across a
  * restart.
  */
-export function runRestartSimulation(opt: RestartOptions): RestartResult {
+export async function runRestartSimulation(
+  opt: RestartOptions,
+): Promise<RestartResult> {
   const app = prng(opt.seed);
   const net = prng((opt.seed ^ NETWORK_SALT) >>> 0);
   const opsPerRound = opt.opsPerRound ?? 2;
@@ -160,25 +173,20 @@ export function runRestartSimulation(opt: RestartOptions): RestartResult {
     let journal: SeqEnvelope[] = [];
     let relayRegisters: readonly RegisterCheckpoint[] = [];
     let relayWm: Readonly<Record<string, number>> = {};
-    let relayInstance = '';
+    let relayState: RoomState | undefined;
     let relaySeq = 0;
-    const onCommit = (
-      _room: string,
-      env: SeqEnvelope,
-      state: {
-        seq: number;
-        instance: string;
-        checkpoint(): readonly RegisterCheckpoint[];
-        wm: Readonly<Record<string, number>>;
-      },
-    ) => {
+    const onCommit = (_room: string, env: SeqEnvelope, state: RoomState) => {
       journal.push(env);
       relayRegisters = state.checkpoint();
       relayWm = state.wm;
-      relayInstance = state.instance;
+      relayState = state;
       relaySeq = state.seq;
     };
-    let currentRelay = createRelay({ onCommit });
+    const onRow = (_room: string, _row: RelayRow, state: RoomState) => {
+      relayState = state;
+      relaySeq = state.seq;
+    };
+    let currentRelay = createRelay({ onCommit, onRow });
 
     const peers = Array.from({ length: opt.peers }, (_, i) => {
       const writer = `p${i}`;
@@ -202,7 +210,7 @@ export function runRestartSimulation(opt: RestartOptions): RestartResult {
         };
       });
     });
-    drain();
+    await drain();
 
     let checkpointRegisters: readonly RegisterCheckpoint[] = [];
     let checkpointSeq = 0;
@@ -212,26 +220,38 @@ export function runRestartSimulation(opt: RestartOptions): RestartResult {
         checkpointRegisters = relayRegisters;
         checkpointSeq = relaySeq;
         const preJournal = [...journal];
-        const restored = createRelay({ onCommit });
+        const restored = createRelay({ onCommit, onRow });
+        const record =
+          opt.preserveInstance && relayState
+            ? {
+                generation: relayState.generation,
+                empty: relayState.empty,
+                ranges: relayState.ranges,
+                settled: relayState.settled,
+                everMax: relayState.everMax,
+                refused: relayState.refused,
+                schemaVersion: relayState.schemaVersion,
+              }
+            : {};
         restored.hydrate('sim', {
           seq: checkpointSeq,
           registers: checkpointRegisters,
           wm: relayWm,
-          instance: opt.preserveInstance ? relayInstance : undefined,
           journal: preJournal,
+          ...record,
         });
         journal = []; // capture post-restart commits only
         for (const p of peers) p.link.partition();
-        step(50); // clients notice the drop
+        await step(50); // clients notice the drop
         currentRelay = restored;
         for (const p of peers) p.link.heal();
-        drain(); // reconnect onto the restored relay + resume
+        await drain(); // reconnect onto the restored relay + resume
       }
       for (const peer of peers) applyWrites(peer.s, app, opsPerRound);
-      TestBed.tick();
-      drain();
+      await settle();
+      await drain();
     }
-    drain();
+    await drain();
 
     const result: RestartResult = {
       roots: peers.map((p) => p.s()),
@@ -271,6 +291,7 @@ function migrateRoom(
     origin: 'mig',
     proto: MESH_PROTO_VERSION,
     policyVersion: 0,
+    rid: 1,
     schemaVersion,
   });
   conn.receive({
@@ -319,7 +340,9 @@ export type MigrationOptions = {
  * NONE may adopt the v2 shape — outdated, not corrupt. Fresh v2 clients join the migrated room and
  * converge.
  */
-export function runMigrationSimulation(opt: MigrationOptions): MigrationResult {
+export async function runMigrationSimulation(
+  opt: MigrationOptions,
+): Promise<MigrationResult> {
   const app = prng(opt.seed);
   const net = prng((opt.seed ^ NETWORK_SALT) >>> 0);
   const opsPerRound = opt.opsPerRound ?? 1;
@@ -346,35 +369,35 @@ export function runMigrationSimulation(opt: MigrationOptions): MigrationResult {
       });
 
     const v1 = Array.from({ length: opt.v1Peers }, (_, i) => mk(`v1_${i}`, 1));
-    drain();
+    await drain();
 
     for (let round = 0; round < opt.rounds; round++) {
       if (round === opt.migrateRound) {
         v1[opt.partitionIndex].link.partition(); // this peer misses the migration
-        step(100);
+        await step(100);
         migrateRoom(
           relay,
           'sim',
           { counters: { a: 0, b: 0, c: 0 }, labels: { x: 'v2', y: '' } },
           2,
         );
-        step(100);
+        await step(100);
         v1[opt.partitionIndex].link.heal(); // heals into the migrated room → schema reject
-        drain();
+        await drain();
       } else {
         for (const p of v1) applyWrites(p.s, app, opsPerRound);
-        TestBed.tick();
-        drain();
+        await settle();
+        await drain();
       }
     }
-    drain();
+    await drain();
 
     const v2 = Array.from({ length: opt.v2Peers }, (_, i) => mk(`v2_${i}`, 2));
-    drain();
+    await drain();
     if (v2[0]) {
       v2[0].s.labels.y.set('v2-write');
-      TestBed.tick();
-      drain();
+      await settle();
+      await drain();
     }
 
     const result: MigrationResult = {
@@ -413,13 +436,15 @@ export type ZombieOptions = {
 };
 
 /**
- * Zombie-writer (evolution.md §8 hazard): one peer goes SILENT — its packets are dropped both ways
+ * Zombie-writer hazard: one peer goes SILENT — its packets are dropped both ways
  * but the socket stays open, so meshSync still thinks it is live, keeps writing (unacked piles up),
  * and misses inbound. A silenced writer must NOT reach the room (no corruption), and its writes must
  * survive to merge once a real reconnect (close→heal) forces a resync (no loss). Honest peers keep
  * converging throughout.
  */
-export function runZombieSimulation(opt: ZombieOptions): ZombieResult {
+export async function runZombieSimulation(
+  opt: ZombieOptions,
+): Promise<ZombieResult> {
   const app = prng(opt.seed);
   const net = prng((opt.seed ^ NETWORK_SALT) >>> 0);
   const opsPerRound = opt.opsPerRound ?? 1;
@@ -460,7 +485,7 @@ export function runZombieSimulation(opt: ZombieOptions): ZombieResult {
         };
       });
     });
-    drain();
+    await drain();
 
     let commitsAtSilenceStart = 0;
     let zombieCommitsWhileSilent = 0;
@@ -473,22 +498,22 @@ export function runZombieSimulation(opt: ZombieOptions): ZombieResult {
         zombieCommitsWhileSilent = zombieCommits() - commitsAtSilenceStart; // must be 0
         peers[opt.zombieIndex].link.unsilence();
         peers[opt.zombieIndex].link.partition(); // a real close forces the reconnect + resync
-        step(100);
+        await step(100);
         peers[opt.zombieIndex].link.heal();
-        drain();
+        await drain();
       }
 
       for (const peer of peers) applyWrites(peer.s, app, opsPerRound);
-      TestBed.tick();
-      if (peers.some((pe) => pe.link.isCut())) step(200);
-      else drain();
+      await settle();
+      if (peers.some((pe) => pe.link.isCut())) await step(200);
+      else await drain();
     }
 
     peers[opt.zombieIndex].link.unsilence();
     peers[opt.zombieIndex].link.heal();
     for (let i = 0; i < 4; i++) {
-      TestBed.tick(); // settle any in-flight flush of the zombie's piled-up writes
-      drain();
+      await settle(); // settle any in-flight flush of the zombie's piled-up writes
+      await drain();
     }
 
     const result: ZombieResult = {
@@ -534,7 +559,9 @@ export type EjectionOptions = {
  * invariant 3 with teeth — the rogue IS ejected, honest peers stay live and converge among
  * themselves, and the poison value never enters the journal or an honest root.
  */
-export function runEjectionSimulation(opt: EjectionOptions): EjectionResult {
+export async function runEjectionSimulation(
+  opt: EjectionOptions,
+): Promise<EjectionResult> {
   const app = prng(opt.seed);
   const net = prng((opt.seed ^ NETWORK_SALT) >>> 0);
   const opsPerRound = opt.opsPerRound ?? 2;
@@ -578,16 +605,16 @@ export function runEjectionSimulation(opt: EjectionOptions): EjectionResult {
       mkPeer(`h${i}`, true),
     );
     const rogue = mkPeer('rogue', false);
-    drain();
+    await drain();
 
     for (let round = 0; round < opt.rounds; round++) {
       for (const p of honest) applyWrites(p.s, app, opsPerRound);
       applyWrites(rogue.s, app, opsPerRound);
       if (round === opt.violateAtRound) rogue.s.counters.a.set(-1); // trips the relay policy
-      TestBed.tick();
-      drain();
+      await settle();
+      await drain();
     }
-    drain();
+    await drain();
 
     const result: EjectionResult = {
       honestRoots: honest.map((p) => p.s()),
@@ -606,26 +633,27 @@ export function runEjectionSimulation(opt: EjectionOptions): EjectionResult {
 }
 
 /**
- * Drain to quiescence, firing ONE timer per tick. One-at-a-time (not `advanceTimersByTime`)
- * keeps each delivery in its own change-detection cycle — a burst of deliveries in a single tick
- * (e.g. a reconnecting peer's delta + the re-entrant flush cascade) trips Angular's NG0103
- * stabilization guard. Bounded for safety.
+ * Drain to quiescence, firing ONE timer per step and letting the client's asynchronous parts
+ * settle after each (the boot loads a journal; a write is stored before it is sent).
+ * One-at-a-time (not `advanceTimersByTime`) keeps each delivery in its own change-detection
+ * cycle — a burst of deliveries in a single tick (e.g. a reconnecting peer's delta + the
+ * re-entrant flush cascade) trips Angular's NG0103 stabilization guard. Bounded for safety.
  */
-function drain(maxSteps = 20_000): void {
-  TestBed.tick();
+async function drain(maxSteps = 20_000): Promise<void> {
+  await settle();
   let steps = 0;
   while (vi.getTimerCount() > 0 && steps < maxSteps) {
     vi.advanceTimersToNextTimer();
-    TestBed.tick();
+    await settle();
     steps++;
   }
-  TestBed.tick();
+  await settle();
 }
 
 /** Fire up to `n` timers one at a time (used while a peer is partitioned and would loop forever). */
-function step(n: number): void {
+async function step(n: number): Promise<void> {
   for (let i = 0; i < n && vi.getTimerCount() > 0; i++) {
     vi.advanceTimersToNextTimer();
-    TestBed.tick();
+    await settle();
   }
 }

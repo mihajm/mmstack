@@ -5,13 +5,27 @@ import {
   type SeqEnvelope,
 } from '@mmstack/mesh-protocol';
 import {
+  storeJournalPort,
+  createJournal,
   OP_PROTO_VERSION,
   store,
-  type AsyncStore,
+  type JournalStore,
   type OpEnvelope,
+  type WritableSignalStore,
 } from '@mmstack/primitives/core';
 import { meshSync, type MeshSyncOptions } from './mesh-sync';
-import { directTransport } from './transport';
+import {
+  pendingEnvelopes,
+  type JournalRecord,
+  type JournalState,
+} from './session-journal';
+import {
+  SESSION_JOURNAL_OPTIONS,
+  sessionJournal,
+  type SessionJournal,
+} from './session-journal-handle';
+import { directTransport, type MeshTransportFactory } from './transport';
+import { kvJournalStore } from './testing/journal-kv';
 
 type State = { title: string; v: number };
 const initial = (): State => ({ title: 'init', v: 0 });
@@ -30,20 +44,25 @@ function peer(relay: Relay, writer: string, over?: Partial<MeshSyncOptions>) {
 }
 
 /** A synchronous in-memory AsyncStore (promises resolve on the microtask queue). */
-function memStore(): { store: AsyncStore; backing: Map<string, unknown> } {
+function memStore(): { store: JournalStore; backing: Map<string, unknown> } {
   const backing = new Map<string, unknown>();
   return {
     backing,
-    store: {
+    store: kvJournalStore({
       get: (k) => backing.get(k),
       set: (k, v) => void backing.set(k, v),
       del: (k) => void backing.delete(k),
-    },
+    }),
   };
 }
 
-// let the async outbox load (2 microtask hops) + connect + any tick-deferred drain settle
+// let the outbox's journal load, the connect, and every stored write come back
 async function settle(): Promise<void> {
+  for (let i = 0; i < 12; i++) {
+    await Promise.resolve();
+    TestBed.tick();
+  }
+  await new Promise<void>((r) => setTimeout(r, 0));
   for (let i = 0; i < 12; i++) {
     await Promise.resolve();
     TestBed.tick();
@@ -70,12 +89,95 @@ const offlineEnv = (): OpEnvelope => ({
   ],
 });
 
+const plainDisk = (backing: Map<string, unknown>): JournalStore =>
+  kvJournalStore({
+    get: (k) => backing.get(k),
+    set: (k, v) => void backing.set(k, v),
+    del: (k) => void backing.delete(k),
+  });
+
+/** The journal stored under `key`, read from a copy so a running tab's storage is untouched. */
+async function storedJournal(
+  backing: Map<string, unknown>,
+  key: string,
+): Promise<SessionJournal> {
+  const copy = new Map(structuredClone([...backing]));
+  const j = createJournal(
+    storeJournalPort(plainDisk(copy), key),
+    SESSION_JOURNAL_OPTIONS,
+  );
+  await j.load();
+  return sessionJournal(j);
+}
+
+/** Appends groups to the journal stored under `key`, as a tab that crashed after storing them would. */
+async function append(
+  backing: Map<string, unknown>,
+  key: string,
+  groups: (s: JournalState) => JournalRecord[][],
+): Promise<void> {
+  const j = createJournal(
+    storeJournalPort(plainDisk(backing), key),
+    SESSION_JOURNAL_OPTIONS,
+  );
+  await j.load();
+  const journal = sessionJournal(j);
+  for (const g of groups(journal.state())) await journal.submit(g);
+}
+
+const writeRecord = (env: OpEnvelope): JournalRecord => ({
+  k: 'write',
+  env,
+  intent: { raws: [], bump: false },
+});
+
+// a transport that never answers: the tab writes offline and is never welcomed
+const deadTransport: MeshTransportFactory = () => ({
+  send: () => undefined,
+  onMessage: () => () => undefined,
+  onClose: () => () => undefined,
+  close: () => undefined,
+});
+
+/** What a tab that wrote offline and never reached the room leaves under `key`. */
+async function offlineBoot(
+  backing: Map<string, unknown>,
+  key: string,
+  write: (s: WritableSignalStore<State>) => void,
+): Promise<void> {
+  const t = peer(createRelay(), 'wa', {
+    transport: deadTransport,
+    outbox: { key, store: plainDisk(backing), crossTab: 'off' },
+  });
+  await settle();
+  write(t.s);
+  TestBed.tick();
+  await settle();
+  t.mesh.close();
+  await settle();
+}
+
+/** What a tab that reached the room and had everything acknowledged leaves under `key`. */
+async function ackedBoot(
+  relay: Relay,
+  backing: Map<string, unknown>,
+  key: string,
+): Promise<void> {
+  const t = peer(relay, 'wa', {
+    outbox: { key, store: plainDisk(backing), crossTab: 'off' },
+  });
+  await settle();
+  await t.mesh.whenAcked();
+  t.mesh.close();
+  await settle();
+}
+
 describe('meshSync durable outbox — reboot survival', () => {
   it('restores a persisted outbox on boot: applies the offline edit, resends to the room, a later joiner converges', async () => {
     const relay = createRelay();
     const { store: disk, backing } = memStore();
-    // as a prior (rebooted) session left it: origin A, emitted through v1, one unacked offline edit
-    backing.set('m:A', { origin: 'A', version: 1, envs: [offlineEnv()] });
+    // as a prior session left it: one unacked offline edit, never welcomed
+    await offlineBoot(backing, 'm:A', (s) => s.title.set('offline'));
 
     const a = peer(relay, 'wa', {
       outbox: { key: 'm:A', store: disk, crossTab: 'off' },
@@ -92,20 +194,18 @@ describe('meshSync durable outbox — reboot survival', () => {
     b.mesh.close();
   });
 
-  it('flushes the restored tail BEFORE the fresh-origin seed that cites it, so a citation-verifying relay admits the boot', async () => {
+  it('a restored tail rides in the marked seed of an empty room, which cites nothing, so a citation-verifying relay admits the boot', async () => {
     const violations: unknown[] = [];
+    const seen: SeqEnvelope[] = [];
     const relay = createRelay({
       policy: { verifyCitations: true },
       onViolation: (_room, v) => violations.push(v),
+      onCommit: (_r, env) => {
+        seen.push(env);
+      },
     });
     const { store: disk, backing } = memStore();
-    // 'zzz…' sorts AFTER the fresh uuid origin, so plain lexicographic flushing would send the
-    // seed first — and its clear-group cites this tail's dot, which the room wouldn't know yet
-    backing.set('m:Z', {
-      origin: 'zzz-restored',
-      version: 1,
-      envs: [{ ...offlineEnv(), origin: 'zzz-restored' }],
-    });
+    await offlineBoot(backing, 'm:Z', (s) => s.title.set('offline'));
 
     const a = peer(relay, 'wa', {
       outbox: { key: 'm:Z', store: disk, crossTab: 'off' },
@@ -114,6 +214,11 @@ describe('meshSync durable outbox — reboot survival', () => {
 
     expect(violations).toEqual([]); // every cite was already retained when its envelope arrived
     expect(a.mesh.status()).toBe('live');
+    // one envelope: the seed, carrying the tail; the tail entry is never sent as itself
+    expect(seen.map((e) => [e.origin, e.seed === true])).toEqual([
+      [a.mesh.origin(), true],
+    ]);
+    expect(seen[0].ops.flatMap((op) => op.cites)).toEqual([]);
 
     const b = peer(relay, 'wb'); // a joiner folds the seeded register state
     await settle();
@@ -123,55 +228,30 @@ describe('meshSync durable outbox — reboot survival', () => {
     b.mesh.close();
   });
 
-  it('flushes a multi-boot restored tail in outbox order, so a citation chain across restored origins is admitted', async () => {
+  it('flushes a tail restored across boots in journal order, so a citation chain on the one origin is admitted', async () => {
     const violations: unknown[] = [];
+    const seen: SeqEnvelope[] = [];
     const relay = createRelay({
       policy: { verifyCitations: true },
       onViolation: (_room, v) => violations.push(v),
+      onCommit: (_r, env) => {
+        seen.push(env);
+      },
     });
+    const seeder = peer(relay, 'seed'); // the room exists, so the tail is sent as itself
+    await settle();
     const { store: disk, backing } = memStore();
-    // boot 1 wrote e1 under 'zzz-boot1'; boot 2 restored it, then wrote e2 under 'aaa-boot2'
-    // citing e1's dot. 'aaa…' sorts before 'zzz…', so any origin-ordered flush would send the
-    // citing envelope first — outbox order is the only order that respects the chain.
-    const e1: OpEnvelope = {
-      proto: OP_PROTO_VERSION,
-      instance: '',
-      origin: 'zzz-boot1',
-      writer: 'wa',
-      version: 1,
-      hlc: { p: 10, l: 0 },
-      policyVersion: 0,
-      ops: [
-        {
-          kind: 'set',
-          path: ['title'],
-          next: 'boot1',
-          prev: 'init',
-          cites: [],
-          epoch: 0,
-        },
-      ],
-    };
-    const e2: OpEnvelope = {
-      proto: OP_PROTO_VERSION,
-      instance: '',
-      origin: 'aaa-boot2',
-      writer: 'wa',
-      version: 1,
-      hlc: { p: 20, l: 0 },
-      policyVersion: 0,
-      ops: [
-        {
-          kind: 'set',
-          path: ['title'],
-          next: 'boot2',
-          prev: 'boot1',
-          cites: [{ origin: 'zzz-boot1', hlc: { p: 10, l: 0 } }],
-          epoch: 0,
-        },
-      ],
-    };
-    backing.set('m:multi', { origin: 'aaa-boot2', version: 1, envs: [e1, e2] });
+    // boot 1 wrote e1; boot 2 restored it, then wrote e2 citing e1's dot, on the same origin
+    await offlineBoot(backing, 'm:multi', (s) => s.title.set('boot1'));
+    await offlineBoot(backing, 'm:multi', (s) => s.title.set('boot2'));
+    const tail = pendingEnvelopes(
+      (await storedJournal(backing, 'm:multi')).state(),
+    );
+    expect(tail.map((e) => e.version)).toEqual([1, 2]);
+    expect(tail[1].ops[0].cites).toContainEqual(
+      expect.objectContaining({ origin: tail[0].origin, hlc: tail[0].hlc }),
+    );
+    seen.length = 0;
 
     const a = peer(relay, 'wa', {
       outbox: { key: 'm:multi', store: disk, crossTab: 'off' },
@@ -180,6 +260,10 @@ describe('meshSync durable outbox — reboot survival', () => {
 
     expect(violations).toEqual([]); // e1 was already retained when the envelope citing it arrived
     expect(a.mesh.status()).toBe('live');
+    expect(seen.map((e) => [e.origin, e.version])).toEqual([
+      [tail[0].origin, 1],
+      [tail[0].origin, 2],
+    ]);
 
     const b = peer(relay, 'wb');
     await settle();
@@ -187,9 +271,10 @@ describe('meshSync durable outbox — reboot survival', () => {
 
     a.mesh.close();
     b.mesh.close();
+    seeder.mesh.close();
   });
 
-  it('mints new writes on a FRESH origin, so they never collide with an acked-but-dropped mint on the old one', async () => {
+  it('mints new writes on the SAME origin above the version high-water, so they never collide with an acked mint the journal no longer holds', async () => {
     const seen: SeqEnvelope[] = [];
     const relay = createRelay({
       onCommit: (_r, env) => {
@@ -197,128 +282,56 @@ describe('meshSync durable outbox — reboot survival', () => {
       },
     });
     const { store: disk, backing } = memStore();
-    // high-water 5, but only v3 still unacked (v4/v5 were acked before the reboot, dropped from disk)
-    backing.set('m:A', {
-      origin: 'A',
-      version: 5,
-      envs: [
-        {
-          proto: OP_PROTO_VERSION,
-          instance: '',
-          origin: 'A',
-          writer: 'wa',
-          version: 3,
-          hlc: { p: Date.now(), l: 0 },
-          policyVersion: 0,
-          ops: [
-            {
-              kind: 'set',
-              path: ['title'],
-              next: 'restored',
-              prev: 'init',
-              cites: [],
-              epoch: 0,
-            },
-          ],
-        } satisfies OpEnvelope,
-      ],
-    });
-
-    const a = peer(relay, 'wa', {
-      outbox: { key: 'm:A', store: disk, crossTab: 'off' },
-    });
-    await settle();
-    a.s.v.set(9); // a fresh local write after boot
-    await settle();
-
-    const aVersions = seen
-      .filter((e) => e.origin === 'A')
-      .map((e) => e.version);
-    expect(aVersions).toEqual([3]); // the restored tail resent VERBATIM under 'A', and only that
-    // the old origin is never minted on again — v4/v5 (acked, dropped) can never be re-minted
-    expect(seen.some((e) => e.origin === 'A' && e.version > 3)).toBe(false);
-    // the fresh local write landed on a NEW origin, so no collision is even possible by construction
-    expect(seen.some((e) => e.origin !== 'A')).toBe(true);
-
-    a.mesh.close();
-  });
-
-  it('pins a fresh origin to disk immediately on boot, and re-mints a distinct one on every reboot', async () => {
-    const relay = createRelay();
-    const { store: disk, backing } = memStore();
-
-    const a = peer(relay, 'wa', {
-      outbox: { key: 'm:A', store: disk, crossTab: 'off' },
-    });
-    await settle();
-
-    // a fresh origin was minted and pinned to disk immediately (so a crash before any write is safe)
-    const pinned = backing.get('m:A') as { origin: string; version: number };
-    expect(typeof pinned.origin).toBe('string');
-    expect(pinned.origin.length).toBeGreaterThan(0);
-    const origin = pinned.origin;
-
-    // reboot: a second session over the SAME disk mints a DISTINCT origin, never reusing a stored one
-    // (a byte clone of this disk must not resurrect an origin and mint colliding dots)
-    a.mesh.close();
-    await settle();
-    const b = peer(relay, 'wa', {
-      outbox: { key: 'm:A', store: disk, crossTab: 'off' },
-    });
-    await settle();
-    expect((backing.get('m:A') as { origin: string }).origin).not.toBe(origin);
-
-    b.mesh.close();
-  });
-
-  it('drops (loudly) persisted envelopes from a pre-citation protocol version instead of fabricating citations', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      const seen: SeqEnvelope[] = [];
-      const relay = createRelay({
-        onCommit: (_r, env) => {
-          seen.push(env);
-        },
-      });
-      const { store: disk, backing } = memStore();
-      // a proto-1 build persisted this outbox: ops carry no cites/epoch
-      backing.set('m:A', {
-        origin: 'A',
-        version: 2,
-        envs: [
+    await ackedBoot(relay, backing, 'm:A');
+    let base = 0;
+    let origin = '';
+    // three more writes: the first still unacked, the next two acked before the reboot (so the
+    // journal no longer holds them)
+    await append(backing, 'm:A', (s) => {
+      base = s.versionHigh;
+      origin = s.origin as string;
+      const at = (version: number, next: string): OpEnvelope => ({
+        ...offlineEnv(),
+        origin,
+        instance: s.gen?.instance ?? '',
+        version,
+        ops: [
           {
-            proto: 1,
-            origin: 'A',
-            writer: 'wa',
-            version: 2,
-            hlc: { p: Date.now(), l: 0 },
-            policyVersion: 0,
-            ops: [
-              { kind: 'set', path: ['title'], next: 'stale', prev: 'init' },
-            ],
+            kind: 'set',
+            path: ['title'],
+            next,
+            prev: 'init',
+            cites: [],
+            epoch: 0,
           },
         ],
       });
+      return [
+        [writeRecord(at(base + 1, 'restored'))],
+        [writeRecord(at(base + 2, 'x'))],
+        [{ k: 'acked', origin, version: base + 2 }],
+        [writeRecord(at(base + 3, 'y'))],
+        [{ k: 'acked', origin, version: base + 3 }],
+      ];
+    });
+    seen.length = 0;
 
-      const a = peer(relay, 'wa', {
-        outbox: { key: 'm:A', store: disk, crossTab: 'off' },
-      });
-      await settle();
+    const a = peer(relay, 'wa', {
+      outbox: { key: 'm:A', store: disk, crossTab: 'off' },
+    });
+    await settle();
+    expect(a.mesh.origin()).toBe(origin); // the journal's origin, continued
+    a.s.v.set(9); // a fresh local write after boot
+    await settle();
 
-      expect(a.s().title).toBe('init'); // the stale write was NOT applied
-      expect(a.mesh.health().droppedOfflineWrites).toBe(1); // and the loss is surfaced
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('dropped 1'));
-      expect(seen.filter((e) => e.origin === 'A')).toHaveLength(0); // the dropped write is never resent
+    // the restored write is resent VERBATIM, then the fresh write takes the next version above
+    // the high-water: the acked versions the journal let go of are never minted again
+    expect(seen.map((e) => [e.origin, e.version])).toEqual([
+      [origin, base + 1],
+      [origin, base + 4],
+    ]);
 
-      a.s.v.set(1); // fresh writes mint on a fresh origin, never touching the dropped origin 'A'
-      await settle();
-      expect(seen.some((e) => e.origin === 'A')).toBe(false); // 'A' stays silent (dropped, never re-minted)
-      expect(seen.some((e) => e.origin !== 'A')).toBe(true); // the room seed + fresh write are their own origin
-
-      a.mesh.close();
-    } finally {
-      warn.mockRestore();
-    }
+    a.mesh.close();
   });
 
   it('drops (loudly) a persisted tail recorded under a different writer instead of resending it as this principal', async () => {
@@ -331,11 +344,23 @@ describe('meshSync durable outbox — reboot survival', () => {
         },
       });
       const { store: disk, backing } = memStore();
-      backing.set('m:F', {
-        origin: 'A',
-        version: 1,
-        envs: [{ ...offlineEnv(), writer: 'someone-else' }],
+      await ackedBoot(relay, backing, 'm:F');
+      let origin = '';
+      await append(backing, 'm:F', (s) => {
+        origin = s.origin as string;
+        return [
+          [
+            writeRecord({
+              ...offlineEnv(),
+              origin,
+              instance: s.gen?.instance ?? '',
+              version: s.versionHigh + 1,
+              writer: 'someone-else',
+            }),
+          ],
+        ];
       });
+      seen.length = 0;
 
       const a = peer(relay, 'wa', {
         outbox: { key: 'm:F', store: disk, crossTab: 'off' },
@@ -345,7 +370,7 @@ describe('meshSync durable outbox — reboot survival', () => {
       expect(a.mesh.status()).toBe('live'); // stale disk is not a policy tripwire — no eject
       expect(a.s().title).toBe('init'); // the foreign write was not applied
       expect(a.mesh.health().droppedOfflineWrites).toBe(1); // and the loss is surfaced
-      expect(seen.some((e) => e.origin === 'A')).toBe(false); // never resent under this principal
+      expect(seen.some((e) => e.origin === origin)).toBe(false); // never resent under this principal
 
       a.mesh.close();
     } finally {
@@ -353,20 +378,43 @@ describe('meshSync durable outbox — reboot survival', () => {
     }
   });
 
-  it('an eject mid-restore keeps the legal unacked prefix on disk instead of clobbering it', async () => {
+  it('a saved write the narrowed local policy rejects is dropped and counted; the boot stays live, the legal writes land, and the rejected one is listed and never pending again', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      const relay = createRelay();
+      const seen: SeqEnvelope[] = [];
+      const relay = createRelay({
+        onCommit: (_r, env) => {
+          seen.push(env);
+        },
+      });
       const { store: disk, backing } = memStore();
-      const legal = offlineEnv(); // v1 sets title — still allowed
-      const violating: OpEnvelope = {
-        ...offlineEnv(),
-        version: 2,
-        ops: [
-          { kind: 'set', path: ['v'], next: 99, prev: 0, cites: [], epoch: 0 },
-        ],
-      };
-      backing.set('m:P', { origin: 'A', version: 2, envs: [legal, violating] });
+      await ackedBoot(relay, backing, 'm:P');
+      let base = 0;
+      let origin = '';
+      await append(backing, 'm:P', (s) => {
+        base = s.versionHigh;
+        origin = s.origin as string;
+        const instance = s.gen?.instance ?? '';
+        const legal = { ...offlineEnv(), origin, instance, version: base + 1 }; // sets title, still allowed
+        const violating: OpEnvelope = {
+          ...offlineEnv(),
+          origin,
+          instance,
+          version: base + 2,
+          ops: [
+            {
+              kind: 'set',
+              path: ['v'],
+              next: 99,
+              prev: 0,
+              cites: [],
+              epoch: 0,
+            },
+          ],
+        };
+        return [[writeRecord(legal)], [writeRecord(violating)]];
+      });
+      seen.length = 0;
 
       // the app's policy narrowed between boots (same policyVersion): 'v' is not writable
       const a = peer(relay, 'wa', {
@@ -375,11 +423,24 @@ describe('meshSync durable outbox — reboot survival', () => {
       });
       await settle();
 
-      expect(a.mesh.status()).toBe('ejected'); // the tripwire fired during restore
-      const slot = backing.get('m:P') as { envs: readonly OpEnvelope[] };
-      // the onTerminal persist is the final word — the legal prefix survives for the next boot
-      expect(slot.envs.map((e) => e.version)).toEqual([1]);
+      expect(a.mesh.status()).toBe('live');
+      expect(a.mesh.health().droppedOfflineWrites).toBe(1);
+      expect(a.s().title).toBe('offline');
+      expect(a.s().v).not.toBe(99);
+      await a.mesh.whenAcked();
+      expect(a.mesh.acked()).toBe(true);
+      expect(
+        seen.filter((e) => e.origin === origin).map((e) => e.version),
+      ).toEqual([base + 1]);
+      // the rejected write is listed as not stored, and the journal never holds it as pending again
+      expect(a.mesh.unstored().map((u) => [u.env.version, u.reason])).toEqual([
+        [base + 2, 'incompatible'],
+      ]);
       a.mesh.close();
+      await settle();
+      expect(
+        pendingEnvelopes((await storedJournal(backing, 'm:P')).state()),
+      ).toEqual([]);
     } finally {
       warn.mockRestore();
     }
@@ -395,11 +456,23 @@ describe('meshSync durable outbox — reboot survival', () => {
         },
       });
       const { store: disk, backing } = memStore();
-      backing.set('m:V', {
-        origin: 'A',
-        version: 1,
-        envs: [{ ...offlineEnv(), policyVersion: 3 }], // recorded under an older pin
+      await ackedBoot(relay, backing, 'm:V');
+      let origin = '';
+      await append(backing, 'm:V', (s) => {
+        origin = s.origin as string;
+        return [
+          [
+            writeRecord({
+              ...offlineEnv(),
+              origin,
+              instance: s.gen?.instance ?? '',
+              version: s.versionHigh + 1,
+              policyVersion: 3, // recorded under an older pin
+            }),
+          ],
+        ];
       });
+      seen.length = 0;
 
       const a = peer(relay, 'wa', {
         outbox: { key: 'm:V', store: disk, crossTab: 'off' },
@@ -408,7 +481,7 @@ describe('meshSync durable outbox — reboot survival', () => {
 
       expect(a.mesh.status()).toBe('live'); // the relay would reject the stale pin — never resend it
       expect(a.mesh.health().droppedOfflineWrites).toBe(1);
-      expect(seen.some((e) => e.origin === 'A')).toBe(false);
+      expect(seen.some((e) => e.origin === origin)).toBe(false);
       a.mesh.close();
     } finally {
       warn.mockRestore();
@@ -421,7 +494,7 @@ describe('meshSync durable outbox — reboot survival', () => {
     const a = peer(relay, 'wa', {
       outbox: { key: 'absent', store: disk, crossTab: 'off' },
     });
-    await settle(); // deferred boot with an empty slot: fresh origin, no restore
+    await settle(); // deferred boot with an empty journal: a new origin, no restore
 
     a.s.title.set('live-write');
     await settle(); // A establishes the room with the write
@@ -440,14 +513,15 @@ describe('meshSync whenReady — assemble the local base before connecting', () 
     const relay = createRelay();
     const order: string[] = [];
     const backing = new Map<string, unknown>();
-    const disk: AsyncStore = {
+    const disk = kvJournalStore({
       get: (k) => {
-        order.push('outbox-load');
+        // the journal reads several keys; the first read is when the load starts
+        if (!order.includes('outbox-load')) order.push('outbox-load');
         return backing.get(k);
       },
       set: (k, v) => void backing.set(k, v),
       del: (k) => void backing.delete(k),
-    };
+    });
     let release!: () => void;
     const ready = new Promise<void>((r) => (release = r));
     const a = peer(relay, 'wa', {
@@ -476,37 +550,9 @@ describe('meshSync whenReady — assemble the local base before connecting', () 
     await settle();
 
     const backing = new Map<string, unknown>();
-    const disk: AsyncStore = {
-      get: (k) => backing.get(k),
-      set: (k, v) => void backing.set(k, v),
-      del: (k) => void backing.delete(k),
-    };
-    // an offline edit persisted in the outbox: origin A, v1, sets v = 42
-    backing.set('k', {
-      origin: 'A',
-      version: 1,
-      envs: [
-        {
-          proto: OP_PROTO_VERSION,
-          instance: '',
-          origin: 'A',
-          writer: 'wa',
-          version: 1,
-          hlc: { p: Date.now(), l: 0 },
-          policyVersion: 0,
-          ops: [
-            {
-              kind: 'set',
-              path: ['v'],
-              next: 42,
-              prev: 0,
-              cites: [],
-              epoch: 0,
-            },
-          ],
-        },
-      ],
-    });
+    const disk = plainDisk(backing);
+    // an offline edit persisted in the outbox: sets v = 42
+    await offlineBoot(backing, 'k', (s) => s.v.set(42));
 
     let release!: () => void;
     const ready = new Promise<void>((r) => (release = r));
@@ -530,52 +576,49 @@ describe('meshSync whenReady — assemble the local base before connecting', () 
 });
 
 describe('meshSync durable outbox — the generation rides with the tail', () => {
-  it('persists the room generation, the emission floors and the clock high-water beside the tail', async () => {
+  it('stores the room generation, the floors state and the clock and version high-waters in the journal', async () => {
     const relay = createRelay();
     const { store: disk, backing } = memStore();
     const a = peer(relay, 'wa', {
-      outbox: { key: 'm:P', store: disk, crossTab: 'off', debounceMs: 0 },
+      outbox: { key: 'm:P', store: disk, crossTab: 'off' },
     });
     await settle();
     a.s.title.set('written');
     await settle();
-    a.mesh.close(); // teardown persists immediately, past the debounce
-    const kept = backing.get('m:P') as {
-      instance?: string;
-      floors?: unknown[];
-      clock?: { p: number; l: number };
-      version: number;
-    };
-    expect(kept.instance).toBe(relay.room('m')?.instance);
-    expect(Array.isArray(kept.floors)).toBe(true);
-    expect(kept.clock).toEqual(
+    a.mesh.close();
+    await settle();
+    const kept = (await storedJournal(backing, 'm:P')).state();
+    expect(kept.gen?.instance).toBe(relay.room('m')?.instance);
+    expect(Array.isArray(kept.settled)).toBe(true);
+    expect(kept.clockHigh).toEqual(
       expect.objectContaining({ p: expect.any(Number) }),
     );
-    expect(kept.version).toBeGreaterThan(0);
+    expect(kept.versionHigh).toBeGreaterThan(0);
   });
 
-  it('a persisted tail from another generation is refused on the first welcome: told and counted; an empty room is then seeded from the local document', async () => {
+  it('a persisted tail from another generation meets an empty room: the seed carries it, nothing is refused', async () => {
+    const elsewhere = createRelay();
     const relay = createRelay();
     const { store: disk, backing } = memStore();
-    backing.set('m:A', {
-      origin: 'A',
-      version: 1,
-      envs: [{ ...offlineEnv(), instance: 'a-generation-that-was-cut' }],
-      instance: 'a-generation-that-was-cut',
-    });
-    const refused: string[] = [];
+    await ackedBoot(elsewhere, backing, 'm:A');
+    await append(backing, 'm:A', (s) => [
+      [
+        writeRecord({
+          ...offlineEnv(),
+          origin: s.origin as string,
+          instance: s.gen?.instance ?? '',
+          version: s.versionHigh + 1,
+        }),
+      ],
+    ]);
     const a = peer(relay, 'wa', {
       outbox: { key: 'm:A', store: disk, crossTab: 'off' },
-      onRefused: (_env, reason) => refused.push(reason),
     });
     await settle();
-    expect(refused).toEqual(['generation']);
-    expect(a.mesh.health().refusedWrites).toBe(1);
     expect(a.mesh.status()).toBe('live');
-    // the refused envelope itself never entered the room: it is not in the journal under its
-    // old generation. The room was EMPTY, though, so the boot seeded it with the local document —
-    // which still holds the restored edit — as a new write of the new generation
-    expect(a.mesh.health().refusedWrites).toBe(1);
+    // the room was EMPTY, so the boot seeded it with the local document, which holds the restored
+    // edit, and the seed carries the tail: nothing is listed as not stored
+    expect(a.mesh.unstored()).toEqual([]);
     const b = peer(relay, 'wb');
     await settle();
     expect(b.s().title).toBe('offline');
@@ -584,20 +627,29 @@ describe('meshSync durable outbox — the generation rides with the tail', () =>
   });
 
   it('a persisted tail with no generation yet adopts the first one it meets and is admitted', async () => {
-    const relay = createRelay();
+    const seen: SeqEnvelope[] = [];
+    const relay = createRelay({
+      onCommit: (_r, env) => {
+        seen.push(env);
+      },
+    });
+    const seeder = peer(relay, 'seed'); // the room exists, so the tail is sent as itself
+    await settle();
     const { store: disk, backing } = memStore();
-    backing.set('m:N', { origin: 'A', version: 1, envs: [offlineEnv()] }); // instance: '' — written before any welcome
-    const refused: string[] = [];
+    await offlineBoot(backing, 'm:N', (s) => s.title.set('offline')); // instance '': written before any welcome
     const a = peer(relay, 'wa', {
       outbox: { key: 'm:N', store: disk, crossTab: 'off' },
-      onRefused: (_env, reason) => refused.push(reason),
     });
     await settle();
-    expect(refused).toEqual([]);
+    expect(a.mesh.unstored()).toEqual([]);
+    expect(
+      seen.filter((e) => e.origin === a.mesh.origin()).map((e) => e.instance),
+    ).toEqual([relay.room('m')?.instance]);
     const b = peer(relay, 'wb');
     await settle();
     expect(b.s().title).toBe('offline');
     a.mesh.close();
     b.mesh.close();
+    seeder.mesh.close();
   });
 });

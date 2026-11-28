@@ -85,21 +85,24 @@ export type OpPolicy = {
 /**
  * What the relay knows about the room that a rule cannot work out for itself.
  *
- * `seq` is the room's sequence BEFORE this envelope is given one, so `0` means the room is
- * empty and this envelope is its first: the seed a joiner emits when it finds a fresh room.
- * That distinction is load-bearing for the root path. A root `set` on an EMPTY room
- * establishes the document; the same op on a room at `seq >= 1` lands as a concurrent root
- * sibling that wins the root register by clock and shadows every leaf that lived only inside
- * the earlier seed's value. So "may this principal write the root" has two honest answers, and
- * only the room's emptiness separates them.
+ * `empty` says that no envelope was ever admitted in the room's lineage, so this envelope would
+ * be its first: the seed a joiner emits when it finds an empty room. That distinction is
+ * load-bearing for the root path. A root `set` on an EMPTY room establishes the document; the
+ * same op on a room that is not empty lands as a concurrent root sibling that wins the root
+ * register by clock and shadows every leaf that lived only inside the earlier seed's value. So
+ * "may this principal write the root" has two honest answers, and only the room's emptiness
+ * separates them. A refusal advances the room's sequence and leaves it empty, so `seq` is not
+ * that test.
  *
- * Absent on the emit-side check when the caller cannot know the room's sequence. A client
- * supplies its own last observed sequence, which can only LAG the relay's, so the emit-side
- * check is at worst more permissive than the relay's — never wrongly refusing an honest write.
+ * Absent on the emit-side check when the caller cannot know the room's state. A client supplies
+ * what its last welcome told it, which can only LAG the relay's, so the emit-side check is at
+ * worst more permissive than the relay's, never wrongly refusing an honest write.
  */
 export type PolicyRoomInfo = {
-  /** The room's sequence before this envelope is sequenced; `0` on an empty room. */
+  /** The room's sequence before this envelope is sequenced. */
   readonly seq: number;
+  /** No envelope was ever admitted in the room's lineage. */
+  readonly empty: boolean;
   /**
    * The live siblings the relay retains at `path` before this envelope: what the register
    * holds, unfolded. A rule that must know what is at a path (who holds a record before a

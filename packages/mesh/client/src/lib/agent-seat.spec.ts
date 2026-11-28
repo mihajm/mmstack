@@ -14,6 +14,7 @@ import {
   compareHlc,
   createStoreContext,
   OP_PROTO_VERSION,
+  STORE_RESERVED_KEYS,
   store,
 } from '@mmstack/primitives/core';
 import { agentSeat, describeOp, setAtPath, type SeatEvent } from './agent-seat';
@@ -88,15 +89,43 @@ function gatedTransport(relay: Relay, ctx: PrincipalCtx) {
 const changes = (events: SeatEvent[]) =>
   events.filter((e) => e.kind === 'change');
 
+// a seat starts once its journal has loaded and sends a write once its record is stored; a
+// meshSync emission rides the app tick
+async function settle(): Promise<void> {
+  const round = async () => {
+    for (let i = 0; i < 20; i++) {
+      await Promise.resolve();
+      TestBed.tick();
+    }
+  };
+  await round();
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise<void>((r) => setTimeout(r, 0));
+  await round();
+}
+
+// seats join one after another, so only the first seeds the empty room
+async function seats(relay: Relay, ...writers: string[]) {
+  const out: ReturnType<typeof seat>[] = [];
+  for (const w of writers) {
+    out.push(seat(relay, w));
+    await settle();
+  }
+  return out;
+}
+
 describe('agentSeat (headless peer over an in-process relay)', () => {
-  it('boots with no injection context, seeds a fresh room, and hydrates a late joiner', () => {
+  it('boots with no injection context, seeds a fresh room, and hydrates a late joiner', async () => {
     const relay = createRelay();
     const a = seat(relay, 'agent-a'); // no TestBed anywhere on this path
+    await settle();
     expect(a.s.status()).toBe('live');
 
     a.s.write(() => a.s.doc.title.set('from-a'));
+    await settle();
 
     const b = seat(relay, 'agent-b');
+    await settle();
     expect(b.s.status()).toBe('live');
     expect(b.s.snapshot()).toEqual({
       title: 'from-a',
@@ -107,14 +136,14 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
     b.s.close();
   });
 
-  it('replicates live writes with attribution, in seq order, and never echoes own writes', () => {
+  it('replicates live writes with attribution, in seq order, and never echoes own writes', async () => {
     const relay = createRelay();
-    const a = seat(relay, 'agent-a');
-    const b = seat(relay, 'agent-b');
+    const [a, b] = await seats(relay, 'agent-a', 'agent-b');
 
     a.s.write(() => a.s.doc.nested.a.set(1));
     b.s.write(() => b.s.doc.nested.b.set(2));
     a.s.setAtPath('title', 'renamed');
+    await settle();
 
     expect(a.s.snapshot()).toEqual(b.s.snapshot());
     expect(a.s.snapshot().nested).toEqual({ a: 1, b: 2 });
@@ -132,16 +161,17 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
     b.s.close();
   });
 
-  it('N seats: three collaborators converge and each stream attributes the other two', () => {
+  it('N seats: three collaborators converge and each stream attributes the other two', async () => {
     const relay = createRelay();
-    const seats = ['hints', 'review', 'human'].map((w) => seat(relay, w));
-    const [hints, review, human] = seats;
+    const all = await seats(relay, 'hints', 'review', 'human');
+    const [hints, review, human] = all;
 
     hints.s.setAtPath('tasks.h1', { title: 'hint', done: false });
     review.s.setAtPath('tasks.r1', { title: 'review', done: false });
     human.s.setAtPath('title', 'planned');
+    await settle();
 
-    const docs = seats.map(({ s }) => s.snapshot());
+    const docs = all.map(({ s }) => s.snapshot());
     expect(docs[0]).toEqual(docs[1]);
     expect(docs[1]).toEqual(docs[2]);
     expect(Object.keys(docs[0].tasks).sort()).toEqual(['h1', 'r1']);
@@ -152,13 +182,12 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
     expect(new Set(changes(human.events).map((c) => c.writer))).toEqual(
       new Set(['hints', 'review']),
     );
-    for (const { s } of seats) s.close();
+    for (const { s } of all) s.close();
   });
 
-  it('fork(): a committed proposal survives a concurrent room edit as a real concurrent write', () => {
+  it('fork(): a committed proposal survives a concurrent room edit as a real concurrent write', async () => {
     const relay = createRelay();
-    const a = seat(relay, 'human');
-    const b = seat(relay, 'agent');
+    const [a, b] = await seats(relay, 'human', 'agent');
 
     const proposal = b.s.fork();
     setAtPath(proposal.store, 'tasks.fix1', { title: 'proposed', done: false });
@@ -166,9 +195,11 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
 
     // a room edit lands while the proposal is open
     a.s.write(() => a.s.doc.nested.a.set(7));
+    await settle();
     expect(b.s.snapshot().nested.a).toBe(7); // seat replica moved under the open fork
 
     proposal.commit();
+    await settle();
 
     // the commit cites only what the fork observed at creation, so it lands as a
     // concurrent write; the room edit survives, the proposal lands, replicas agree
@@ -183,15 +214,15 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
     b.s.close();
   });
 
-  it('fork(): discard() drops staged edits without emitting anything', () => {
+  it('fork(): discard() drops staged edits without emitting anything', async () => {
     const relay = createRelay();
-    const a = seat(relay, 'human');
-    const b = seat(relay, 'agent');
+    const [a, b] = await seats(relay, 'human', 'agent');
     const before = changes(a.events).length;
 
     const proposal = b.s.fork();
     setAtPath(proposal.store, 'title', 'never-lands');
     proposal.discard();
+    await settle();
 
     expect(a.s.snapshot().title).toBe('init');
     expect(changes(a.events).length).toBe(before);
@@ -199,20 +230,23 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
     b.s.close();
   });
 
-  it('ejects a seat that writes outside its policy scope; the room never sees the write', () => {
+  it('ejects a seat that writes outside its policy scope; the room never sees the write', async () => {
     const policy = pathPrefixAcl([
       { prefix: ['tasks'], allow: (ctx) => ctx.writer === 'scoped-agent' },
       { prefix: [], allow: (ctx) => ctx.writer !== 'scoped-agent' },
     ]);
     const relay = createRelay({ policy });
     const human = seat(relay, 'human');
+    await settle();
     let ejectedFor: string | undefined;
     const rogue = seat(relay, 'scoped-agent', {
       onEject: (reason: string) => (ejectedFor = reason),
     });
+    await settle();
     expect(rogue.s.status()).toBe('live');
 
     rogue.s.setAtPath('title', 'out-of-scope');
+    await settle();
 
     expect(rogue.s.status()).toBe('ejected');
     expect(ejectedFor).toBe('can-write');
@@ -223,7 +257,7 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
     rogue.s.close();
   });
 
-  it('a fresh-room seed that trips the emit-side policy ejects the seat — the welcome must not revive it', () => {
+  it('a fresh-room seed that trips the emit-side policy ejects the seat — the welcome must not revive it', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const policy = pathPrefixAcl([
@@ -237,6 +271,7 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
         policy,
         onEject: (reason: string) => (ejectedFor = reason),
       });
+      await settle();
 
       expect(rogue.s.status()).toBe('ejected');
       expect(ejectedFor).toBe('can-write');
@@ -249,7 +284,7 @@ describe('agentSeat (headless peer over an in-process relay)', () => {
 });
 
 describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
-  it('is null while a local write is unacknowledged, and seq-stamped once the room sequenced it', () => {
+  it('is null while a local write is unacknowledged, and seq-stamped once the room sequenced it', async () => {
     const relay = createRelay();
     const gate = gatedTransport(relay, { writer: 'agent-a', kind: 'agent' });
     const a = agentSeat<Doc>(initial(), {
@@ -257,6 +292,7 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
       writer: 'agent-a',
       transport: gate.factory,
     });
+    await settle();
     expect(a.status()).toBe('live');
 
     const settled = a.stableSnapshot();
@@ -264,9 +300,11 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
 
     gate.pause(); // the relay's echo (our ack) is now held back
     a.write(() => a.doc.title.set('in-flight'));
+    await settle();
     expect(a.stableSnapshot()).toBeNull();
 
     gate.resume();
+    await settle();
     const after = a.stableSnapshot();
     expect(after).not.toBeNull();
     expect(after!.doc.title).toBe('in-flight');
@@ -274,7 +312,7 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
     a.close();
   });
 
-  it('counts a same-tick unflushed write as pending, not as part of a stable base', () => {
+  it('counts a same-tick unflushed write as pending, not as part of a stable base', async () => {
     const relay = createRelay();
     const gate = gatedTransport(relay, { writer: 'agent-a', kind: 'agent' });
     const a = agentSeat<Doc>(initial(), {
@@ -282,6 +320,7 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
       writer: 'agent-a',
       transport: gate.factory,
     });
+    await settle(); // started and live: before the start it is null whatever is written
     gate.pause();
     a.doc.title.set('raw-write'); // no write() wrapper, emission still microtask-pending
     expect(a.stableSnapshot()).toBeNull(); // stableSnapshot flushes first — never a stale stamp
@@ -289,7 +328,7 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
     a.close();
   });
 
-  it('an emit-side policy reject ejects the seat exactly as the relay would — one hop early, same outcome', () => {
+  it('an emit-side policy reject ejects the seat exactly as the relay would — one hop early, same outcome', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const policy = pathPrefixAcl([
@@ -298,17 +337,21 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
       ]);
       const relay = createRelay({ policy });
       const human = seat(relay, 'human');
+      await settle();
 
       // same rogue write twice: caught locally (seat carries the policy) vs caught at the
       // relay (seat carries none). The emit-side check is an optimization, never the
       // enforcement — so the two paths must be observationally identical.
-      const outcomes = [policy, undefined].map((local) => {
+      const outcomes: object[] = [];
+      for (const local of [policy, undefined]) {
         let ejectedFor: string | undefined;
         const rogue = seat(relay, 'scoped-agent', {
           policy: local,
           onEject: (reason: string) => (ejectedFor = reason),
         });
+        await settle();
         rogue.s.setAtPath('title', 'out-of-scope');
+        await settle();
         const outcome = {
           status: rogue.s.status(),
           reason: ejectedFor,
@@ -316,8 +359,8 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
           kept: rogue.s.snapshot().title, // the refused value stays visible for post-mortem
         };
         rogue.s.close();
-        return outcome;
-      });
+        outcomes.push(outcome);
+      }
 
       expect(outcomes[0]).toEqual(outcomes[1]);
       expect(outcomes[0]).toEqual({
@@ -334,13 +377,13 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
     }
   });
 
-  it('two replicas at the same seq produce identical stable snapshots (the cacheable claim)', () => {
+  it('two replicas at the same seq produce identical stable snapshots (the cacheable claim)', async () => {
     const relay = createRelay();
-    const a = seat(relay, 'agent-a');
-    const b = seat(relay, 'agent-b');
+    const [a, b] = await seats(relay, 'agent-a', 'agent-b');
 
     a.s.write(() => a.s.doc.nested.a.set(5));
     b.s.write(() => b.s.doc.title.set('both'));
+    await settle();
 
     const sa = a.s.stableSnapshot();
     const sb = b.s.stableSnapshot();
@@ -351,12 +394,13 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
     b.s.close();
   });
 
-  it('a reconnect covered by the journal resumes via delta: contiguous change events, no resync', () => {
+  it('a reconnect covered by the journal resumes via delta: contiguous change events, no resync', async () => {
     vi.useFakeTimers();
     try {
       const relay = createRelay();
       const gate = gatedTransport(relay, { writer: 'agent-b', kind: 'agent' });
       const a = seat(relay, 'agent-a');
+      await settle();
       const events: SeatEvent[] = [];
       const b = agentSeat<Doc>(initial(), {
         room: 'case-1',
@@ -364,14 +408,21 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
         transport: gate.factory,
       });
       b.changes((e) => events.push(e));
+      await settle();
       const seqBefore = changes([...events]).at(-1)?.seq ?? 0;
+      // the join's own snapshot arrives after the subscription now (the seat starts a moment later)
+      expect(events.map((e) => e.kind)).toEqual(['resync']);
+      events.length = 0;
 
       gate.drop();
       expect(b.status()).toBe('reconnecting');
       a.s.write(() => a.s.doc.nested.a.set(1));
+      await settle();
       a.s.write(() => a.s.doc.nested.b.set(2));
+      await settle();
 
-      vi.advanceTimersByTime(700); // past base backoff + jitter
+      await vi.advanceTimersByTimeAsync(700); // past base backoff + jitter
+      await settle();
       expect(b.status()).toBe('live');
       expect(b.snapshot().nested).toEqual({ a: 1, b: 2 });
 
@@ -389,12 +440,13 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
     }
   });
 
-  it('a reconnect past the journal resyncs: one resync event, converged doc, re-checkpointable seq', () => {
+  it('a reconnect past the journal resyncs: one resync event, converged doc, re-checkpointable seq', async () => {
     vi.useFakeTimers();
     try {
       const relay = createRelay({ journalLimit: 2 });
       const gate = gatedTransport(relay, { writer: 'agent-b', kind: 'agent' });
       const a = seat(relay, 'agent-a');
+      await settle();
       const events: SeatEvent[] = [];
       const b = agentSeat<Doc>(initial(), {
         room: 'case-1',
@@ -402,14 +454,17 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
         transport: gate.factory,
       });
       b.changes((e) => events.push(e));
+      await settle();
 
       gate.drop();
       events.length = 0;
       for (let i = 1; i <= 5; i++) {
         a.s.write(() => a.s.doc.nested.a.set(i)); // compacts the journal past b's seq
+        await settle();
       }
 
-      vi.advanceTimersByTime(700);
+      await vi.advanceTimersByTimeAsync(700);
+      await settle();
       expect(b.status()).toBe('live');
 
       // the gap is not replayable — the seat must say so instead of silently resuming
@@ -426,10 +481,14 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
     }
   });
 
-  it('a late joiner past compaction gets a resync as its first event, stamped at the snapshot seq', () => {
+  it('a late joiner past compaction gets a resync as its first event, stamped at the snapshot seq', async () => {
     const relay = createRelay({ journalLimit: 2 });
     const a = seat(relay, 'agent-a');
-    for (let i = 1; i <= 5; i++) a.s.write(() => a.s.doc.nested.a.set(i));
+    await settle();
+    for (let i = 1; i <= 5; i++) {
+      a.s.write(() => a.s.doc.nested.a.set(i));
+      await settle();
+    }
 
     // hold the welcome back so the subscription observes it (a real network is async anyway)
     const gate = gatedTransport(relay, { writer: 'agent-b', kind: 'agent' });
@@ -441,7 +500,9 @@ describe('agentSeat stableSnapshot + changes (cache alignment)', () => {
       transport: gate.factory,
     });
     b.changes((e) => events.push(e));
+    await settle();
     gate.resume();
+    await settle();
 
     expect(b.status()).toBe('live');
     expect(events[0]?.kind).toBe('resync');
@@ -471,10 +532,63 @@ describe('agentSeat schema honesty (scripted relay)', () => {
         close: () => undefined,
       };
     };
-    return { sent, factory, push: (m: ServerMsg) => deliver?.(m) };
+    const rid = (): number | undefined => {
+      const hello = sent.findLast((m) => m.t === 'hello');
+      return hello?.t === 'hello' ? hello.rid : undefined;
+    };
+    return { sent, factory, rid, push: (m: ServerMsg) => deliver?.(m) };
   }
 
-  it('a newer-schema envelope inside a delta welcome ejects and never revives to live', () => {
+  // the generation fields every welcome carries now
+  const gen = { lineage: 'L', index: 0, replayBase: 0, empty: false };
+
+  // a snapshot of the room at `seq` whose title peer-b set to `title`
+  const snapshotWelcome = (
+    seq: number,
+    rid: number | undefined,
+    title: string,
+    schemaVersion: number,
+    instance = 'i1',
+  ): ServerMsg =>
+    ({
+      t: 'welcome',
+      room: 'case-1',
+      rid,
+      seq,
+      instance,
+      ...gen,
+      schemaVersion,
+      peers: [],
+      members: [],
+      mode: 'snapshot',
+      registers: [
+        {
+          path: [],
+          siblings: [
+            {
+              kind: 'set',
+              value: { ...initial(), title },
+              writer: 'agent-b',
+              origin: 'peer-b',
+              hlc: { p: seq, l: 0 },
+              epoch: 0,
+            },
+          ],
+          water: {},
+        },
+      ],
+      wm: { 'peer-b': 1 },
+      reason: 'genesis',
+      policy: 'replay',
+      extent: {},
+      preCutMax: {},
+      firstStamps: {},
+      receipts: {},
+      ranges: {},
+      settled: {},
+    }) as ServerMsg;
+
+  it('a newer-schema envelope inside a delta welcome ejects and never revives to live', async () => {
     const wire = scripted();
     let ejectedFor: string | undefined;
     const a = agentSeat<Doc>(initial(), {
@@ -485,6 +599,7 @@ describe('agentSeat schema honesty (scripted relay)', () => {
       onEject: (reason) => (ejectedFor = reason),
     });
     expect(a.status()).toBe('connecting');
+    await settle();
 
     const migration: SeqEnvelope = {
       proto: OP_PROTO_VERSION,
@@ -501,14 +616,17 @@ describe('agentSeat schema honesty (scripted relay)', () => {
     wire.push({
       t: 'welcome',
       room: 'case-1',
+      rid: wire.rid(),
       seq: 3,
       instance: 'i1',
+      ...gen,
       schemaVersion: 2,
       peers: [],
       members: [],
       mode: 'delta',
       envs: [migration],
     });
+    await settle();
 
     // the eject wins over the rest of the welcome — status must not flip back to live
     expect(a.status()).toBe('ejected');
@@ -517,7 +635,7 @@ describe('agentSeat schema honesty (scripted relay)', () => {
     a.close();
   });
 
-  it('a newer-schema envelope on a LIVE, settled seat ejects without stamping its seq on the old document', () => {
+  it('a newer-schema envelope on a LIVE, settled seat ejects without stamping its seq on the old document', async () => {
     const wire = scripted();
     let ejectedFor: string | undefined;
     const a = agentSeat<Doc>(initial(), {
@@ -527,29 +645,10 @@ describe('agentSeat schema honesty (scripted relay)', () => {
       schemaVersion: 1,
       onEject: (reason) => (ejectedFor = reason),
     });
-    const settled: SeqEnvelope = {
-      proto: OP_PROTO_VERSION,
-      instance: 'i1',
-      origin: 'peer-b',
-      writer: 'agent-b',
-      version: 1,
-      hlc: { p: 1, l: 0 },
-      policyVersion: 0,
-      schemaVersion: 1,
-      ops: [{ kind: 'set', path: ['title'], next: 'v1', cites: [], epoch: 0 }],
-      seq: 2,
-    };
-    wire.push({
-      t: 'welcome',
-      room: 'case-1',
-      seq: 2,
-      instance: 'i1',
-      schemaVersion: 1,
-      peers: [],
-      members: [],
-      mode: 'delta',
-      envs: [settled],
-    });
+    await settle();
+    // a fresh seat asks for a snapshot: the room at seq 2, where peer-b set the title to v1
+    wire.push(snapshotWelcome(2, wire.rid(), 'v1', 1));
+    await settle();
     expect(a.status()).toBe('live');
     const before = a.stableSnapshot();
     expect(before).toEqual({ seq: 2, doc: { ...initial(), title: 'v1' } });
@@ -573,6 +672,7 @@ describe('agentSeat schema honesty (scripted relay)', () => {
         seq: 3,
       },
     });
+    await settle();
     expect(a.status()).toBe('ejected');
     expect(ejectedFor).toBe('schema');
     // a snapshot never carries a seq the seat did not fold: still seq 2, still the v1 doc
@@ -583,7 +683,10 @@ describe('agentSeat schema honesty (scripted relay)', () => {
     a.close();
   });
 
-  function liveSettledSeat(wire: ReturnType<typeof scripted>, instance = 'i1') {
+  async function liveSettledSeat(
+    wire: ReturnType<typeof scripted>,
+    instance = 'i1',
+  ) {
     let ejectedFor: string | undefined;
     const a = agentSeat<Doc>(initial(), {
       room: 'case-1',
@@ -592,17 +695,9 @@ describe('agentSeat schema honesty (scripted relay)', () => {
       schemaVersion: 1,
       onEject: (reason) => (ejectedFor = reason),
     });
-    wire.push({
-      t: 'welcome',
-      room: 'case-1',
-      seq: 2,
-      instance,
-      schemaVersion: 1,
-      peers: [],
-      members: [],
-      mode: 'delta',
-      envs: [remoteEnv('peer-b', 'agent-b', 1, 2, 'v1', 1)],
-    });
+    await settle();
+    wire.push(snapshotWelcome(2, wire.rid(), 'v1', 1, instance));
+    await settle();
     expect(a.status()).toBe('live');
     expect(a.stableSnapshot()).toEqual({
       seq: 2,
@@ -633,14 +728,15 @@ describe('agentSeat schema honesty (scripted relay)', () => {
     };
   }
 
-  it('a delta welcome that ejects mid-list applies nothing after the eject', () => {
+  it('a delta welcome that ejects mid-list applies nothing after the eject', async () => {
     const wire = scripted();
-    const { a, ejected } = liveSettledSeat(wire);
+    const { a, ejected } = await liveSettledSeat(wire);
     wire.push({
       t: 'welcome',
       room: 'case-1',
       seq: 4,
       instance: 'i1',
+      ...gen,
       schemaVersion: 2,
       peers: [],
       members: [],
@@ -650,6 +746,7 @@ describe('agentSeat schema honesty (scripted relay)', () => {
         remoteEnv('peer-b', 'agent-b', 2, 4, 'after', 1),
       ],
     });
+    await settle();
     expect(a.status()).toBe('ejected');
     expect(ejected()).toBe('schema');
     expect(a.snapshot().title).toBe('v1'); // seq 4 never landed
@@ -658,20 +755,23 @@ describe('agentSeat schema honesty (scripted relay)', () => {
     a.close();
   });
 
-  it('an instance change whose first delta envelope ejects keeps the old seq, not zero', () => {
+  it('an instance change whose first delta envelope ejects keeps the old seq, not zero', async () => {
     const wire = scripted();
-    const { a } = liveSettledSeat(wire);
+    const { a } = await liveSettledSeat(wire);
     wire.push({
       t: 'welcome',
       room: 'case-1',
       seq: 1,
       instance: 'i2',
+      ...gen,
+      index: 1,
       schemaVersion: 2,
       peers: [],
       members: [],
       mode: 'delta',
       envs: [remoteEnv('migrator', 'deploy-job', 1, 1, 'v2', 2)],
     });
+    await settle();
     expect(a.status()).toBe('ejected');
     const after = a.stableSnapshot();
     expect(after === null || after.seq === 2).toBe(true);
@@ -679,32 +779,35 @@ describe('agentSeat schema honesty (scripted relay)', () => {
     a.close();
   });
 
-  it('a local write after the eject latches divergence: no stable snapshot over changed content', () => {
+  it('a local write after the eject latches divergence: no stable snapshot over changed content', async () => {
     const wire = scripted();
-    const { a } = liveSettledSeat(wire);
+    const { a } = await liveSettledSeat(wire);
     wire.push({
       t: 'env',
       room: 'case-1',
       env: remoteEnv('migrator', 'deploy-job', 1, 3, 'v2', 2),
     });
+    await settle();
     expect(a.status()).toBe('ejected');
     a.setAtPath('title', 'orphaned');
+    await settle();
     expect(a.snapshot().title).toBe('orphaned'); // kept locally for post-mortem
     expect(a.stableSnapshot()).toBeNull(); // never labelled with seq 2
     a.close();
   });
 
-  it('close() ends the stable-snapshot claim: an unwatched write after close is never labelled', () => {
+  it('close() ends the stable-snapshot claim: an unwatched write after close is never labelled', async () => {
     const wire = scripted();
-    const { a } = liveSettledSeat(wire);
+    const { a } = await liveSettledSeat(wire);
     expect(a.stableSnapshot()?.seq).toBe(2);
     a.close();
     a.setAtPath('title', 'after-close');
+    await settle();
     expect(a.snapshot().title).toBe('after-close');
     expect(a.stableSnapshot()).toBeNull();
   });
 
-  it('a malformed remote envelope never enters the change stream; the next valid batch still lands', () => {
+  it('a malformed remote envelope never enters the change stream; the next valid batch still lands', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const wire = scripted();
@@ -715,16 +818,9 @@ describe('agentSeat schema honesty (scripted relay)', () => {
         transport: wire.factory,
       });
       a.changes((e) => events.push(e));
-      wire.push({
-        t: 'welcome',
-        room: 'case-1',
-        seq: 0,
-        instance: 'i1',
-        schemaVersion: 0,
-        peers: [],
-        members: [],
-        mode: 'up-to-date',
-      });
+      await settle();
+      wire.push(snapshotWelcome(0, wire.rid(), 'init', 0));
+      await settle();
       expect(a.status()).toBe('live');
 
       const CTRL = String.fromCharCode(0x1f); // control chars fail wire validation
@@ -767,6 +863,7 @@ describe('agentSeat schema honesty (scripted relay)', () => {
           ],
         }),
       );
+      await settle();
 
       expect(a.snapshot().title).toBe('legit'); // the malformed write never applied
       const got = changes(events);
@@ -780,7 +877,7 @@ describe('agentSeat schema honesty (scripted relay)', () => {
 });
 
 describe('agentSeat interop with meshSync (one wire contract, two shells)', () => {
-  it('converges both directions with an Angular meshSync peer, with attribution', () => {
+  it('converges both directions with an Angular meshSync peer, with attribution', async () => {
     const relay = createRelay();
     const human = TestBed.runInInjectionContext(() => {
       const s = store<Doc>(initial());
@@ -791,29 +888,36 @@ describe('agentSeat interop with meshSync (one wire contract, two shells)', () =
       });
       return { s, mesh };
     });
+    await settle();
     expect(human.mesh.status()).toBe('live');
 
     const agent = seat(relay, 'agent-a');
+    await settle();
     expect(agent.s.snapshot()).toEqual(human.s());
 
     human.s.title.set('from-human');
     TestBed.tick(); // meshSync emission rides the app tick
+    await settle();
 
     expect(agent.s.snapshot().title).toBe('from-human');
     expect(changes(agent.events).at(-1)?.writer).toBe('human');
 
     agent.s.setAtPath('nested.a', 42);
+    await settle();
     expect(human.s().nested.a).toBe(42);
 
     // the agent proposes on a fork; the human's replica gets it only on commit
     const proposal = agent.s.fork();
     setAtPath(proposal.store, 'tasks.t1', { title: 'draft', done: false });
+    await settle();
     expect(human.s().tasks).toEqual({});
     proposal.commit();
+    await settle();
     expect(human.s().tasks['t1']).toEqual({ title: 'draft', done: false });
 
     expect(human.mesh.peers().some((p) => p.writer === 'agent-a')).toBe(false); // presence is opt-in
     agent.s.setPresence({ name: 'Claude', kind: 'agent' });
+    await settle();
     expect(
       human.mesh.peers().find((p) => p.writer === 'agent-a')?.data,
     ).toEqual({ name: 'Claude', kind: 'agent' });
@@ -881,15 +985,17 @@ describe('setAtPath', () => {
   });
 
   it('writes under every key the store node answers itself', () => {
-    for (const key of [
-      'set',
-      'update',
-      'mutate',
-      'inline',
-      'asReadonly',
-      'extend',
-      'asReadonlyStore',
-    ]) {
+    expect([...STORE_RESERVED_KEYS].sort()).toEqual(
+      [
+        'asReadonly',
+        'asReadonlyStore',
+        'inline',
+        'mutate',
+        'set',
+        'update',
+      ].sort(),
+    );
+    for (const key of [...STORE_RESERVED_KEYS, 'extend']) {
       const s = make();
       setAtPath(s, ['tasks', key], { note: 'a' });
       setAtPath(s, ['tasks', key, 'note'], 'b');
@@ -948,9 +1054,9 @@ describe('seat.sync — the authority surface', () => {
       },
     });
     const { s } = seat(relay, 'agent');
-    await Promise.resolve();
+    await settle();
     s.sync.override(() => setAtPath(s.doc, 'title', 'authoritative'));
-    await Promise.resolve();
+    await settle();
     const seatOp = envs.at(-1)!.ops[0];
     expect(seatOp.path).toEqual(['title']);
     expect(seatOp.epoch).toBe(1);
@@ -964,10 +1070,10 @@ describe('seat.sync — the authority surface', () => {
       });
       return { src, mesh };
     });
-    await Promise.resolve();
+    await settle();
     expect(human.mesh.status()).toBe('live');
     human.mesh.sync.override(() => setAtPath(human.src, 'title', 'louder'));
-    await new Promise((r) => setTimeout(r, 0));
+    await settle();
     const refOp = envs.at(-1)!.ops[0];
     expect(refOp.epoch).toBe(2);
     human.mesh.close();
@@ -981,21 +1087,19 @@ describe('seat.sync — the authority surface', () => {
         envs.push(env);
       },
     });
-    const { s: a } = seat(relay, 'a');
-    const { s: b } = seat(relay, 'b');
-    await Promise.resolve();
+    const [{ s: a }, { s: b }] = await seats(relay, 'a', 'b');
     const frontier = a.sync.captureFrontier();
     b.setAtPath('title', 'from-b');
-    await Promise.resolve();
+    await settle();
     a.setAtPath('nested.a', 1);
-    await Promise.resolve();
+    await settle();
     a.sync.commitScope(frontier, () => setAtPath(a.doc, 'title', 'from-a'));
     a.write(() => undefined);
-    await Promise.resolve();
+    await settle();
     const scoped = envs.at(-1)!.ops.find((op) => op.path[0] === 'title')!;
     expect(scoped.cites).toEqual([]);
     a.setAtPath('title', 'plain');
-    await Promise.resolve();
+    await settle();
     const plain = envs.at(-1)!.ops.find((op) => op.path[0] === 'title')!;
     expect(plain.cites.length).toBeGreaterThan(0);
     a.close();
@@ -1009,12 +1113,10 @@ describe('seat.sync — the authority surface', () => {
         envs.push(env);
       },
     });
-    const { s: a } = seat(relay, 'a');
-    const { s: b } = seat(relay, 'b');
-    await Promise.resolve();
+    const [{ s: a }, { s: b }] = await seats(relay, 'a', 'b');
     const frontier = a.sync.captureFrontier();
     b.setAtPath('title', 'from-b');
-    await Promise.resolve();
+    await settle();
     a.sync.commitScope(frontier, () => {
       a.sync.commitScope(a.sync.captureFrontier(), () =>
         setAtPath(a.doc, 'nested.a', 1),
@@ -1022,7 +1124,7 @@ describe('seat.sync — the authority surface', () => {
       setAtPath(a.doc, 'title', 'from-a');
     });
     a.write(() => undefined);
-    await Promise.resolve();
+    await settle();
     const after = envs.at(-1)!.ops.find((op) => op.path[0] === 'title')!;
     expect(after.cites).toEqual([]);
     a.close();
@@ -1031,13 +1133,11 @@ describe('seat.sync — the authority surface', () => {
 
   it('liveUnder reads the live registers of a subtree, own and remote alike, from a seat and from a browser ref', async () => {
     const relay = createRelay();
-    const { s: a } = seat(relay, 'a');
-    const { s: b } = seat(relay, 'b');
-    await Promise.resolve();
+    const [{ s: a }, { s: b }] = await seats(relay, 'a', 'b');
     a.setAtPath('nested.a', 1);
-    await Promise.resolve();
+    await settle();
     b.setAtPath('title', 'from-b');
-    await Promise.resolve();
+    await settle();
     const nested = a.sync.liveUnder(['nested']);
     expect(nested.map((r) => r.path)).toEqual([['nested', 'a']]);
     expect(nested[0].siblings.map((s) => s.writer)).toEqual(['a']);
@@ -1057,7 +1157,7 @@ describe('seat.sync — the authority surface', () => {
       });
       return { src, mesh };
     });
-    await Promise.resolve();
+    await settle();
     expect(human.mesh.status()).toBe('live');
     expect(
       human.mesh.sync.liveUnder(['title'])[0].siblings.map((s) => s.writer),
@@ -1090,17 +1190,17 @@ describe('agentSeat — the acknowledgement barrier', () => {
     });
     const relay = createRelay({ onCommit: () => gate });
     const { s } = seat(relay, 'agent');
-    await Promise.resolve();
+    await settle();
 
     s.setAtPath('title', 'pending');
-    await Promise.resolve();
+    await settle();
     expect(s.acked()).toBe(false);
 
     let landed = false;
     const barrier = s.whenAcked().then(() => {
       landed = true;
     });
-    await Promise.resolve();
+    await settle();
     expect(landed).toBe(false);
 
     release();
@@ -1114,9 +1214,9 @@ describe('agentSeat — the acknowledgement barrier', () => {
   it('resolves at once when nothing is outstanding', async () => {
     const relay = createRelay();
     const { s } = seat(relay, 'agent');
-    await Promise.resolve();
+    await settle();
     s.setAtPath('title', 'landed');
-    await Promise.resolve();
+    await settle();
 
     expect(s.acked()).toBe(true);
     await expect(s.whenAcked()).resolves.toBeUndefined();
@@ -1128,9 +1228,9 @@ describe('agentSeat — the acknowledgement barrier', () => {
       onCommit: () => new Promise<void>(() => undefined),
     });
     const { s } = seat(relay, 'agent');
-    await Promise.resolve();
+    await settle();
     s.setAtPath('title', 'outstanding');
-    await Promise.resolve();
+    await settle();
 
     const barrier = s.whenAcked();
     s.close();
@@ -1156,11 +1256,11 @@ describe('agentSeat — seeding a fresh room under a root-write policy', () => {
       policy: seatPolicy,
       ctx: { kind: 'agent' }, // the seat runs the room's policy on itself before emitting
     });
-    await Promise.resolve();
+    await settle();
 
     expect(s.status()).toBe('live');
     s.setAtPath('title', 'from the agent');
-    await Promise.resolve();
+    await settle();
     expect(s.snapshot().title).toBe('from the agent');
     s.close();
   });
@@ -1173,9 +1273,9 @@ describe('agentSeat — seeding a fresh room under a root-write policy', () => {
       policy: seatPolicy,
       ctx: { kind: 'agent' },
     });
-    await Promise.resolve();
+    await settle();
     first.s.setAtPath('title', 'established');
-    await Promise.resolve();
+    await settle();
 
     const rejected: string[] = [];
     const late = seat(relay, 'late', {
@@ -1183,9 +1283,9 @@ describe('agentSeat — seeding a fresh room under a root-write policy', () => {
       ctx: { kind: 'agent' },
       onEject: (reason: string) => rejected.push(reason),
     });
-    await Promise.resolve();
+    await settle();
     late.s.write(() => setAtPath(late.s.doc, 'title', 'reseed'));
-    await Promise.resolve();
+    await settle();
 
     expect(late.s.status()).toBe('live'); // a leaf write is fine
     expect(rejected).toEqual([]);
@@ -1199,7 +1299,7 @@ describe('agentSeat — seeding a fresh room under a root-write policy', () => {
       '["lint","rules"]',
       '["lint","suppress"]',
     ]);
-    const studio = (path: readonly (string | number)[]) =>
+    const addedPolicy = (path: readonly (string | number)[]) =>
       LEAFY.has(JSON.stringify(path))
         ? ('leaves' as const)
         : ('whole' as const);
@@ -1240,7 +1340,7 @@ describe('agentSeat — seeding a fresh room under a root-write policy', () => {
         room: 'emit',
         writer: 'agent-1',
         transport: recording,
-        ...(leafy ? { emit: { added: studio } } : {}),
+        ...(leafy ? { emit: { added: addedPolicy } } : {}),
       });
       for (let i = 0; i < 4; i++)
         await new Promise<void>((r) => setTimeout(r, 1));
@@ -1266,36 +1366,450 @@ describe('agentSeat — seeding a fresh room under a root-write policy', () => {
 });
 
 describe('agentSeat — consensus readiness', () => {
-  it('a seat declares and the relay census counts it; a seat with an outstanding write is not ready until it drains', () => {
+  it('a seat declares and the relay census counts it; a seat with an outstanding write is not ready until it drains', async () => {
     const rows: RelayRow[] = [];
     const relay = createRelay({
       policy: { verifyCitations: true },
       compaction: { consensus: true },
       onRow: (_r, row) => void rows.push(row),
     });
-    const a = seat(relay, 'agent-a');
+    // a cut loop runs synchronously through the in-process relay: a frame cap ends it as a failure
+    let frames = 0;
+    const capped =
+      (f: MeshTransportFactory): MeshTransportFactory =>
+      () => {
+        const t = f();
+        return {
+          ...t,
+          send: (m: ClientMsg) => {
+            if (++frames > 1000)
+              throw new Error(
+                'the seats sent over 1000 frames: the room cuts again and again',
+              );
+            t.send(m);
+          },
+        };
+      };
+    const a = seat(relay, 'agent-a', {
+      transport: capped(
+        directTransport(relay, { writer: 'agent-a', kind: 'agent' }),
+      ),
+    });
+    await settle();
     const gated = gatedTransport(relay, { writer: 'agent-b', kind: 'agent' });
-    const b = seat(relay, 'agent-b', { transport: gated.factory });
+    const b = seat(relay, 'agent-b', { transport: capped(gated.factory) });
+    await settle();
     a.s.write(() => a.s.doc.title.set('rooted'));
+    await settle();
     const before = relay.room('case-1')?.instance;
 
     a.s.declareReady(true);
+    await settle();
     expect(rows).toHaveLength(0); // b has not declared
     expect(a.s.compaction()?.ready).toHaveLength(1); // the census counts the seat
 
     gated.pause(); // b's echo is held back: its write stays outstanding
     b.s.write(() => b.s.doc.nested.b.set(1));
     b.s.declareReady(true);
+    await settle();
     expect(b.s.acked()).toBe(false);
     expect(rows).toHaveLength(0); // pressed, but not ready while the write is outstanding
     expect(relay.room('case-1')?.instance).toBe(before);
 
     gated.resume(); // the echo lands: the outbox drains, b declares ready, the census cuts
+    await settle();
     expect(rows).toHaveLength(1);
     expect((rows[0] as CutRow).record.reason).toBe('consensus');
     expect(relay.room('case-1')?.instance).not.toBe(before);
     expect(a.s.compaction()?.ready).toEqual([]); // a new generation releases every press
     a.s.close();
     b.s.close();
+  });
+});
+
+// a direct transport whose connection can also be handed a frame the relay did not send
+function injectable(relay: Relay, ctx: PrincipalCtx) {
+  const inner = directTransport(relay, ctx);
+  let push: ((m: ServerMsg) => void) | undefined;
+  const factory: MeshTransportFactory = () => {
+    const t = inner();
+    const cbs = new Set<(m: ServerMsg) => void>();
+    push = (m) => {
+      for (const cb of [...cbs]) cb(m);
+    };
+    t.onMessage((m) => push?.(m));
+    return {
+      send: (m) => t.send(m),
+      onMessage: (cb) => {
+        cbs.add(cb);
+        return () => cbs.delete(cb);
+      },
+      onClose: (cb) => t.onClose(cb),
+      close: () => t.close(),
+    };
+  };
+  return { factory, push: (m: ServerMsg) => push?.(m) };
+}
+
+describe('agentSeat: clears, waiters and callbacks', () => {
+  let reported: unknown[];
+  let restore: () => void;
+  beforeEach(() => {
+    reported = [];
+    const g = globalThis as { reportError?: (e: unknown) => void };
+    const prev = Object.getOwnPropertyDescriptor(g, 'reportError');
+    Object.defineProperty(g, 'reportError', {
+      value: (e: unknown) => reported.push(e),
+      configurable: true,
+      writable: true,
+    });
+    restore = () => {
+      if (prev) Object.defineProperty(g, 'reportError', prev);
+      else delete g.reportError;
+    };
+  });
+  afterEach(() => restore());
+
+  const outcome = (p: Promise<void>) => {
+    const s: { state: string; reason?: string } = { state: 'pending' };
+    p.then(
+      () => (s.state = 'resolved'),
+      (e: Error) => Object.assign(s, { state: 'rejected', reason: e.message }),
+    );
+    return s;
+  };
+
+  it('a clear rejects the waiters cleared, answers a later waiter cleared at once, resolves, and ends the seat closed', async () => {
+    const relay = createRelay();
+    const gated = gatedTransport(relay, { writer: 'agent', kind: 'agent' });
+    const { s } = seat(relay, 'agent', { transport: gated.factory });
+    await settle();
+    gated.pause();
+    s.write(() => s.doc.title.set('x'));
+    await settle();
+    expect(s.acked()).toBe(false);
+    const before = outcome(s.whenAcked());
+    const wipe = outcome(s.clearOutbox());
+    await settle();
+    expect(before).toEqual({ state: 'rejected', reason: 'cleared' });
+    await expect(s.whenAcked()).rejects.toThrow('cleared');
+    expect(wipe.state).toBe('resolved');
+    expect(s.status()).toBe('closed');
+    expect(s.acked()).toBe(false);
+    s.close();
+  });
+
+  it('a close while clearing rejects the clear closed', async () => {
+    const relay = createRelay();
+    const { s } = seat(relay, 'agent');
+    await settle();
+    const wipe = outcome(s.clearOutbox());
+    s.close();
+    await settle();
+    expect(wipe).toEqual({ state: 'rejected', reason: 'closed' });
+  });
+
+  it('a clear after an eject resolves: acked() is false, read live, and a waiter rejects cleared', async () => {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const ejects: string[] = [];
+    const { s } = seat(relay, 'agent', {
+      transport: net.factory,
+      onEject: (r: string) => ejects.push(r),
+    });
+    await settle();
+    s.write(() => s.doc.title.set('y'));
+    await settle();
+    expect(s.acked()).toBe(true);
+    net.push({ t: 'eject', room: 'case-1', writer: 'agent', reason: 'kicked' });
+    await settle();
+    expect(s.status()).toBe('ejected');
+    expect(ejects).toEqual(['kicked']);
+    expect(s.acked()).toBe(true);
+    await expect(s.clearOutbox()).resolves.toBeUndefined();
+    expect(s.acked()).toBe(false);
+    await expect(s.whenAcked()).rejects.toThrow('cleared');
+    s.close();
+    await expect(s.clearOutbox()).rejects.toThrow('closed');
+  });
+
+  it('a write after an eject turns acked() false with no notification', async () => {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const { s } = seat(relay, 'agent', { transport: net.factory });
+    await settle();
+    net.push({ t: 'eject', room: 'case-1', writer: 'agent', reason: 'kicked' });
+    await settle();
+    expect(s.acked()).toBe(true);
+    s.write(() => s.doc.title.set('after'));
+    expect(s.acked()).toBe(false);
+    await expect(s.whenAcked()).rejects.toThrow('kicked');
+    s.close();
+  });
+
+  it('a throwing onEject and a throwing changes listener are reported once; the other listeners still hear', async () => {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const { s } = seat(relay, 'agent', {
+      transport: net.factory,
+      onEject: () => {
+        throw new Error('eject');
+      },
+    });
+    const heard: string[] = [];
+    s.changes(() => {
+      throw 'listener';
+    });
+    s.changes((e) => heard.push(e.kind));
+    const [peer] = await seats(relay, 'peer');
+    peer.s.write(() => peer.s.doc.title.set('from peer'));
+    await settle();
+    expect(heard).toContain('change');
+    expect(reported.filter((r) => r === 'listener').length).toBe(heard.length);
+    net.push({ t: 'eject', room: 'case-1', writer: 'agent', reason: 'kicked' });
+    await settle();
+    expect(s.status()).toBe('ejected');
+    expect(reported.filter((r) => r instanceof Error)).toEqual([
+      new Error('eject'),
+    ]);
+    s.close();
+    peer.s.close();
+  });
+
+  const already = (p: Promise<unknown> | undefined) =>
+    p
+      ? Promise.race([
+          p.then(
+            () => 'resolved',
+            (e: Error) => `rejected:${e.message}`,
+          ),
+          Promise.resolve().then(() => 'open'),
+        ])
+      : Promise.resolve('not asked yet');
+
+  it('a clear of a live seat tells onEject once with cleared, after the clear resolved and with the status closed; a close after it tells nothing', async () => {
+    const relay = createRelay();
+    const told: { reason: string; status: string; clear?: string }[] = [];
+    let wipe: Promise<void> | undefined;
+    const { s } = seat(relay, 'agent', {
+      onEject: (reason: string) => {
+        const at: (typeof told)[number] = { reason, status: s.status() };
+        told.push(at);
+        void already(wipe).then((c) => (at.clear = c));
+      },
+    });
+    await settle();
+    s.write(() => s.doc.title.set('x'));
+    await settle();
+    wipe = s.clearOutbox();
+    const end = outcome(wipe);
+    await settle();
+    expect(end.state).toBe('resolved');
+    expect(told).toEqual([
+      { reason: 'cleared', status: 'closed', clear: 'resolved' },
+    ]);
+    s.close();
+    await settle();
+    expect(told.length).toBe(1);
+  });
+
+  it('an eject tells its reason once; a clear and a close after it tell nothing more', async () => {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const told: string[] = [];
+    const { s } = seat(relay, 'agent', {
+      transport: net.factory,
+      onEject: (r: string) => told.push(r),
+    });
+    await settle();
+    net.push({ t: 'eject', room: 'case-1', writer: 'agent', reason: 'kicked' });
+    await settle();
+    await expect(s.clearOutbox()).resolves.toBeUndefined();
+    s.close();
+    await settle();
+    expect(told).toEqual(['kicked']);
+  });
+
+  it('an eject while a clear waits: the clear rejects with the reason, and onEject is told that reason once, after the clear settled', async () => {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const told: { reason: string; status: string; clear?: string }[] = [];
+    let wipe: Promise<void> | undefined;
+    const { s } = seat(relay, 'agent', {
+      transport: net.factory,
+      onEject: (reason: string) => {
+        const at: (typeof told)[number] = { reason, status: s.status() };
+        told.push(at);
+        void already(wipe).then((c) => (at.clear = c));
+      },
+    });
+    await settle();
+    s.write(() => s.doc.title.set('x'));
+    await settle();
+    wipe = s.clearOutbox();
+    const end = outcome(wipe);
+    net.push({ t: 'eject', room: 'case-1', writer: 'agent', reason: 'kicked' });
+    await settle();
+    expect(end).toEqual({ state: 'rejected', reason: 'kicked' });
+    expect(told).toEqual([
+      { reason: 'kicked', status: 'ejected', clear: 'rejected:kicked' },
+    ]);
+    s.close();
+  });
+
+  it('an onEject that throws at a clear is reported once; the clear resolves and the seat ends closed', async () => {
+    const relay = createRelay();
+    const { s } = seat(relay, 'agent', {
+      onEject: () => {
+        throw 'app';
+      },
+    });
+    await settle();
+    const wipe = outcome(s.clearOutbox());
+    await settle();
+    expect(wipe.state).toBe('resolved');
+    expect(s.status()).toBe('closed');
+    expect(reported).toEqual(['app']);
+    s.close();
+  });
+});
+
+describe('agentSeat: its memory journal', () => {
+  const outcome = (p: Promise<void>) => {
+    const o: { state: string; reason?: string } = { state: 'pending' };
+    p.then(
+      () => (o.state = 'resolved'),
+      (e: Error) => Object.assign(o, { state: 'rejected', reason: e.message }),
+    );
+    return o;
+  };
+
+  it('a clear after an eject resolves at once: the journal closed with the seat, the seat stays ejected, nothing more is told', async () => {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const ejects: string[] = [];
+    const { s } = seat(relay, 'agent', {
+      transport: net.factory,
+      onEject: (r: string) => ejects.push(r),
+    });
+    await settle();
+    net.push({ t: 'eject', room: 'case-1', writer: 'agent', reason: 'kicked' });
+    await settle();
+    const wipe = outcome(s.clearOutbox());
+    await Promise.resolve();
+    expect(wipe.state).toBe('resolved');
+    await settle();
+    expect(s.status()).toBe('ejected');
+    expect(ejects).toEqual(['kicked']);
+    expect(s.acked()).toBe(false);
+    await expect(s.whenAcked()).rejects.toThrow('cleared');
+  });
+
+  it('a clear and a close at any microtask of the start: every promise settles, and the seat ends closed', async () => {
+    for (let k = 0; k <= 14; k++) {
+      const relay = createRelay();
+      const { s } = seat(relay, 'agent');
+      s.write(() => s.doc.title.set('held'));
+      for (let i = 0; i < k; i++) await Promise.resolve();
+      const wipe = outcome(s.clearOutbox());
+      const acked = outcome(s.whenAcked());
+      await Promise.resolve();
+      await Promise.resolve();
+      s.close();
+      await settle();
+      expect(wipe.state).not.toBe('pending');
+      if (wipe.state === 'rejected') expect(wipe.reason).toBe('closed');
+      // a waiter asked while the seat clears is answered cleared at once
+      expect(acked.state).toBe('rejected');
+      if (wipe.state === 'resolved') expect(acked.reason).toBe('cleared');
+      else expect(['cleared', 'closed']).toContain(acked.reason);
+      expect(s.status()).toBe('closed');
+      expect(s.acked()).toBe(false);
+    }
+  });
+});
+
+describe('agentSeat: inside onEject the seat reads as ended', () => {
+  const outcome = (p: Promise<void>) => {
+    const o: { state: string; reason?: string } = { state: 'pending' };
+    p.then(
+      () => (o.state = 'resolved'),
+      (e: Error) => Object.assign(o, { state: 'rejected', reason: e.message }),
+    );
+    return o;
+  };
+
+  type Seat = ReturnType<typeof seat>['s'];
+  const reads = (s: Seat) => ({
+    status: s.status(),
+    acked: s.acked(),
+    peers: s.peers().map((p) => p.writer),
+    conflicts: s.conflicts().length,
+    unstored: s.unstored().length,
+    stable: s.stableSnapshot(),
+  });
+
+  async function insideAndAfter(
+    ending: (s: Seat, net: ReturnType<typeof injectable>) => void,
+  ) {
+    const relay = createRelay();
+    const net = injectable(relay, { writer: 'agent', kind: 'agent' });
+    const inside: ReturnType<typeof reads>[] = [];
+    let askedInside: ReturnType<typeof outcome> | undefined;
+    const { s } = seat(relay, 'agent', {
+      transport: net.factory,
+      onEject: () => {
+        inside.push(reads(s));
+        askedInside = outcome(s.whenAcked());
+      },
+    });
+    await settle();
+    const [peer] = await seats(relay, 'peer');
+    peer.s.setPresence({ name: 'P' });
+    s.write(() => s.doc.title.set('mine'));
+    await settle();
+    expect(s.peers().map((p) => p.writer)).toEqual(['peer']);
+    expect(s.status()).toBe('live');
+    ending(s, net);
+    await settle();
+    const after = reads(s);
+    const askedAfter = outcome(s.whenAcked());
+    await settle();
+    s.close();
+    peer.s.close();
+    return { inside, after, askedInside, askedAfter };
+  }
+
+  it('an eject: inside onEject every read answers as it does after it', async () => {
+    const r = await insideAndAfter((_s, net) =>
+      net.push({
+        t: 'eject',
+        room: 'case-1',
+        writer: 'agent',
+        reason: 'kicked',
+      }),
+    );
+    expect(r.after.status).toBe('ejected');
+    expect(r.after.peers).toEqual([]);
+    expect(r.inside).toEqual([r.after]);
+    expect(r.askedInside).toEqual(r.askedAfter);
+  });
+
+  it('an outdated ending: inside onEject every read answers as it does after it', async () => {
+    const r = await insideAndAfter((_s, net) =>
+      net.push({ t: 'reject', room: 'case-1', reason: 'schema' } as ServerMsg),
+    );
+    expect(r.after.status).toBe('ejected');
+    expect(r.inside).toEqual([r.after]);
+    expect(r.askedInside).toEqual(r.askedAfter);
+  });
+
+  it('a clear: inside onEject every read answers as it does after it, the status closed', async () => {
+    const r = await insideAndAfter((s) => void s.clearOutbox());
+    expect(r.after.status).toBe('closed');
+    expect(r.after.peers).toEqual([]);
+    expect(r.inside).toEqual([r.after]);
+    expect(r.askedInside).toEqual(r.askedAfter);
+    expect(r.askedAfter).toEqual({ state: 'rejected', reason: 'cleared' });
   });
 });

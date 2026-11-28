@@ -23,7 +23,11 @@ import {
 } from './peer-lifecycle';
 import type { MeshTransport, MeshTransportFactory } from './transport';
 
-/** A data channel as the P2P engine needs it; opens later, buffers nothing itself. */
+/**
+ * A data channel as the P2P engine needs it; it opens later. Peer links send only on an open
+ * channel, so the contract asks for no buffering, but the channels of {@link rtcPeerConnector}
+ * buffer sends made before open and flush them when the channel opens.
+ */
 export type DataChannelLike = {
   send(frame: string): void;
   onMessage(cb: (frame: string) => void): () => void;
@@ -158,8 +162,7 @@ export function rtcPeerConnector(
       } else if (state === 'disconnected' && grace === undefined) {
         grace = setTimeout(() => {
           grace = undefined;
-          const now = pc.iceConnectionState;
-          if (now === 'disconnected' || now === 'failed') failed();
+          if (pc.iceConnectionState === 'disconnected') failed();
         }, graceMs);
       }
     };
@@ -453,11 +456,15 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
   // no link is built before the welcome of the connection it signals over, so every link
   // carries that welcome's ICE servers: joins are ignored and signals held until then
   let welcomed = false;
+  // the last request id this side issued; ids only grow, also across connections
+  let helloId = 0;
   let held: Extract<ServerMsg, { t: 'signal' }>[] = [];
   let heldWarned = false;
   // links are told apart by instance, never by order: a random tag plus a counter
   const tag = Math.random().toString(36).slice(2, 10);
   let linkSeq = 0;
+  let feeding = 0;
+  const failedBuilds: string[] = [];
 
   const port: SignalingPort | null =
     typeof opt.signaling === 'function' ? null : opt.signaling;
@@ -598,7 +605,11 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
     if (closed) return;
     switch (f.t) {
       case 'build':
-        ensurePeer(f.origin, remote);
+        try {
+          ensurePeer(f.origin, remote);
+        } catch (err) {
+          buildFailed(f.origin, err);
+        }
         return;
       case 'armOpen':
         return arm(f.origin, openTimeoutMs, { t: 'lost', origin: f.origin });
@@ -616,9 +627,40 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
    * `remote` addresses the build of a link made in answer to a signal.
    */
   function feed(e: LifecycleEvent, remote?: string): void {
-    const { next, effects } = step(untracked(lifecycle), e);
-    if (next !== untracked(lifecycle)) lifecycle.set(next);
-    for (const f of effects) execute(f, remote);
+    feeding++;
+    try {
+      const { next, effects } = step(untracked(lifecycle), e);
+      if (next !== untracked(lifecycle)) lifecycle.set(next);
+      for (const f of effects) execute(f, remote);
+    } finally {
+      feeding--;
+    }
+    if (feeding === 0) drainFailed();
+  }
+
+  /**
+   * A connector that throws while a link is built is a failure of that origin's link: it is
+   * reported `lost` once the effect list in progress has finished, so the origin waits out the
+   * backoff with no peer and the rest of that list still runs.
+   */
+  function buildFailed(origin: string, err: unknown): void {
+    if (isDevMode()) {
+      console.warn(
+        `[@mmstack/mesh] the peer connector threw while linking '${origin}'`,
+        err,
+      );
+    }
+    failedBuilds.push(origin);
+    if (feeding === 0) drainFailed();
+  }
+
+  function drainFailed(): void {
+    for (
+      let o = failedBuilds.shift();
+      o !== undefined;
+      o = failedBuilds.shift()
+    )
+      feed({ t: 'lost', origin: o });
   }
 
   const setMembers = (origins: readonly string[]): void => {
@@ -647,7 +689,8 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
   const handleSignaling = (msg: ServerMsg): void => {
     if (closed || msg.room !== opt.room) return;
     if (!welcomed && msg.t !== 'welcome' && msg.t !== 'reject') {
-      // the welcome's roster supersedes joins before it; a leave discards what the origin sent
+      // the welcome's roster supersedes joins before it; a leave, or a join that hands the
+      // origin's seat to a new connection, discards what the origin sent before it
       if (msg.t === 'signal') {
         if (held.length < HELD_SIGNALS) held.push(msg);
         else if (isDevMode() && !heldWarned) {
@@ -656,7 +699,7 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
             `[@mmstack/mesh] more than ${HELD_SIGNALS} signals arrived before the welcome; the rest are dropped`,
           );
         }
-      } else if (msg.t === 'member' && msg.gone) {
+      } else if (msg.t === 'member') {
         held = held.filter((h) => h.from !== msg.origin);
       }
       return;
@@ -692,10 +735,8 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
           if (!peer) feed({ t: 'listed', origin: msg.from }, link);
           peer = peers.get(msg.from);
           if (!peer) return;
-        } else if (to !== undefined && to !== peer?.id) {
+        } else if (!peer || (to !== undefined && to !== peer.id)) {
           // addressed to an instance this side no longer has: a retired link's leftovers
-          return;
-        } else if (!peer) {
           return;
         } else if (peer.remote === undefined) {
           peer.remote = link;
@@ -708,19 +749,55 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
             // the open timeout moves to the new instance.
             dropPeer(msg.from);
             arm(msg.from, openTimeoutMs, { t: 'lost', origin: msg.from });
-            peer = ensurePeer(msg.from, link);
+            try {
+              peer = ensurePeer(msg.from, link);
+            } catch (err) {
+              buildFailed(msg.from, err);
+              return;
+            }
           } else {
             // built for this very instance, so it is the newer end of this link: adopt it
             peer.remote = link;
           }
         }
-        if (payload !== undefined) peer.link.signal(payload);
+        if (payload !== undefined) {
+          const from = msg.from;
+          // a connector may apply signals asynchronously; a rejection there must not escape
+          void Promise.resolve(peer.link.signal(payload)).catch(
+            (err: unknown) => {
+              if (isDevMode()) {
+                console.warn(
+                  `[@mmstack/mesh] a peer link could not apply a signal from '${from}'`,
+                  err,
+                );
+              }
+            },
+          );
+        }
         return;
       }
       case 'reject':
+        // a later hello of this origin took the seat: an own connection is reset and opened again;
+        // over a borrowed port the session that owns the connection does that
+        if (msg.reason === 'displaced') {
+          resetSignaling();
+          return;
+        }
         close();
         return;
     }
+  };
+
+  const resetSignaling = (): void => {
+    const t = transport;
+    if (!t || closed) return;
+    for (const unsub of signalingUnsubs.splice(0)) unsub();
+    transport = null;
+    welcomed = false;
+    held = [];
+    status.set('connecting');
+    t.close();
+    reconnectTimer = setTimeout(connectSignaling, 1000);
   };
 
   const connectSignaling = (): void => {
@@ -750,12 +827,15 @@ export function peerLinks(opt: PeerLinksOptions): PeerLinks {
         reconnectTimer = setTimeout(connectSignaling, 1000);
       }),
     ];
+    // one hello per connection: its request id is recorded before the send
+    const rid = ++helloId;
     t.send({
       t: 'hello',
       room: opt.room,
       origin: opt.origin,
       proto: MESH_PROTO_VERSION,
       policyVersion: opt.policyVersion ?? 0,
+      rid,
     });
   };
 

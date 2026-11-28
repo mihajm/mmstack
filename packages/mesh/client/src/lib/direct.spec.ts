@@ -22,6 +22,14 @@ import { directTransport, type MeshTransportFactory } from './transport';
 
 const ROOM = 'direct-room';
 
+// a seat starts a moment after it is created, once its journal has loaded
+const started = async (): Promise<void> => {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise<void>((r) => setTimeout(r, 0));
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+};
+
 /** A real relay transport that records what the client sends, so origins and frames are readable. */
 function recorded(relay: Relay, ctx: PrincipalCtx) {
   const inner = directTransport(relay, ctx);
@@ -70,6 +78,9 @@ function scripted() {
     room: ROOM,
     seq: 1,
     instance: 'i1',
+    lineage: 'L',
+    replayBase: 0,
+    empty: false,
     schemaVersion: 0,
     peers: [],
     members,
@@ -120,11 +131,12 @@ function scripted() {
 }
 
 describe('agentSeat: direct frames', () => {
-  it('a seat reaches one other seat, and only it, with the relay-stamped origin', () => {
+  it('a seat reaches one other seat, and only it, with the relay-stamped origin', async () => {
     const relay = createRelay();
     const a = seat(relay, 'agent-a');
     const b = seat(relay, 'agent-b');
     const c = seat(relay, 'agent-c');
+    await started();
     a.s.send(b.origin(), { ask: 'list' });
     expect(b.got).toEqual([
       { from: a.origin(), v: MESH_DIRECT_VERSION, data: { ask: 'list' } },
@@ -134,9 +146,10 @@ describe('agentSeat: direct frames', () => {
     for (const x of [a, b, c]) x.s.close();
   });
 
-  it('send emits the client frame on the seat room, stamped with the direct version', () => {
+  it('send emits the client frame on the seat room, stamped with the direct version', async () => {
     const relay = createRelay();
     const a = seat(relay, 'agent-a');
+    await started();
     a.s.send('ob', 7);
     expect(a.rec.sent.filter((m) => m.t === 'direct')).toEqual([
       { t: 'direct', room: ROOM, to: 'ob', v: MESH_DIRECT_VERSION, data: 7 },
@@ -144,10 +157,11 @@ describe('agentSeat: direct frames', () => {
     a.s.close();
   });
 
-  it('the unsubscribe stops delivery to that listener only', () => {
+  it('the unsubscribe stops delivery to that listener only', async () => {
     const relay = createRelay();
     const a = seat(relay, 'agent-a');
     const b = seat(relay, 'agent-b');
+    await started();
     const other: MeshDirect[] = [];
     b.s.direct((m) => other.push(m));
     b.unsub();
@@ -158,10 +172,11 @@ describe('agentSeat: direct frames', () => {
     b.s.close();
   });
 
-  it('a throwing listener does not starve the others or break the seat', () => {
+  it('a throwing listener does not starve the others or break the seat', async () => {
     const relay = createRelay();
     const a = seat(relay, 'agent-a');
     const b = seat(relay, 'agent-b');
+    await started();
     b.s.direct(() => {
       throw new Error('consumer bug');
     });
@@ -175,10 +190,11 @@ describe('agentSeat: direct frames', () => {
     b.s.close();
   });
 
-  it('keeps sender order between two frames', () => {
+  it('keeps sender order between two frames', async () => {
     const relay = createRelay();
     const a = seat(relay, 'agent-a');
     const b = seat(relay, 'agent-b');
+    await started();
     a.s.send(b.origin(), 1);
     a.s.send(b.origin(), 2);
     expect(b.got.map((m) => m.data)).toEqual([1, 2]);
@@ -186,13 +202,14 @@ describe('agentSeat: direct frames', () => {
     b.s.close();
   });
 
-  it('holds a frame that arrives before the welcome and hands it over right after', () => {
+  it('holds a frame that arrives before the welcome and hands it over right after', async () => {
     const t = scripted();
     const statusAtDelivery: string[] = [];
     const s = agentSeat(
       { n: 0 },
       { room: ROOM, writer: 'w', transport: t.factory },
     );
+    await started();
     s.direct((m) => statusAtDelivery.push(`${s.status()}:${String(m.data)}`));
     t.deliver(t.direct('ox', 'early'));
     expect(statusAtDelivery).toEqual([]);
@@ -202,12 +219,13 @@ describe('agentSeat: direct frames', () => {
     s.close();
   });
 
-  it('a leave before the welcome discards what that origin sent; others stay held', () => {
+  it('a leave before the welcome discards what that origin sent; others stay held', async () => {
     const t = scripted();
     const s = agentSeat(
       { n: 0 },
       { room: ROOM, writer: 'w', transport: t.factory },
     );
+    await started();
     const got: unknown[] = [];
     s.direct((m) => got.push(m.data));
     t.deliver(t.direct('ox', 'gone-sender'));
@@ -218,7 +236,7 @@ describe('agentSeat: direct frames', () => {
     s.close();
   });
 
-  it('a dropped connection discards frames held for its welcome', () => {
+  it('a dropped connection discards frames held for its welcome', async () => {
     vi.useFakeTimers();
     try {
       const t = scripted();
@@ -226,11 +244,12 @@ describe('agentSeat: direct frames', () => {
         { n: 0 },
         { room: ROOM, writer: 'w', transport: t.factory },
       );
+      await started();
       const got: unknown[] = [];
       s.direct((m) => got.push(m.data));
       t.deliver(t.direct('ox', 'old-connection'));
       t.drop();
-      vi.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
       expect(t.opened()).toBe(2);
       t.deliver(t.welcome());
       expect(got).toEqual([]);
@@ -240,7 +259,7 @@ describe('agentSeat: direct frames', () => {
     }
   });
 
-  it('refuses a foreign frame version before any listener, warning once', () => {
+  it('refuses a foreign frame version before any listener, warning once', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const t = scripted();
@@ -248,6 +267,7 @@ describe('agentSeat: direct frames', () => {
         { n: 0 },
         { room: ROOM, writer: 'w', transport: t.factory },
       );
+      await started();
       const got: unknown[] = [];
       s.direct((m) => got.push(m.data));
       const foreign = (v: unknown): ServerMsg =>
@@ -276,7 +296,7 @@ describe('agentSeat: direct frames', () => {
     }
   });
 
-  it('holds at most 256 frames before the welcome, keeping the first, warning once', () => {
+  it('holds at most 256 frames before the welcome, keeping the first, warning once', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const t = scripted();
@@ -284,6 +304,7 @@ describe('agentSeat: direct frames', () => {
         { n: 0 },
         { room: ROOM, writer: 'w', transport: t.factory },
       );
+      await started();
       const got: unknown[] = [];
       s.direct((m) => got.push(m.data));
       for (let i = 1; i <= 300; i++) t.deliver(t.direct('ox', i));
@@ -300,12 +321,13 @@ describe('agentSeat: direct frames', () => {
     }
   });
 
-  it('nothing is sent or delivered after close', () => {
+  it('nothing is sent or delivered after close', async () => {
     const t = scripted();
     const s = agentSeat(
       { n: 0 },
       { room: ROOM, writer: 'w', transport: t.factory },
     );
+    await started();
     const got: unknown[] = [];
     s.direct((m) => got.push(m.data));
     t.deliver(t.welcome());
@@ -379,6 +401,7 @@ describe('meshSync: direct frames', () => {
       origin: 'seat-o',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: 1,
     });
     await settle();
     const buildsBefore = builds.length;

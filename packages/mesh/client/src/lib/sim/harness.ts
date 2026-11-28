@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import {
   createRelay,
   type RegisterCheckpoint,
+  type RelayRow,
   type SeqEnvelope,
 } from '@mmstack/mesh-protocol';
 import { meshSync, type MeshStatus } from '../mesh-sync';
@@ -11,6 +12,7 @@ import {
   applyWrites,
   BASE_TIME,
   installRng,
+  settle,
   simStore,
   type SimDoc,
   type SimStore,
@@ -48,6 +50,8 @@ export type SimResult = {
   readonly relayRegisters: readonly RegisterCheckpoint[];
   /** The room journal in commit order. */
   readonly journal: SeqEnvelope[];
+  /** The room's rows that are not envelopes (journaled refusals, cuts), in order. */
+  readonly rows: RelayRow[];
   /** The room's final seq. */
   readonly seq: number;
   /** Each peer's terminal mesh status (to detect ejects/disconnects among honest peers). */
@@ -71,18 +75,22 @@ export type SimOptions = {
  *
  * This is the baseline (no faults) run; the chaos transport + scenario deck layer on top.
  */
-export function runSimulation(opt: SimOptions): SimResult {
+export async function runSimulation(opt: SimOptions): Promise<SimResult> {
   const r = prng(opt.seed);
   const opsPerRound = opt.opsPerRound ?? 3;
   const clock = { now: BASE_TIME };
   const restore = installDeterminism(r, clock);
   try {
     const journal: SeqEnvelope[] = [];
+    const rows: RelayRow[] = [];
     let relayRegisters: readonly RegisterCheckpoint[] = [];
     const relay = createRelay({
       onCommit: (_room, env, state) => {
         journal.push(env);
         relayRegisters = state.checkpoint();
+      },
+      onRow: (_room, row) => {
+        rows.push(row);
       },
     });
 
@@ -103,19 +111,20 @@ export function runSimulation(opt: SimOptions): SimResult {
         };
       });
     });
-    TestBed.tick(); // flush the seed envelope + welcomes
+    await settle(); // the journal loads, the hello is answered, the seed and welcomes flush
 
     for (let round = 0; round < opt.rounds; round++) {
       clock.now += ROUND_MS; // each round advances physical time (concurrent within a round)
       for (const peer of peers) applyWrites(peer.s, r, opsPerRound);
-      TestBed.tick(); // this round's writes emit + propagate together (concurrent)
+      await settle(); // this round's writes are stored, then emit + propagate together (concurrent)
     }
-    TestBed.tick(); // final settle
+    await settle(); // final settle
 
     const result: SimResult = {
       roots: peers.map((p) => p.s()),
       relayRegisters,
       journal,
+      rows,
       seq: relay.room('sim')?.seq ?? 0,
       statuses: peers.map((p) => p.status()),
       seed: opt.seed,

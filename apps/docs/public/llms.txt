@@ -109,12 +109,12 @@ Headless, signals-native telemetry: one facade for spans, events, errors, metric
 
 ## @mmstack/mesh
 
-Multiplayer for signal stores. meshSync replicates a store across clients through a relay, and a synced store reads exactly like a local one.
+Local-first sync for signal stores. meshSync replicates a store across clients through a relay, and a synced store reads exactly like a local one.
 
 - [Overview](https://mihajm.github.io/mmstack/docs/mesh)
-- [The client](https://mihajm.github.io/mmstack/docs/mesh/client): meshSync, status, presence, merge policies, reconnection, peer-to-peer
+- [The client](https://mihajm.github.io/mmstack/docs/mesh/client): meshSync, status, presence, merge policies, reconnection, the durable outbox, acked and whenAcked, unstored writes, peer-to-peer
 - [Agents](https://mihajm.github.io/mmstack/docs/mesh/agents): agentSeat, agents writing through the same protocol as people
-- [The relay](https://mihajm.github.io/mmstack/docs/mesh/relay): the reference relay from @mmstack/mesh-protocol
+- [The relay](https://mihajm.github.io/mmstack/docs/mesh/relay): the reference relay from @mmstack/mesh-protocol, joining, room creation, what a host must store and restore
 
 ## Optional
 

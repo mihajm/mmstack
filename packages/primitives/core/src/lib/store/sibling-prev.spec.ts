@@ -367,8 +367,8 @@ describe('preserve: the conflict ancestor is the runner-up prev, absent for a de
       env('o2', 2, [setOp(['v'], 'mine', 'base')]),
     ]);
     expect(c.mine).toBe('mine');
-    expect(c.theirs).toBeUndefined();
-    expect(c.ancestor).toBeUndefined();
+    expect(c.theirs).toEqual({ '~mmstackDeleted': true });
+    expect('ancestor' in c).toBe(false);
   });
 
   it('a set runner-up still reports its own prev as the ancestor', () => {

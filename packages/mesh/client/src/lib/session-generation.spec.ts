@@ -9,10 +9,13 @@ import {
   type ServerMsg,
 } from '@mmstack/mesh-protocol';
 import {
+  createJournal,
   createStoreContext,
+  memoryJournalPort,
   OP_PROTO_VERSION,
   opSync,
   store,
+  type JournalPort,
   type OpEnvelope,
   type OpLogDriver,
 } from '@mmstack/primitives/core';
@@ -21,15 +24,28 @@ import { describe, expect, it } from 'vitest';
 import { agentSeat } from './agent-seat';
 import { intentOf, trimByReceipts, welcomeVerdict } from './generation';
 import { meshSync } from './mesh-sync';
-import { meshSession, type MeshSession, type SessionRecord } from './session';
+import {
+  meshSession,
+  type MeshSession,
+  type MeshSessionHooks,
+  type MeshSessionOptions,
+} from './session';
+import { floorAt, restoreInput } from './session-journal';
+import {
+  SESSION_JOURNAL_OPTIONS,
+  sessionJournal,
+} from './session-journal-handle';
 import type { MeshTransportFactory } from './transport';
 
 // The client half of the generation cut, over a scripted wire: what the relay says is pushed by
-// hand, what the session sends is captured. Welcomes carry the generation record (charter §12 P-1).
+// hand, what the session sends is captured. Welcomes carry the generation record (P-1).
+// A welcome pushed without a request id answers the last hello sent; `unprompted` pushes one as
+// the relay sends it after a cut. Sessions run over a journal on a memory port.
 
 type Doc = { title: string; count: number };
 const initial = (): Doc => ({ title: 'init', count: 0 });
 const h = (p: number): Hlc => ({ p, l: 0 });
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 function scripted() {
   const sent: ClientMsg[] = [];
@@ -53,10 +69,22 @@ function scripted() {
       close: () => undefined,
     };
   };
+  const lastHello = () =>
+    sent.filter((m) => m.t === 'hello').at(-1) as
+      | Extract<ClientMsg, { t: 'hello' }>
+      | undefined;
   return {
     sent,
     factory,
-    push: (m: ServerMsg) => deliver?.(m),
+    push: (m: ServerMsg) => {
+      const rid = lastHello()?.rid;
+      deliver?.(
+        m.t === 'welcome' && !('rid' in m) && rid !== undefined
+          ? ({ ...m, rid } as ServerMsg)
+          : m,
+      );
+    },
+    unprompted: (m: ServerMsg) => deliver?.(m),
     drop: () => close?.(1006, ''),
   };
 }
@@ -94,7 +122,7 @@ type Gen = {
   policy?: 'discard' | 'replay';
   registers?: RegisterCheckpoint[];
   preCutMax?: Record<string, Hlc>;
-  receipts?: Record<string, Record<string, [number, number][]>>;
+  receipts?: Record<string, [number, number][]>;
   ranges?: Record<string, [number, number][]>;
 };
 /** A snapshot welcome; generation index > 0 is a cut's own welcome (it carries the seed). */
@@ -106,13 +134,16 @@ const snapshot = (instance: string, seq: number, gen: Gen = {}): ServerMsg => {
     room: 'r',
     seq,
     instance,
+    lineage: 'L',
+    index,
+    replayBase: index > 0 && gen.policy !== 'replay' ? index : 0,
+    empty: false,
     schemaVersion: 0,
     peers: [],
     members: [],
     mode: 'snapshot',
     ...(index > 0 ? { seed: registers } : { registers }),
     wm: {},
-    index,
     reason:
       index === 0
         ? 'genesis'
@@ -148,15 +179,23 @@ const remote = (
   seq,
 });
 
+/** An agent seat that has booted and installed the first snapshot. */
+async function seat(wire: Wire) {
+  const a = agentSeat<Doc>(initial(), {
+    room: 'r',
+    writer: 'w',
+    transport: wire.factory,
+  });
+  await tick();
+  return a;
+}
+
 describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', () => {
-  it('trims by receipts (exact membership), resends the rest VERBATIM in version order, and classifies a replay whose cite the cut folded away as a conflict — never sent, never applied', () => {
+  it('trims by receipts (exact membership), resends the rest VERBATIM in version order, and classifies a replay whose cite the cut folded away as a conflict — never sent, never applied', async () => {
     const wire = scripted();
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-    });
+    const a = await seat(wire);
     wire.push(snapshot('g1', 1));
+    await tick();
     wire.push({
       t: 'env',
       room: 'r',
@@ -165,6 +204,7 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
     a.setAtPath('count', 3); // v1: admitted before the cut, its ack lost
     a.setAtPath('title', 'mine'); // v2: cites pa's dot at title
     a.setAtPath('count', 4); // v3: cites its own v1 at count
+    await tick();
     const [e1, e2, e3] = sentEnvs(wire);
     expect(e2.ops[0].cites).toEqual([{ origin: 'pa', hlc: h(20) }]);
     // the cut: pb superseded pa at title before it; the seed keeps pb's and the client's v1 siblings
@@ -200,15 +240,16 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
       },
     ];
     const before = sentEnvs(wire).length;
-    wire.push(
+    wire.unprompted(
       snapshot('g2', 9, {
         index: 1,
         policy: 'replay',
         registers: seed,
         preCutMax: { seed: h(1), pa: h(20), pb: h(30), [e1.origin]: e1.hlc },
-        receipts: { [e1.origin]: { g1: [[1, 1]] } },
+        receipts: { [e1.origin]: [[1, 1]] },
       }),
     );
+    await tick();
     const resent = sentEnvs(wire).slice(before);
     // v1 trimmed, v2 a conflict, v3 resent as it was written: same ops, dot, version
     expect(resent).toEqual([{ ...e3, instance: 'g2' }]);
@@ -221,14 +262,11 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
     a.close();
   });
 
-  it('re-author writes the raw ops again as a NEW write citing the current state; discard lets it go', () => {
+  it('re-author writes the raw ops again as a NEW write citing the current state; discard lets it go', async () => {
     const wire = scripted();
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-    });
+    const a = await seat(wire);
     wire.push(snapshot('g1', 1));
+    await tick();
     wire.push({
       t: 'env',
       room: 'r',
@@ -236,6 +274,7 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
     });
     a.setAtPath('title', 'mine');
     a.setAtPath('count', 7);
+    await tick();
     const [e1, e2] = sentEnvs(wire);
     const seed: RegisterCheckpoint[] = [
       rootReg('init'),
@@ -268,7 +307,7 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
         water: {},
       },
     ];
-    wire.push(
+    wire.unprompted(
       snapshot('g2', 9, {
         index: 1,
         policy: 'replay',
@@ -276,12 +315,14 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
         preCutMax: { seed: h(1), pa: h(20), pb: h(30), pc: h(40) },
       }),
     );
+    await tick();
     // e1 cites pa (folded away): a conflict; e2 cited nothing at count (a create): resent
     expect(a.conflicts().map((c) => c.env.version)).toEqual([e1.version]);
     expect(a.snapshot()).toEqual({ title: 'pb', count: 7 });
     const before = sentEnvs(wire).length;
     expect(a.conflicts()[0].reauthor()).toBe(true);
     expect(a.conflicts()).toEqual([]);
+    await tick();
     const [again] = sentEnvs(wire).slice(before);
     expect(again.instance).toBe('g2');
     expect(again.version).toBeGreaterThan(e2.version);
@@ -301,16 +342,14 @@ describe('session: a compaction cut replays the pending tail (D5′, D7, D9)', (
   });
 });
 
-describe('session: refusals are conflicts, and the snapshot they owe is asked for until it installs (D-b, D-b″, R16-2)', () => {
-  it('a citation refusal lands as a conflict, owes a snapshot at its seq: hello without seq, re-asked after a snapshot below it, cleared at or past it; a repeated reply finds nothing to classify', async () => {
+describe('session: refusals are conflicts, and the snapshot they owe is asked for until it installs (D-b, D-b″)', () => {
+  it('a citation refusal lands as a conflict and owes a snapshot: hello without seq; an unprompted snapshot replaces the store but does not pay; the answer to that hello does; a repeated reply finds nothing to classify', async () => {
     const wire = scripted();
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-    });
+    const a = await seat(wire);
     wire.push(snapshot('g1', 1));
+    await tick();
     a.setAtPath('title', 'refused');
+    await tick();
     const [env] = sentEnvs(wire);
     const barrier = a.whenAcked();
     const before = hellos(wire).length;
@@ -319,6 +358,7 @@ describe('session: refusals are conflicts, and the snapshot they owe is asked fo
       room: 'r',
       origin: env.origin,
       version: env.version,
+      instance: env.instance,
       reason: 'citation',
       seq,
     });
@@ -328,35 +368,36 @@ describe('session: refusals are conflicts, and the snapshot they owe is asked fo
     expect(hellos(wire).length).toBe(before + 1);
     expect(hellos(wire)[before].seq).toBeUndefined();
     wire.push(drop(8)); // the resend's answer, repeated: nothing left to classify
+    await tick();
     expect(a.conflicts()).toHaveLength(1);
-    expect(a.snapshot().title).toBe('refused'); // still shown until the owed snapshot lands
-    wire.push(snapshot('g1', 5)); // installs (not older than anything) but below the refusal
-    expect(hellos(wire).length).toBe(before + 2); // asked again
-    expect(hellos(wire)[before + 1].seq).toBeUndefined();
-    wire.push(snapshot('g1', 8));
+    expect(a.snapshot().title).toBe('refused'); // still shown until a snapshot lands
+    // unprompted, it answers no hello: the store is replaced, the debt stays, nothing new is asked
+    wire.unprompted(snapshot('g1', 5));
+    await tick();
     expect(a.snapshot().title).toBe('init'); // retracted
-    expect(hellos(wire).length).toBe(before + 2);
+    expect(hellos(wire).length).toBe(before + 1);
+    wire.push(snapshot('g1', 8));
+    await tick();
+    expect(a.snapshot().title).toBe('init');
+    expect(hellos(wire).length).toBe(before + 1);
     a.close();
   });
 
-  it('an epoch-bump refusal is a conflict too; `order` and `schema` stay refusals', () => {
+  it('an epoch-bump refusal is a conflict too; `order` and `schema` stay refusals', async () => {
     const wire = scripted();
-    const refused: string[] = [];
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-      onRefused: (_e, reason) => refused.push(reason),
-    });
+    const a = await seat(wire);
     wire.push(snapshot('g1', 1));
+    await tick();
     a.setAtPath('title', 'x');
     a.setAtPath('count', 1);
+    await tick();
     const [e1, e2] = sentEnvs(wire);
     wire.push({
       t: 'drop',
       room: 'r',
       origin: e1.origin,
       version: e1.version,
+      instance: e1.instance,
       reason: 'epoch-bump',
       seq: 3,
     });
@@ -365,32 +406,32 @@ describe('session: refusals are conflicts, and the snapshot they owe is asked fo
       room: 'r',
       origin: e2.origin,
       version: e2.version,
+      instance: e2.instance,
       reason: 'order',
       seq: 3,
     });
+    await tick();
     expect(a.conflicts().map((c) => c.cause)).toEqual(['epoch-bump']);
-    expect(refused).toEqual(['order']);
+    expect(a.unstored().map((u) => u.reason)).toEqual(['order']);
     a.close();
   });
 });
 
-describe('session: welcomes and ingress (D-d, D10, R16-3)', () => {
-  it('sequence knowledge advances on a deduplicated relay echo, so an older snapshot of the generation is ignored', () => {
+describe('session: welcomes and ingress (D-d, D10)', () => {
+  it('sequence knowledge advances on a deduplicated relay echo, so an older snapshot of the generation is ignored', async () => {
     const wire = scripted();
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-    });
+    const a = await seat(wire);
     const changes: number[] = [];
     a.changes((e) => e.kind === 'change' && changes.push(e.seq));
     wire.push(snapshot('g1', 1));
+    await tick();
     wire.push({
       t: 'env',
       room: 'r',
       env: remote('pa', 1, 2, ['title'], 'pa'),
     });
     a.setAtPath('count', 5);
+    await tick();
     const [own] = sentEnvs(wire);
     wire.push({ t: 'env', room: 'r', env: { ...own, seq: 4 } }); // the own echo: deduplicated
     wire.push({
@@ -398,58 +439,59 @@ describe('session: welcomes and ingress (D-d, D10, R16-3)', () => {
       room: 'r',
       env: remote('pa', 1, 2, ['title'], 'pa'),
     }); // a duplicate delivery
+    await tick();
     expect(changes).toEqual([2]); // applied once: the duplicate reaches nothing
     expect(a.status()).toBe('live');
-    wire.push(snapshot('g1', 3)); // older than the echo at 4
+    wire.unprompted(snapshot('g1', 3)); // older than the echo at 4
+    await tick();
     expect(a.snapshot()).toEqual({ title: 'pa', count: 5 });
-    wire.push(snapshot('g1', 0)); // older than the installed snapshot: stale
+    wire.unprompted(snapshot('g1', 0)); // older than the installed snapshot: stale
+    await tick();
     expect(a.snapshot()).toEqual({ title: 'pa', count: 5 });
     a.close();
   });
 
-  it('an envelope of another generation is fenced: never ingested, and it teaches no sequence', () => {
+  it('an envelope of another generation is fenced: never ingested, and it teaches no sequence', async () => {
     const wire = scripted();
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-    });
+    const a = await seat(wire);
     wire.push(snapshot('g1', 1));
+    await tick();
     wire.push({
       t: 'env',
       room: 'r',
       env: remote('pa', 1, 5, ['title'], 'stray', [], 'g0'),
     });
     expect(a.snapshot().title).toBe('init');
-    wire.push(snapshot('g1', 2)); // not older than anything ingested: installs
+    wire.unprompted(snapshot('g1', 2)); // not older than anything ingested: installs
+    await tick();
     expect(a.stableSnapshot()?.seq).toBe(2);
     a.close();
   });
 
-  it('a stale welcome of an older generation, arriving after the newer one, is ignored', () => {
+  it('a stale welcome of an older generation, arriving after the newer one, is ignored', async () => {
     const wire = scripted();
-    const a = agentSeat<Doc>(initial(), {
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-    });
+    const a = await seat(wire);
     wire.push(snapshot('g1', 1));
-    wire.push(
+    await tick();
+    wire.unprompted(
       snapshot('g2', 4, {
         index: 1,
         policy: 'replay',
         registers: [rootReg('two')],
       }),
     );
-    wire.push(snapshot('g1', 6, { registers: [rootReg('one')] }));
+    await tick();
+    wire.unprompted(snapshot('g1', 6, { registers: [rootReg('one')] }));
+    await tick();
     expect(a.snapshot().title).toBe('two');
     a.setAtPath('count', 1);
+    await tick();
     expect(sentEnvs(wire).at(-1)?.instance).toBe('g2');
     a.close();
   });
 });
 
-// a session driven directly (the census verbs and the durable record live below the seats)
+// a session driven directly (the census verbs and the journal live below the seats)
 const microtaskDriver = (): OpLogDriver => (run) => {
   let scheduled = false;
   const watch = createWatch(
@@ -467,44 +509,74 @@ const microtaskDriver = (): OpLogDriver => (run) => {
   watch.notify();
   return { destroy: () => watch.destroy() };
 };
-function direct(
+
+type Disk = JournalPort;
+let origins = 0;
+
+async function direct(
   wire: Wire,
-  extra: { instance?: string; record?: SessionRecord } = {},
+  extra: {
+    disk?: Disk;
+    schedule?: MeshSessionOptions<Doc>['schedule'];
+    hooks?: Partial<MeshSessionHooks>;
+  } = {},
 ) {
+  const port = extra.disk ?? memoryJournalPort();
+  const j = createJournal(port, SESSION_JOURNAL_OPTIONS);
+  await j.load();
+  const journal = sessionJournal(j);
+  let origin = journal.state().origin;
+  if (!origin) {
+    origin = `o${++origins}`;
+    await journal.submit([{ k: 'born', origin }]);
+  }
   const doc = store<Doc>(initial(), createStoreContext());
-  const sync = opSync(doc as never, { writer: 'w', driver: microtaskDriver() });
+  const sync = opSync(doc as never, {
+    writer: 'w',
+    origin,
+    driver: microtaskDriver(),
+    instance: journal.state().gen?.instance,
+    emissionFloor: (path) => floorAt(journal.state(), path),
+  });
+  const r = restoreInput(journal.state());
+  sync.restore(r.envs, r.highWater, undefined, r.clock);
   const session: MeshSession = meshSession({
     room: 'r',
     writer: 'w',
     transport: wire.factory,
     sync,
+    journal,
     policyVersion: 0,
-    ...extra,
-    hooks: { onStatus: () => undefined },
+    schedule: extra.schedule,
+    hooks: { onStatus: () => undefined, ...extra.hooks },
   });
   const write = (fn: (d: Doc) => Doc): void => {
     doc.set(fn(doc()));
     sync.flush();
   };
-  return { doc, sync, session, write };
+  return { doc, sync, session, write, journal, disk: port };
 }
 
-describe('session: census readiness is client-declared (R16-5)', () => {
-  it('declares ready while pressed with nothing outstanding, re-declares on every change, bound to the generation; a reconnect and a new generation release the press', () => {
+describe('session: census readiness is client-declared', () => {
+  it('declares ready while pressed with nothing outstanding, re-declares on every change, bound to the generation; a reconnect and a new generation release the press', async () => {
     const wire = scripted();
-    const { session, write } = direct(wire);
+    const { session, write } = await direct(wire);
     session.connect();
     wire.push(snapshot('g1', 1));
+    await tick();
     expect(compacts(wire)).toEqual([]);
     session.declareReady(true);
     expect(compacts(wire).map((m) => [m.instance, m.ready])).toEqual([
       ['g1', true],
     ]);
     write((d) => ({ ...d, count: 1 })); // the outbox fills: not ready
+    await tick();
     const [env] = sentEnvs(wire);
     wire.push({ t: 'env', room: 'r', env: { ...env, seq: 2 } }); // acknowledged: ready again
+    await tick();
     expect(compacts(wire).map((m) => m.ready)).toEqual([true, false, true]);
-    wire.push(snapshot('g2', 3, { index: 1, policy: 'replay' })); // a cut: nobody is pressed
+    wire.unprompted(snapshot('g2', 3, { index: 1, policy: 'replay' })); // a cut: nobody is pressed
+    await tick();
     expect(compacts(wire).map((m) => m.ready)).toEqual([true, false, true]);
     session.declareReady(true);
     expect(compacts(wire).at(-1)).toMatchObject({
@@ -515,24 +587,15 @@ describe('session: census readiness is client-declared (R16-5)', () => {
     session.close();
   });
 
-  it('surfaces the compaction notice', () => {
+  it('surfaces the compaction notice', async () => {
     const wire = scripted();
     const seen: unknown[] = [];
-    const doc = store<Doc>(initial(), createStoreContext());
-    const sync = opSync(doc as never, {
-      writer: 'w',
-      driver: microtaskDriver(),
-    });
-    const session = meshSession({
-      room: 'r',
-      writer: 'w',
-      transport: wire.factory,
-      sync,
-      policyVersion: 0,
-      hooks: { onStatus: () => undefined, onCompaction: (s) => seen.push(s) },
+    const { session } = await direct(wire, {
+      hooks: { onCompaction: (s) => seen.push(s) },
     });
     session.connect();
     wire.push(snapshot('g1', 1));
+    await tick();
     wire.push({
       t: 'compaction',
       room: 'r',
@@ -546,7 +609,7 @@ describe('session: census readiness is client-declared (R16-5)', () => {
 });
 
 describe('meshSync: the generation signal', () => {
-  it('a cut welcome flips it; a same-generation welcome does not', () => {
+  it('a cut welcome flips it; a same-generation welcome does not', async () => {
     const wire = scripted();
     const mesh = TestBed.runInInjectionContext(() =>
       meshSync(store<Doc>(initial()), {
@@ -555,8 +618,10 @@ describe('meshSync: the generation signal', () => {
         transport: wire.factory,
       }),
     );
+    await tick();
     expect(mesh.generation()).toBeUndefined();
     wire.push(snapshot('g1', 1));
+    await tick();
     const first = mesh.generation();
     expect(first).toEqual({
       instance: 'g1',
@@ -564,9 +629,11 @@ describe('meshSync: the generation signal', () => {
       reason: 'genesis',
       policy: 'discard',
     });
-    wire.push(snapshot('g1', 2)); // the installed generation: untouched
+    wire.unprompted(snapshot('g1', 2)); // the installed generation: untouched
+    await tick();
     expect(mesh.generation()).toBe(first);
-    wire.push(snapshot('g2', 3, { index: 1, policy: 'replay' })); // the cut's welcome
+    wire.unprompted(snapshot('g2', 3, { index: 1, policy: 'replay' })); // the cut's welcome
+    await tick();
     expect(mesh.generation()).toEqual({
       instance: 'g2',
       index: 1,
@@ -577,86 +644,91 @@ describe('meshSync: the generation signal', () => {
   });
 });
 
-describe('session: the durable record (D-d)', () => {
-  it("round-trips: the record keeps the tail's generation, evidence and intents but NO registers and no sequence; a restart installs nothing from disk, sends hello WITHOUT seq and resends the outbox before any welcome", () => {
+describe('session: the journal (D-d)', () => {
+  it("round-trips: the journal keeps the tail's generation and intents but NO registers, no sequence and no admission evidence; a restart installs nothing from disk, sends hello WITHOUT seq and sends the tail only after its welcome", async () => {
     const wire = scripted();
-    const first = direct(wire);
+    const first = await direct(wire);
     first.session.connect();
     wire.push(snapshot('g1', 1));
+    await tick();
     wire.push({
       t: 'env',
       room: 'r',
       env: remote('pa', 1, 2, ['title'], 'pa'),
     });
     first.write((d) => ({ ...d, count: 9 }));
+    await tick();
     const [pending] = sentEnvs(wire);
-    const record = first.session.record();
-    expect(record.generation).toEqual({
+    const stored = first.journal.durable();
+    expect(stored.gen).toEqual({
+      lineage: 'L',
       instance: 'g1',
       index: 0,
-      reason: 'genesis',
-      policy: 'discard',
-      extent: {},
-      preCutMax: {},
+      replayBase: 0,
     });
-    expect(record).not.toHaveProperty('registers');
-    expect(record).not.toHaveProperty('maxSeq');
-    expect(record.intents).toEqual([
-      {
-        origin: pending.origin,
-        version: pending.version,
-        intent: {
+    expect(stored).not.toHaveProperty('registers');
+    expect(stored).not.toHaveProperty('maxSeq');
+    expect(stored).not.toHaveProperty('admission');
+    expect(stored.entries.map((e) => [e.env.version, e.intent])).toEqual([
+      [
+        pending.version,
+        {
           raws: [{ kind: 'set', path: ['count'], next: 9, prev: 0 }],
           bump: false,
         },
-      },
+      ],
     ]);
     first.session.close();
+    await tick();
 
     const again = scripted();
-    const next = direct(again, { instance: 'g1', record });
-    next.sync.restore([pending], pending.version);
+    const next = await direct(again, { disk: first.disk });
     next.session.connect();
     expect(next.doc()).toEqual({ title: 'init', count: 9 }); // the tail only: no stale registers
-    expect(again.sent.map((m) => m.t)).toEqual(['hello', 'env']); // the outbox resent first
+    expect(again.sent.map((m) => m.t)).toEqual(['hello']); // nothing before its welcome
     expect(hellos(again)[0].seq).toBeUndefined(); // a snapshot is asked for
     // any snapshot of the tail's generation installs (no sequence knowledge survived), the
     // un-admitted own write stays applied over it
     again.push(snapshot('g1', 1, { registers: [rootReg('fresh')] }));
+    await tick();
     expect(next.doc()).toEqual({ title: 'fresh', count: 9 });
+    expect(again.sent.map((m) => m.t)).toEqual(['hello', 'env']);
     expect(next.session.unackedEnvs().map((e) => e.version)).toEqual([
       pending.version,
     ]);
     next.session.close();
   });
 
-  it('R26-1 (§26): a replay admitted under the NEW instance whose entry the record never saw is trimmed at the next cut by its version, never resent', () => {
+  it('a replay admitted under the NEW instance is trimmed at the next cut by its version, never resent', async () => {
     const wire = scripted();
-    const first = direct(wire);
+    const first = await direct(wire);
     first.session.connect();
     wire.push(snapshot('g0', 1));
+    await tick();
     first.write((d) => ({ ...d, count: 1 })); // g0:B#1, pending
+    await tick();
     const [b1] = sentEnvs(wire);
     expect(b1.instance).toBe('g0');
-    const saved = first.session.record(); // the last record that reached the disk
-    // cut g1: B#1 replays verbatim as g1:B#1; the relay admits it; B crashes before the record saves
-    wire.push(snapshot('g1', 2, { index: 1, policy: 'replay' }));
+    // cut g1: B#1 replays verbatim as g1:B#1; the relay admits it; B goes before its ack is stored
+    wire.unprompted(snapshot('g1', 2, { index: 1, policy: 'replay' }));
+    await tick();
     expect(sentEnvs(wire).at(-1)).toEqual({ ...b1, instance: 'g1' });
     first.session.close();
+    await tick();
 
     const again = scripted();
-    const next = direct(again, { instance: 'g0', record: saved });
-    next.sync.restore([b1], b1.version); // the record's tail still names g0
+    const next = await direct(again, { disk: first.disk });
     next.session.connect();
     const before = sentEnvs(again).length;
-    // cut g2: its receipts hold (B, g1, {1}) — not (B, g0, …)
+    // cut g2: its receipts name B's version 1, whatever generation admitted it
     again.push(
       snapshot('g2', 4, {
         index: 2,
         policy: 'replay',
-        receipts: { [b1.origin]: { g1: [[1, 1]] } },
+        receipts: { [b1.origin]: [[1, 1]] },
       }),
     );
+    await tick();
     expect(sentEnvs(again).slice(before)).toEqual([]); // never resent: the write is in the room once
     expect(next.session.unackedEnvs()).toEqual([]);
     expect(next.session.conflicts()).toEqual([]);
@@ -729,22 +801,175 @@ describe('generation: the pure pieces the session and the proof share', () => {
       env: { origin, instance: 'g0', version },
     });
     const { trimmed, keep } = trimByReceipts([t(3), t(1), t(2), t(4)], {
-      o: {
-        g0: [
-          [1, 1],
-          [3, 3],
-        ],
-      },
+      o: [
+        [1, 1],
+        [3, 3],
+      ],
     });
     expect(trimmed.map((x) => x.env.version)).toEqual([1, 3]);
     expect(keep.map((x) => x.env.version)).toEqual([2, 4]); // the hole below 3 is kept, never lost
-    // membership is instance-agnostic: a version receipted in a LATER generation (its replay) is
-    // admitted; another origin's receipt is not
+    // receipts are per origin for the lineage: a version of the origin is admitted whatever
+    // generation took it; another origin's receipt is not
     const later = trimByReceipts([t(2), t(4)], {
-      o: { g1: [[4, 4]] },
-      x: { g0: [[2, 2]] },
+      o: [[4, 4]],
+      x: [[2, 2]],
     });
     expect(later.trimmed.map((x) => x.env.version)).toEqual([4]);
     expect(later.keep.map((x) => x.env.version)).toEqual([2]);
+  });
+});
+
+/** A timer seam the spec fires by hand: `run()` fires every pending timer. */
+function manualTimers() {
+  const due: (() => void)[] = [];
+  return {
+    schedule: {
+      set: (fn: () => void) => due.push(fn),
+      clear: () => undefined,
+    },
+    run: () => {
+      for (const fn of due.splice(0)) fn();
+    },
+  };
+}
+
+describe('session: a refusal that leaves the write applied owes a snapshot (order, schema, compacting)', () => {
+  it.each(['order', 'schema', 'compacting'] as const)(
+    'a %s refusal, then a disconnect before the snapshot welcome: the reconnect still asks for a snapshot and the write is retracted',
+    async (reason) => {
+      const wire = scripted();
+      const timers = manualTimers();
+      const { session, doc, write } = await direct(wire, {
+        schedule: timers.schedule,
+      });
+      session.connect();
+      wire.push(snapshot('g1', 1));
+      await tick();
+      write((d) => ({ ...d, title: 'refused' }));
+      await tick();
+      const [env] = sentEnvs(wire);
+      const asked = hellos(wire).length;
+      wire.push({
+        t: 'drop',
+        room: 'r',
+        origin: env.origin,
+        version: env.version,
+        instance: env.instance,
+        reason,
+        seq: 4,
+      });
+      expect(hellos(wire).length).toBe(asked + 1); // asked at once
+      expect(hellos(wire).at(-1)?.seq).toBeUndefined();
+      expect(doc().title).toBe('refused'); // still applied until the snapshot lands
+      wire.drop();
+      timers.run();
+      const last = hellos(wire).at(-1);
+      expect(last?.seq).toBeUndefined();
+      expect(session.snapshotOwed()).toBe(true);
+      wire.push(snapshot('g1', 4));
+      await tick();
+      expect(doc().title).toBe('init');
+      expect(session.snapshotOwed()).toBe(false);
+      session.close();
+    },
+  );
+});
+
+describe('session: a write after an eject is never sent and never reported acknowledged', () => {
+  it('hasUnacked() turns true for good, whenAcked() rejects with the eject reason, no hook fires after the ending, nothing is sent', async () => {
+    const wire = scripted();
+    let changed = 0;
+    const { session, write } = await direct(wire, {
+      hooks: { onChange: () => changed++ },
+    });
+    session.connect();
+    wire.push(snapshot('g1', 1));
+    await tick();
+    wire.push({ t: 'reject', room: 'r', reason: 'proto' });
+    expect(session.status()).toBe('ejected');
+    expect(session.hasUnacked()).toBe(false);
+    await expect(session.whenAcked()).resolves.toBeUndefined();
+    const sent = wire.sent.length;
+    const before = changed;
+    write((d) => ({ ...d, title: 'after' }));
+    expect(wire.sent.length).toBe(sent);
+    expect(session.unackedEnvs()).toEqual([]);
+    expect(session.hasUnacked()).toBe(true);
+    expect(changed).toBe(before);
+    await expect(session.whenAcked()).rejects.toThrow('proto');
+    write((d) => ({ ...d, title: 'again' }));
+    expect(session.hasUnacked()).toBe(true);
+    await expect(session.whenAcked()).rejects.toThrow('proto');
+  });
+
+  it('a waiter pending at the eject keeps the reason of the end; a later write does not change it', async () => {
+    const wire = scripted();
+    const { session, write } = await direct(wire);
+    session.connect();
+    wire.push(snapshot('g1', 1));
+    await tick();
+    write((d) => ({ ...d, count: 1 }));
+    await tick();
+    const barrier = session.whenAcked();
+    wire.push({ t: 'reject', room: 'r', reason: 'proto' });
+    await expect(barrier).rejects.toThrow('proto');
+    write((d) => ({ ...d, count: 2 }));
+    await expect(session.whenAcked()).rejects.toThrow('proto');
+  });
+
+  it('agentSeat: acked() is false and whenAcked() rejects after a write made once the seat is ejected', async () => {
+    const wire = scripted();
+    const a = await seat(wire);
+    wire.push(snapshot('g1', 1));
+    await tick();
+    wire.push({ t: 'reject', room: 'r', reason: 'proto' });
+    expect(a.acked()).toBe(true);
+    a.setAtPath('title', 'late');
+    expect(a.acked()).toBe(false);
+    await expect(a.whenAcked()).rejects.toThrow('proto');
+    a.close();
+  });
+
+  it('a clean close with nothing outstanding stays acknowledged', async () => {
+    const wire = scripted();
+    const a = await seat(wire);
+    wire.push(snapshot('g1', 1));
+    await tick();
+    a.close();
+    expect(a.acked()).toBe(true);
+    await expect(a.whenAcked()).resolves.toBeUndefined();
+  });
+});
+
+describe('session: a restored journal', () => {
+  it('the first snapshot of a session announces its generation, even when the restored journal already names it', async () => {
+    const wire = scripted();
+    const first = await direct(wire);
+    first.session.connect();
+    wire.push(snapshot('g1', 1));
+    await tick();
+    first.write((d) => ({ ...d, count: 9 }));
+    await tick();
+    first.session.close();
+    await tick();
+
+    const again = scripted();
+    const gens: unknown[] = [];
+    const next = await direct(again, {
+      disk: first.disk,
+      hooks: { onGeneration: (g) => gens.push(g) },
+    });
+    expect(next.journal.state().gen?.instance).toBe('g1');
+    next.session.connect();
+    expect(gens).toEqual([]);
+    again.push(snapshot('g1', 2));
+    await tick();
+    expect(gens).toEqual([
+      { instance: 'g1', index: 0, reason: 'genesis', policy: 'discard' },
+    ]);
+    again.unprompted(snapshot('g1', 3)); // a later welcome of the same generation stays silent
+    await tick();
+    expect(gens).toHaveLength(1);
+    next.session.close();
   });
 });

@@ -68,8 +68,8 @@ export type AdmissionEvidence = {
   readonly firstStamps?: Map<string, Hlc>;
   /** The highest stamp ever admitted from each origin, across generations: the next cut's `preCutMax`. */
   readonly everMax?: Map<string, Hlc>;
-  /** Admitted versions per origin per generation instance, kept across cuts. */
-  readonly receipts?: Map<string, Map<string, Ranges>>;
+  /** Admitted versions per origin over the lineage, kept across cuts. */
+  readonly receipts?: Map<string, Ranges>;
 };
 
 /**
@@ -95,12 +95,9 @@ export function recordAdmission(
   const max = evidence.everMax?.get(env.origin);
   if (evidence.everMax && (!max || laterThan(env.hlc, max)))
     evidence.everMax.set(env.origin, env.hlc);
-  if (evidence.receipts && env.instance !== undefined) {
-    let byInstance = evidence.receipts.get(env.origin);
-    if (!byInstance)
-      evidence.receipts.set(env.origin, (byInstance = new Map()));
-    let got = byInstance.get(env.instance);
-    if (!got) byInstance.set(env.instance, (got = createRanges()));
+  if (evidence.receipts) {
+    let got = evidence.receipts.get(env.origin);
+    if (!got) evidence.receipts.set(env.origin, (got = createRanges()));
     got.add(env.version);
   }
   let held = evidence.ranges.get(env.origin);

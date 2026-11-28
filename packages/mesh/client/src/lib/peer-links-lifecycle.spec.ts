@@ -17,6 +17,7 @@ import {
   type PeerLinks,
   type PeerLinksOptions,
 } from './peer-links';
+import { retryDelay } from './peer-lifecycle';
 import { prng, type Prng } from './sim/prng';
 import { pairHub } from './testing/pair-hub';
 import { directTransport, type MeshTransport } from './transport';
@@ -669,6 +670,10 @@ describe('peerLinks recovery', () => {
     room: ROOM,
     seq: 0,
     instance: 'i',
+    lineage: 'l',
+    index: 0,
+    replayBase: 0,
+    empty: false,
     schemaVersion: 0,
     peers: [],
     members,
@@ -867,6 +872,273 @@ describe('peerLinks recovery', () => {
     expect(rec.builds).toHaveLength(2);
     expect(rec.builds[1].remote).toBe('x');
     expect(rec.builds[1].ice).toEqual([{ urls: 'stun:two' }]);
+    links.close();
+  });
+
+  it('a takeover join before the welcome discards what the earlier seat sent', () => {
+    const { wire, rec, links } = byHand();
+    wire.deliver(signalFrom('x', { link: 'X1', n: 1 }));
+    // the relay hands x's seat to a new connection and reports it as a plain join
+    wire.deliver(member('x'));
+    wire.deliver(signalFrom('x', { link: 'X2', n: 2 }));
+    wire.deliver(welcome(['x']));
+    expect(rec.builds.map((b) => b.remote)).toEqual(['x']);
+    expect(rec.builds[0].signals).toEqual([{ n: 2 }]);
+    links.close();
+  });
+
+  it('a signal the connector rejects is contained: no unhandled rejection, the link carries on', async () => {
+    vi.useRealTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+    const { process } = globalThis as unknown as {
+      process: {
+        on(e: string, cb: (reason: unknown) => void): void;
+        off(e: string, cb: (reason: unknown) => void): void;
+      };
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const wire = handTransport();
+      const got: unknown[] = [];
+      let builds = 0;
+      const connector: PeerConnector = () => {
+        builds++;
+        const idle: DataChannelLike = {
+          send: () => undefined,
+          onMessage: () => () => undefined,
+          onOpen: () => () => undefined,
+          onClose: () => () => undefined,
+          close: () => undefined,
+        };
+        return {
+          channel: idle,
+          signal: (data) => {
+            got.push(data);
+            return (data as { bad?: boolean }).bad
+              ? Promise.reject(new Error('rejected candidate'))
+              : Promise.resolve();
+          },
+          close: () => undefined,
+        };
+      };
+      const links = TestBed.runInInjectionContext(() =>
+        peerLinks({
+          room: ROOM,
+          origin: 'me',
+          signaling: wire.factory,
+          connector,
+        }),
+      );
+      wire.deliver(welcome(['x']));
+      wire.deliver(signalFrom('x', { link: 'X1', bad: true }));
+      await new Promise((r) => setTimeout(r, 10));
+      wire.deliver(signalFrom('x', { link: 'X1', to: undefined, n: 2 }));
+      expect(unhandled).toEqual([]);
+      expect(warn).toHaveBeenCalled();
+      expect(got).toEqual([{ bad: true }, { n: 2 }]);
+      expect(builds).toBe(1);
+      expect(links.stalled()).toEqual([]);
+      links.close();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      warn.mockRestore();
+    }
+  });
+
+  /** Hand-fed links whose connector throws when `fails(remote, nth build of it)` says so. */
+  function throwingLinks(fails: (remote: string, nth: number) => boolean) {
+    const wire = handTransport();
+    const rec = recordingConnector();
+    const tries: { remote: string; at: number }[] = [];
+    const connector: PeerConnector = (o) => {
+      const nth = tries.filter((t) => t.remote === o.remote).length;
+      tries.push({ remote: o.remote, at: Date.now() });
+      if (fails(o.remote, nth)) throw new Error('bad ice url');
+      return rec.connector(o);
+    };
+    const links = TestBed.runInInjectionContext(() =>
+      peerLinks({
+        room: ROOM,
+        origin: 'me',
+        signaling: wire.factory,
+        connector,
+        random: half,
+      }),
+    );
+    const triesOf = (remote: string) =>
+      tries.filter((t) => t.remote === remote);
+    return { wire, rec, links, triesOf };
+  }
+  const half = () => 0.5;
+  const bounds = { minMs: 1000, maxMs: 30_000 };
+
+  it('a build that throws is a failure at once; the rest of the welcome is still fed', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { wire, rec, links, triesOf } = throwingLinks(
+      (remote, nth) => remote === 'x' && nth === 0,
+    );
+    wire.deliver(signalFrom('y', { link: 'Y1', n: 1 }));
+    expect(() => wire.deliver(welcome(['x', 'y']))).not.toThrow();
+    expect(rec.builds.map((b) => b.remote)).toEqual(['y']);
+    expect(rec.builds[0].signals).toEqual([{ n: 1 }]);
+    expect(warn).toHaveBeenCalled();
+    expect(links.stalled()).toEqual(['x']);
+    // y's open timeout and x's retry: one timer each
+    expect(vi.getTimerCount()).toBe(2);
+    const delay = retryDelay(0, bounds, half);
+    vi.advanceTimersByTime(delay - 1);
+    expect(triesOf('x')).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(triesOf('x')).toHaveLength(2);
+    expect(rec.builds.map((b) => b.remote)).toEqual(['y', 'x']);
+    links.close();
+    warn.mockRestore();
+  });
+
+  it('a connector that always throws is retried with the capped, growing backoff', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { wire, links, triesOf } = throwingLinks(() => true);
+    wire.deliver(welcome(['x']));
+    vi.advanceTimersByTime(200_000);
+    const at = triesOf('x').map((t) => t.at);
+    const gaps = at.slice(1).map((t, i) => t - at[i]);
+    expect(gaps.length).toBeGreaterThan(7);
+    expect(gaps).toEqual(gaps.map((_, i) => retryDelay(i, bounds, half)));
+    expect(Math.max(...gaps)).toBe(retryDelay(20, bounds, half));
+    expect(vi.getTimerCount()).toBe(1);
+    links.close();
+    warn.mockRestore();
+  });
+
+  it.each(['throw', 'open timeout'] as const)(
+    'a signal from an origin waiting after a %s builds now, addressed to its instance',
+    (cause) => {
+      const warn = vi
+        .spyOn(console, 'warn')
+        .mockImplementation(() => undefined);
+      const { wire, rec, links, triesOf } = throwingLinks(
+        (remote, nth) => cause === 'throw' && remote === 'x' && nth === 0,
+      );
+      wire.deliver(welcome(['x']));
+      if (cause === 'open timeout') vi.advanceTimersByTime(15_000);
+      expect(links.stalled()).toEqual(['x']);
+      const before = triesOf('x').length;
+      wire.deliver(signalFrom('x', { link: 'X1', n: 1 }));
+      expect(triesOf('x')).toHaveLength(before + 1);
+      expect(rec.builds.at(-1)?.signals).toEqual([{ n: 1 }]);
+      expect(vi.getTimerCount()).toBe(1);
+      links.close();
+      warn.mockRestore();
+    },
+  );
+
+  it('a link whose first build threw opens on a later build and starts its count again', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const w = room({ random: half });
+    let first = true;
+    const a = w.join('a', {
+      connector: (o) => {
+        if (first) {
+          first = false;
+          throw new Error('bad ice url');
+        }
+        return w.hub.connectorFor('a')(o);
+      },
+    });
+    const b = w.join('b');
+    // b's announce reaches a while a waits, so a builds again at once and the pair opens
+    expect(a.peers()).toEqual(['b']);
+    expect(b.peers()).toEqual(['a']);
+    expect(a.stalled()).toEqual([]);
+    const builds = w.hub.builds('a', 'b');
+    w.hub.fail('a', 'b', 'local');
+    vi.advanceTimersByTime(retryDelay(0, bounds, half) - 1);
+    expect(w.hub.builds('a', 'b')).toBe(builds);
+    vi.advanceTimersByTime(1);
+    expect(w.hub.builds('a', 'b')).toBe(builds + 1);
+    w.close();
+    warn.mockRestore();
+  });
+
+  it('a takeover rebuild that throws is a failure of that origin, not of the handler', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { wire, links, triesOf } = throwingLinks(
+      (remote, nth) => remote === 'x' && nth === 1,
+    );
+    wire.deliver(welcome(['x']));
+    wire.deliver(signalFrom('x', { link: 'X1' }));
+    expect(() =>
+      wire.deliver(signalFrom('x', { link: 'X2', n: 2 })),
+    ).not.toThrow();
+    expect(triesOf('x')).toHaveLength(2);
+    expect(links.stalled()).toEqual(['x']);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(retryDelay(0, bounds, half));
+    expect(triesOf('x')).toHaveLength(3);
+    links.close();
+    warn.mockRestore();
+  });
+
+  it('a rebuilt end announces itself and the other side rebuilds at once, addressed to it', () => {
+    const w = room({ random: prng(9).float });
+    w.join('a');
+    w.join('b');
+    const signals = (o: string) =>
+      (w.sent.get(o) ?? []).filter((m) => m.t === 'signal');
+    const before = { a: signals('a').length, b: signals('b').length };
+    w.hub.fail('a', 'b', 'both');
+    vi.advanceTimersToNextTimer();
+    expect([w.hub.builds('a', 'b'), w.hub.builds('b', 'a')]).toEqual([2, 2]);
+    const fresh = [
+      ...signals('a').slice(before.a),
+      ...signals('b').slice(before.b),
+    ].map((m) => (m as { data: { link: string; to?: string } }).data);
+    expect(fresh).toHaveLength(2);
+    const announce = fresh.find((d) => d.to === undefined);
+    const answer = fresh.find((d) => d.to !== undefined);
+    expect(answer?.to).toBe(announce?.link);
+    w.close();
+  });
+
+  it('a signal addressed to an instance this side no longer has builds nothing', () => {
+    const { wire, rec, links } = byHand();
+    wire.deliver(welcome(['x']));
+    vi.advanceTimersByTime(15_000);
+    expect(links.stalled()).toEqual(['x']);
+    expect(() =>
+      wire.deliver(signalFrom('x', { link: 'X1', to: 'gone.1', n: 1 })),
+    ).not.toThrow();
+    expect(rec.builds).toHaveLength(1);
+    expect(rec.builds[0].signals).toEqual([]);
+    links.close();
+  });
+
+  it('over a port that has no welcome yet, the links stay connecting and hold signals', () => {
+    const cbs = new Set<(msg: ServerMsg) => void>();
+    const rec = recordingConnector();
+    const links = TestBed.runInInjectionContext(() =>
+      peerLinks({
+        room: ROOM,
+        origin: 'me',
+        signaling: {
+          members: () => undefined,
+          send: () => undefined,
+          onMessage: (cb) => (cbs.add(cb), () => cbs.delete(cb)),
+        },
+        connector: rec.connector,
+      }),
+    );
+    const deliver = (msg: ServerMsg) => {
+      for (const cb of [...cbs]) cb(msg);
+    };
+    expect(links.status()).toBe('connecting');
+    deliver(signalFrom('x', { link: 'X1', n: 1 }));
+    expect(rec.builds).toEqual([]);
+    deliver(welcome(['x']));
+    expect(links.status()).toBe('live');
+    expect(rec.builds[0].signals).toEqual([{ n: 1 }]);
     links.close();
   });
 });

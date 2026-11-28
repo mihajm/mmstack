@@ -2,10 +2,13 @@
 
 > **Experimental.** The API may still change and this package is not yet battle-tested in production. Pin a version and expect some churn.
 
-Multiplayer for `@mmstack/primitives` signal stores. `meshSync(store, ...)` replicates a store
-across clients through a relay, and a synced store reads exactly like a local one: synchronous,
-no new nullability, no callbacks in your components. Connection state surfaces through a status
-signal and the transition scope, never as an exception from a read.
+Local-first sync for `@mmstack/primitives` signal stores. `meshSync(store, ...)` replicates a store
+across clients through a relay. Several writers can edit it at once and converge on the same state.
+Writes made offline are kept and rebased onto the room when the client reconnects. A synced store
+reads exactly like a local one: synchronous, no new nullability, no callbacks in your components.
+You never emit a change by hand: once per tick the client diffs the committed store and derives
+the ops from that diff, so app code only ever writes to the store. Connection state surfaces
+through a status signal and the transition scope, never as an exception from a read.
 
 ```bash
 npm install @mmstack/mesh @mmstack/mesh-protocol
@@ -14,6 +17,12 @@ npm install @mmstack/mesh @mmstack/mesh-protocol
 The relay is [`@mmstack/mesh-protocol`](https://www.npmjs.com/package/@mmstack/mesh-protocol),
 which has no dependencies and runs on Node, Bun, or a Durable Object. You bring your own socket
 and your own auth.
+
+For a meshed store, the `outbox` takes the place of `persist`. It saves each of your writes before
+it is sent, in a journal where storage decides between tabs, while `persist` stays the tool for a store that is
+only ever local. See [Offline and durable outbox](#offline-and-durable-outbox),
+[Assemble a base before connecting](#assemble-a-base-before-connecting) and
+[Multiple tabs](#multiple-tabs).
 
 ## meshSync
 
@@ -31,20 +40,22 @@ const mesh = meshSync(board, {
 ```
 
 Write to `board` like any store. Local changes emit to the relay, remote changes fold in, and
-both sides converge. `mesh.status()` is `'connecting' | 'live' | 'reconnecting' | 'ejected'`,
-and `mesh.peers()` is the current presence roster. When you provide `register: 'track'`, the
-store also participates in transition scopes, so a reconnect shows up as `pending` to a
+both sides converge. `mesh.status()` is
+`'connecting' | 'waiting' | 'live' | 'reconnecting' | 'ejected' | 'closed'`, and `mesh.peers()` is
+the current presence roster. `'waiting'` means another tab owns this key's saved outbox and this
+one is queued behind it; `'closed'` means the sync was closed or destroyed. When you provide
+`register: 'track'`, the store also participates in transition scopes, so a reconnect shows up as `pending` to a
 `<mm-suspense>` boundary without any wiring.
 
 Reconnection is automatic, with exponential backoff. On reconnect the client resumes from a
 delta when possible, and re-applies any writes made while offline on top of whatever the room
-moved to in the meantime. A relay restart is detected through a room instance nonce, so a stale
-sequence number never corrupts state.
+moved to in the meantime. Each hello names the room generation the client holds, and only a hello
+that names the current one is answered with a delta, so a sequence number from another generation
+never corrupts state.
 
-`mesh.origin()` is `null` until the session sends hello, then reflects the origin that hello
-used. It stays stable across socket reconnects and follows the current op engine when a session
-is rebuilt; an outbox restore publishes the new boot's origin, not the origins of replayed writes.
-The last announced origin remains available after close. `mesh.members()` lists other relay
+`mesh.origin()` is `null` until the outbox has loaded, then reflects this client's origin. With an
+`outbox` it is the saved outbox's origin, the same on every boot that reads it; without one, each
+boot has an origin of its own. The origin remains available after close. `mesh.members()` lists other relay
 origins, including peers that have never published presence. It is empty before welcome and
 while disconnected, and updates on welcomes, joins, and departures.
 
@@ -91,7 +102,9 @@ meshSync(board, {
 ```
 
 `preserve` turns a clash into a `Conflicted` value holding every side that clashed, not just two,
-so nothing is silently lost and a resolution is just a later write. See `@mmstack/primitives` for
+so nothing is silently lost and a resolution is just a later write. A side that deleted the value
+shows as a `Deleted` marker (test it with `isDeleted`), never as `undefined`, so a `Conflicted`
+value survives JSON and structured clone whenever its values do. See `@mmstack/primitives` for
 the full set of merge policies; they are the same ones the store uses for forks and tabs.
 
 The default is last-writer-wins on a leaf, which drops one side of a true clash on the same field.
@@ -156,35 +169,65 @@ by default, so a full reload loses any write the room never acknowledged. Pass `
 it:
 
 ```ts
-import * as idbKeyval from 'idb-keyval';
+import { del, get, update } from 'idb-keyval';
+import { journalStore } from '@mmstack/primitives';
 
 meshSync(board, {
   room: 'board-42',
   writer: currentUserId,
   transport,
-  outbox: { key: 'board-42', store: idbKeyval },
+  outbox: { key: 'board-42', store: journalStore({ get, update, del }) },
 });
 ```
 
-`store` is any `AsyncStore` (`get`, `set`, `del`), the same interface `persist` takes. On boot the
-client restores the saved queue and resends the unacknowledged writes when it reconnects, each under
-the origin it was recorded with. New writes go out under a fresh origin: every boot mints its own. Those offline edits then rebase onto whatever the room
-moved to while the tab was gone. The queue is saved on a 300ms debounce; set `debounceMs` to change
-it, or `0` to write on every change.
+`store` is a `JournalStore` from `@mmstack/primitives`. Build one over idb-keyval's own functions
+with `journalStore({ get, update, del })`, or see `JournalStore` there for a store of your own. The
+outbox is a journal: every write is saved before it is sent, and every answer the room gives about it is saved
+before it shows, at once, with no timer. A crash at any moment loses nothing that was sent. On boot
+the client restores the writes that are still pending and resends them, unchanged, after the next
+welcome. Those offline edits then rebase onto whatever the room moved to while the tab was gone.
 
-The saved queue is a single-writer slot, and a Web Lock on the key elects its writer. `crossTab` sets
-what a second tab on the same key does:
+If a tab ends while a save is still on its way, that save can land after the next tab has read
+the outbox. The new tab's next save is then refused, and its handle ends `ejected` with the reason
+`'moved'` (`health()` reads `storage` with the reason `'moved'`). IndexedDB runs a later read after
+an earlier write that has already started, so over idb-keyval this is not expected.
 
-- `'queue'` (default): the second tab waits, with `status()` reading `'waiting'`, until the first
-  tab closes, then takes over.
-- `'ephemeral'`: the second tab is live at once on its own origin. It never reads or writes the saved
-  queue, so its unacknowledged writes are lost if it closes before the room acknowledges them. When
-  the lock is free, it takes the lock and behaves like `'queue'`.
-- `'off'` skips the lock. Use it when you coordinate ownership yourself, for example a distinct key
-  per tab, or leader election over `tabSync`.
+The saved outbox also keeps this client's origin, so every boot that reads it continues as the same
+client: one origin per saved outbox, stable across reloads. Two keys are written, `<key>:log` and
+`<key>:snap`, and nothing is deleted from them. An outbox saved by an earlier version of this
+library under `key` itself is not read: it is deleted unread at each boot, when the store can
+delete, and the writes it held are not sent.
+
+Storage decides between tabs. When another tab has written the outbox in a handle's place, that
+handle ends `ejected` with the reason `'moved'`. A write it had not saved by then is not saved, and
+no other tab can send it: `acked()` reads `false` and `whenAcked()` rejects, and what to do with it
+is yours. A Web Lock on the key keeps live tabs from taking each other's place; it is not what keeps
+the outbox whole. `crossTab` sets what a tab that did not get the lock does:
+
+- `'queue'` (default): the tab waits, with `status()` reading `'waiting'`, until the tab that holds
+  the lock closes, then takes over. Store writes made while it waits are sent, as their net change,
+  when it takes over.
+- `'ephemeral'`: the tab is live at once, as a client of its own. It never reads or writes the saved
+  outbox, so its writes live in memory only and are lost if it ends before the room acknowledges
+  them. It stays ephemeral for its life, also after the other tab leaves. When the lock is free, it
+  takes the lock and behaves like `'queue'`.
+- `'off'` skips the lock. Every tab that opens the key continues the same saved client, and when two
+  tabs write it, one of them ends `ejected` with the reason `'moved'`. Keeping to one tab per key is
+  yours: for example a distinct key per tab, or leader election over `tabSync`. Without the lock, a
+  tab that has only read the outbox does not keep another tab's `clearOutbox()` from wiping what it
+  is about to send. In development mode it warns once.
 
 When the Web Locks API is unavailable, `'queue'` and `'ephemeral'` log a development warning and run
-without the lock, as the owner of the saved queue.
+without the lock, as `'off'` does: when two tabs use the key, one of them ends `ejected` with the
+reason `'moved'`.
+
+Within one page, a handle made in the turn another handle of the page over the same key was closed takes over from it (unless another tab asked for the lock first).
+A handle made while another handle of the page over the key is still open is treated as a second
+tab would be: `'queue'` waits for it, and `'ephemeral'` runs over memory for its life, so close the
+old handle first. A `'queue'` handle closed while it waits keeps its place in the browser's lock
+queue until its turn; then the lock is taken and given back at once. Until then a new handle of the
+page is treated as it would be while the other tab holds the lock. Two copies of this library in one
+page behave as two tabs.
 
 The outbox persists your unacknowledged writes, not a full snapshot. For a meshed store, use it in
 place of wrapping the store in `persist`. The two race on boot, and the outbox is the one that
@@ -192,11 +235,51 @@ rebases offline edits onto the room. `persist` stays the tool for a store that i
 cold offline boot shows the store's initial value plus your restored writes until a welcome arrives.
 If you also need to read the last room state while fully offline, assemble it as a base first, below.
 
-The outbox also records the room **generation** the tail was written in (the relay's `instance`
-nonce), this device's emission epoch floors and its clock high-water. A relay cuts a generation on
-a migration: every write from before the cut is refused, and on the first welcome after a reboot
-the client drops such a tail loudly through `onRefused` instead of resending it. A tail written
-before any welcome ever named a generation adopts the first one it meets.
+The outbox also records the room **generation** each write was made in (the room's lineage, the
+relay's `instance` nonce and the generation's index), this device's emission epoch floors and its
+clock high-water. A relay cuts a generation on a migration, a rollback or a compaction. A
+compaction cut carries the pending writes of the same lineage into the new generation, each checked
+against what the cut kept (a write that cites something the cut folded away is listed in
+`conflicts`). A migration or a rollback discards them, and so does a room that was
+created anew: such a write is not resent, and it is listed in `unstored` with the reason
+`'generation'`. A tail written before any welcome ever named a generation adopts the first one it
+meets.
+
+When you upgrade: a relay that comes back with a room that is not empty under a new lineage (a
+checkpoint from before this version, or a host that lost its generation record) holds no receipt
+for a write it had admitted before. Such a write is listed in `unstored` with the reason
+`'generation'`, and `whenAcked()` rejects with `refused: generation`, although its effect may be
+in the room.
+
+The saved outbox holds what you see in `conflicts` and `unstored` too, so both stay listed across
+reboots until you answer them. To drop everything, call `clearOutbox()`: it discards every write not
+yet in the room, every conflict and every `unstored` entry, and ends the session. From the call
+nothing more is sent or saved, `acked()` reads `false` and `whenAcked()` rejects with `'cleared'`;
+the handle keeps the outbox lock and its status until storage answers. Once storage holds the wipe,
+the session ends `closed` with the reason `'cleared'`, `onEject` is called with `'cleared'`, and the
+promise resolves. When the handle holds the saved outbox, the next boot then starts a new outbox as
+a new client. It rejects with `'moved'`
+when another tab wrote the outbox first, with `'storage'` when the outcome is not known, and with the
+reason of any ending that comes first (`'closed'` for `close()`). A crash before it resolves leaves
+the outbox as it was, and the next boot continues it and sends what is pending. Called before the
+boot has finished, it clears once the boot is done, or rejects with the boot's reason.
+
+A handle runs over memory when it was given no `outbox`, when it is an `'ephemeral'` tab beside
+another tab that holds the outbox, or when the saved outbox could not be read. Called while such a
+handle is live, `clearOutbox()` discards this handle's own writes, resolves, and ends the handle
+`closed` with `'cleared'`, calling `onEject('cleared')`. A saved outbox the handle never held is
+left exactly as it is, and the next boot that can read it sends what it holds. An outbox that
+could not be read is not removed by `clearOutbox()`: remove it from your own store, under the key
+you gave, when you want it gone.
+
+Called once the session has ended by itself (ejected, outdated, a storage ending), `clearOutbox()`
+takes the outbox lock if it is free (else it rejects with `'busy'`), reads the outbox again and
+wipes it only when no other tab has written it since this handle ended (else it rejects with
+`'moved'`). It rejects with `'unreadable'` when the outbox cannot be read again, and with
+`'storage'` when the store does not say whether the wipe was stored. It holds the lock until
+storage answers, and `close()` meanwhile rejects it with
+`'closed'`. After `close()`, and on a handle that never held the saved outbox, it rejects with
+`'closed'`. A second call while one runs joins it.
 
 ## Assemble a base before connecting
 
@@ -210,7 +293,7 @@ meshSync(graph, {
   room: 'graph-7',
   writer: currentUserId,
   transport,
-  outbox: { key: 'graph-7', store: idbKeyval },
+  outbox: { key: 'graph-7', store: journalStore({ get, update, del }) },
   whenReady: () => baseReady, // a promise that resolves once the base is filled
 });
 ```
@@ -227,10 +310,12 @@ Run `tabSync` and `meshSync` on the same store to share it across a user's tabs 
 carries it to the room. The outbox lock elects the leader, so only one tab holds the relay
 connection and the others share state over `tabSync`. A write in any tab reaches the room through the
 leader, and a room write reaches every tab through `tabSync`. When the leader tab closes, another
-tab acquires the lock and takes over on a fresh origin, restoring and resending the persisted tail.
+tab acquires the lock and takes over as the same client, under the saved outbox's origin, restoring
+and resending the pending writes.
 
 ```ts
-import { store, tabSync } from '@mmstack/primitives';
+import { del, get, update } from 'idb-keyval';
+import { journalStore, store, tabSync } from '@mmstack/primitives';
 import { meshSync, webSocketTransport } from '@mmstack/mesh';
 
 const board = store<Board>(initialBoard());
@@ -239,7 +324,8 @@ meshSync(board, {
   room: 'board-42',
   writer: currentUserId,
   transport: webSocketTransport('wss://sync.example.com'),
-  outbox: { key: 'board-42', store: idbKeyval }, // crossTab:'queue' elects one leader
+  // crossTab:'queue' elects one leader
+  outbox: { key: 'board-42', store: journalStore({ get, update, del }) },
 });
 ```
 
@@ -330,13 +416,22 @@ reads work as usual. `setAtPath` takes the dot paths a tool-calling model natura
 Reconnection, delta resume, and offline rebase behave exactly as in `meshSync`; the two are shells
 over one session implementation.
 
+The seat starts a moment after `agentSeat` returns. It keeps its writes in a journal held in
+memory (a seat has no `outbox`) and opens that journal before it connects. Writes made before the
+start are held and sent once it starts; until then `acked()` reads `false` and `whenAcked()` waits.
+Like `meshSync`, a seat lists the writes that will never land in `unstored`, and has a
+`clearOutbox()`. Its `onEject` is called once when the seat ends by itself, with the reason, and
+when a `clearOutbox()` ends it, with `'cleared'`; never for `close()`. Inside it the seat reads as
+ended: `status()` reads `'ejected'`, or `'closed'` after a clear.
+
 ### Review a branch
 
 An agent's write is a sample that can be wrong, so the safe default keeps it behind a person's
 approval. `seat.fork()` (and `mesh.fork()` in the browser) gives the agent an isolated branch of
 the synced store. Its writes stay on the fork, so nothing reaches the room until someone approves.
 `ops()` is the staged change as data, ready to render for review. `commit()` emits it to the room;
-`discard()` drops it.
+`discard()` drops it and re-observes the room, so a later commit from the same fork cites the room
+as it is at the discard.
 
 ```ts
 const proposal = seat.fork(); // the agent's isolated branch, off the room
@@ -357,8 +452,12 @@ directly. This is the fit when a write should be seen before it lands.
 ### Feed the model diffs, not the world
 
 Room state and the model loop meet at two calls. `stableSnapshot()` returns the document stamped
-with the relay sequence number it is provably the fold of, or `null` while one of the seat's own
-writes is still in flight. A non-null result is byte-stable for its seq: rebuilding the room at
+with the relay sequence number it is provably the fold of, or `null` before the first welcome,
+while one of the seat's own writes is still in flight, or after the room refuses one of its writes, until the fresh snapshot
+that follows has landed. It returns a value again once that window closes. It stays `null` for
+good only after the session ends with writes still unacknowledged, after the local policy check
+rejects one of the seat's writes, or after `close()`. A non-null result is byte-stable for its
+seq: rebuilding the room at
 that seq yields exactly this document, which is what makes it safe to put in a provider prompt
 cache. `changes` then delivers everything after that seq in order, so a prompt becomes a cached
 prefix plus an append-only suffix, and each turn sends only what happened since.
@@ -426,7 +525,9 @@ agentSeat(initialBoard(), {
   transport,
   ctx: { kind: 'agent', claims: { scope: 'pricing' } },
   policy: pricingScopeOnly,
-  onEject: (reason) => log.warn('agent ejected', reason),
+  onEject: (reason) => {
+    if (reason !== 'cleared') log.warn('agent ejected', reason);
+  },
 });
 ```
 
@@ -441,15 +542,38 @@ reject reason into one value you can render:
 
 ```ts
 const mesh = meshSync(store, { room, writer, transport });
-// mesh.health() -> { status, reason?, lastSyncedAt? }
+// mesh.health() -> { status, reason?, lastSyncedAt?, storing }
 ```
 
-`status` is one of `live`, `offline`, `outdated`, `ejected`, or `degraded`. The useful distinction
+`status` is one of `live`, `waiting`, `offline`, `outdated`, `ejected`, `degraded`, or `storage`. `waiting` is
+a tab queued behind the one that owns the saved outbox, as in `status()`. The useful distinction
 is `outdated` versus `ejected`. A versioned reject (the client's `proto`, `policyVersion`, or
 `schemaVersion` is behind the room) reports `outdated` with the reason, so you can show an update or
 reload prompt instead of a dead connection. A policy tripwire reports `ejected`. `degraded` is the
 slot for local problems such as a full storage quota or a dead worker; those are your own signals to
 fold in, since `meshSync` only owns the connection side.
+
+`storage` is the one local problem `meshSync` reports itself: the outbox can no longer save this
+handle's writes. The session has ended and nothing more is sent; `status()` reads `'ejected'` and
+`onEject` is called with the reason. The reason says why: `'moved'` (another tab wrote the outbox
+in this handle's place), `'exhausted'` (the outbox ran out of sequence numbers) or `'storage'`
+(a save failed, or the outcome of a write is not known: it is reported neither as saved nor as
+lost). A first read of the outbox that fails does not end the handle: see `outboxUnreadable`.
+Three optional fields report what was set aside:
+
+- `droppedOfflineWrites`: saved writes this build cannot send (another writer, protocol or policy
+  version, malformed, or refused by the room policy). They are never sent; each is listed in
+  `unstored` with the reason `'incompatible'`.
+- `outboxUnreadable`: the saved outbox could not be read, because it is in a format this build
+  cannot read or because the store failed the read. It is left as it is, and this boot's writes
+  are kept in memory only, under an origin of their own, until the handle closes. The handle runs
+  live over memory, and `health` does not turn `storage` for this.
+- `droppedInvalidEnvelopes`: received envelopes dropped as malformed.
+
+`storing` counts the groups of this handle's writes that are in storage's hands and not yet saved.
+Nothing times out: a store call that never answers keeps the handle live and holding the outbox
+lock, with `storing` above zero, until the handle closes. If you want a limit, set a timer of your
+own and close the handle when it fires.
 
 ## Knowing a write landed
 
@@ -457,25 +581,83 @@ fold in, since `meshSync` only owns the connection side.
 and a live socket with an unacknowledged tail answers no. Two members do:
 
 ```ts
-mesh.acked(); // signal: every local write is acknowledged
-await mesh.whenAcked(); // resolves when the tail empties
+mesh.acked(); // signal: nothing the engine has taken up is pending, unsaved, or held as a conflict
+await mesh.whenAcked(); // resolves once nothing written is outstanding, a write made this turn included
 ```
+
+`acked` follows the sync engine, which takes a store write up a moment later, at its next tick.
+Read in the same turn as a write, it still gives the earlier answer. `whenAcked()` counts a write
+made in this turn, and from that call `acked()` counts it too. To ask whether everything is saved,
+including what you just wrote, call `whenAcked()`.
 
 `whenAcked()` resolves immediately when nothing is outstanding and rejects with the terminal reason
 if the session is ejected or closed while writes remain — those never reached the room, so every
 later call rejects the same way and `acked()` stays `false`. Await it before publishing anything
 that has to contain every edit; against a relay whose adapter confirms durability before echoing,
-acknowledged also means stored. `agentSeat` exposes the same pair as plain functions.
+acknowledged also means stored. `agentSeat` exposes the same pair as plain functions, and its
+`acked()` counts a write made in the same turn as the call.
+
+Before the outbox has loaded, `acked()` reads `false` and `whenAcked()` waits for the load, since
+what is pending is not known yet. `whenAcked()` also rejects with `'storage'`, `'moved'` or
+`'exhausted'` once the outbox can no longer save, with `'cleared'` after `clearOutbox()`, and with `'schema'` when this client's data shape
+is older than the room's. After a storage failure or `clearOutbox()`, `acked()` reads `false`.
+
+The same holds for writes made at the edges of a session. A write made after an eject is never
+sent, so it turns `acked()` to `false` and `whenAcked()` rejects with the terminal reason. A write
+the local policy check rejects never reaches the room either, and reads the same way. A write
+made before the first welcome is not acknowledged until the relay sequences it or it is reported
+lost. A write made while the boot waits for the outbox lock or reads the saved outbox is held and
+sent when the tab boots, as its net change (an edit undone during the wait is not sent and leaves
+`acked()` true), with each `sync.override` made in the wait sent in order as its own authority
+write; closing before the boot drops it, and `whenAcked()` rejects with `closed`. Writes made
+inside `whenReady` are the local base and do not count. After `close()` the handle is frozen: the
+sync engine is destroyed, and a later write to the store is not synced. `acked()` and
+`whenAcked()` keep the answer they had at the close, and a later write does not change it. The
+same holds for a seat.
+
+`close()` lets the outbox lock go at once. A write made in the turn of the close is handed to
+storage first, but only when nothing of the handle is in storage's hands: no earlier write still
+being saved, and not the record the handle saves as it goes live. A write queued behind anything
+still out is not saved. Either way nobody is told it is stored: `acked()` reads `false` and
+`whenAcked()` rejects with `'closed'`. To know that every write is saved, wait for `whenAcked()`,
+or for `acked()` to read `true`, before you close. A save in storage's hands at the close may still
+land later, and the outbox stays whole either way: when it lands after the next tab has read the
+outbox, that tab's next save is refused and it ends `ejected` with the reason `'moved'`.
 
 The relay answers every write it neither echoes nor ejects, so the tail is always classified one
 round trip after a welcome. A resend of a write the room already holds comes back as `duplicate`,
-which is the acknowledgement. A refusal — `generation` (written before a cut), `schema` (an older
-data shape), `order` (a version this origin never had admitted, which only a second tab on one
-origin can produce) — means the write is not in the room and never will be: the client hands the
-envelope to `onRefused` (its values are inside, so you can offer to write them again), rehydrates
-from a fresh snapshot so the store shows the room, and rejects any pending `whenAcked()` with
-`refused: <reason>`. `health().refusedWrites` counts them. "Every write was classified" and
-"every write was stored" are different questions; `whenAcked()` answers the second.
+which is the acknowledgement. A `generation` drop is not a refusal: the write was stamped with a
+generation the relay has closed, it stays pending, and it is judged again in the generation the
+client lands in. A refusal (`schema`, an older data shape; `order`, a version this origin never had
+admitted, which only a second tab on one origin can produce; `compacting`, refused by a host while
+this client was declared ready for a cut) means the write as sent is not in the room and never will
+be. Once that answer is saved, the client lists the write in `unstored`, rehydrates from a fresh
+snapshot so the store shows the room, and rejects the `whenAcked()` calls pending then with
+`refused: <reason>`. Its effect stays in the store until that snapshot lands, so if the room turns
+out empty first, the seed that creates it can carry that effect into the room after all (a write
+refused `compacting` then leaves `unstored` once the seed is admitted). "Every write was classified"
+and "every write was stored" are different questions; `whenAcked()` answers the second for the
+writes still in the tail. A refused write leaves the tail, so a later call no longer waits for it:
+watch `unstored` for those.
+
+```ts
+for (const w of mesh.unstored()) {
+  offerToWriteAgain(w.env, w.reason); // the envelope holds the values that were written
+  w.dismiss(); // removes the entry; it stays listed across reboots until this is saved
+}
+```
+
+Each entry of `unstored` holds the envelope as it was written, its `reason` (`'generation'`,
+`'schema'`, `'order'`, `'compacting'`, or `'incompatible'` for a saved write this build cannot send)
+and `dismiss()`. The list is in the order the writes were made, and it is empty before the outbox
+has loaded.
+
+A write the relay turns into a conflict (`citation` or `epoch-bump`, listed in `conflicts`) is
+outstanding until you discard it or write it again. While one is held, `acked()` is `false` and
+`whenAcked()` rejects at once with `conflict: <cause>`; `reauthor()` hands that over to the new
+write, which is acknowledged like any other. `discard()` answers the conflict; it does not edit the
+store. If the room then turns out empty, the seed that creates it is the store as it stands, and it
+may hold that write's effect.
 
 ## Schema versions
 
@@ -509,6 +691,30 @@ A transport is a small interface (`send`, `onMessage`, `onClose`, `close`), so w
 one is a few lines. `onClose` reports the close `code` and `reason` (a 1009 means the relay
 closed because a frame was too big), and `meshSync`'s `onDisconnect` option surfaces them
 when a reconnect is scheduled.
+
+The client also closes a connection itself, with code 1000 and one of three reasons: `'timeout'` (a
+hello went unanswered), `'displaced'` (a later connection of this client took its place) or
+`'counter'` (the connection used up its request ids). The `handshake` option sets how long a hello
+may wait: `timeoutMs` (default 15 000), doubled for every hello in a row that went unanswered, up
+to `maxTimeoutMs` (default 120 000). An answered hello starts the count again, and an unanswered
+one counts as a failed attempt for the reconnect backoff. A relay that never answers a hello within
+`maxTimeoutMs` leaves the client resetting the connection at that pace for as long as it lasts:
+nothing is lost, and nothing gets through. `agentSeat` takes the same option.
+
+A transport factory or a `send` that throws is reported and loses the connection, with code 1006
+and the reason `'transport'` or `'send'` (through `onDisconnect`). A callback of yours that throws
+(`onEject`, `onDisconnect`, a `direct` or signaling listener) is reported through `reportError`,
+else `console.error`, and changes nothing else.
+
+```ts
+meshSync(store, {
+  room,
+  writer,
+  transport,
+  handshake: { timeoutMs: 10_000, maxTimeoutMs: 60_000 },
+  onDisconnect: (code, reason) => log.info('mesh disconnected', code, reason),
+});
+```
 
 ## Peer to peer
 

@@ -135,7 +135,12 @@ export type OpLog<T extends object> = {
 };
 
 function generateOrigin(): string {
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  const c = globalThis.crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  if (c?.getRandomValues)
+    return Array.from(c.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
   // the time prefix keeps it non-empty even when Math.random() returns 0
   return Date.now().toString(36) + Math.random().toString(36).substring(2);
 }

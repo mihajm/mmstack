@@ -226,4 +226,32 @@ describe('peerLinks signaling across takeover boundaries', () => {
       h.close();
     }
   });
+
+  it.each([
+    ['null', null],
+    ['a string', 'str'],
+    ['a number', 7],
+  ])(
+    'delivers %s connector payload unchanged, without a rebuild',
+    (_, payload) => {
+      const h = signalingHarness();
+      try {
+        const a = h.node('a');
+        const b = h.node('b');
+        h.settle();
+        const fromA = a.current();
+        const atB = b.current();
+        expect(() => {
+          fromA.sendSignal(payload);
+          h.settle();
+        }).not.toThrow();
+        expect(atB.receive).toHaveBeenLastCalledWith(payload);
+        expect(b.current()).toBe(atB);
+        expect(b.connections).toHaveLength(1);
+        expect(a.connections).toHaveLength(1);
+      } finally {
+        h.close();
+      }
+    },
+  );
 });

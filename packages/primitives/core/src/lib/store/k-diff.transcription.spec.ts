@@ -27,15 +27,15 @@ import { structEq as prodStructEq } from './predicates';
 import { store } from './store';
 import { storeHistory } from './store-history';
 
-// K-diff IMPL: transcription gate. Every function in the "verifier-owned references" block below is
-// RE-DECLARED verbatim from `k-diff.model.spec.ts` (the verifier's model, 77 tests after the astra r3
+// K-diff IMPL: transcription gate. Every function in the "reference" block below is
+// RE-DECLARED verbatim from `k-diff.model.spec.ts` (the verifier's model, 77 tests after the r3
 // amendments: SameValueZero identities, `Array.from` positional iteration; that file is not edited
 // here, and a non-spec helper module would ship fast-check into the library build). Each
 // `[PROVEN→impl] X ≡ XRef` property calls the production function and its reference on the SAME
 // generated inputs, compared under the verifier's `structEq`; pins replicate the model's `[PIN …]`s
 // whose subject is production behaviour. Coalescing has NO reference copy here, by design: the
 // model's `coalesceRef` is single-path (a scalar witness), while production entries are root pairs
-// (charter §16.1); coalescing coverage is the production pins (D1, D2, overlap 1/2, remote
+// (see P7); coalescing coverage is the production pins (D1, D2, overlap 1/2, remote
 // elsewhere, the N4 pins) plus the local-only property in the P7 block.
 // Source lines of each copied block are given in its banner (model line numbers at P1g).
 
@@ -45,7 +45,7 @@ type Rec = Record<string, unknown>;
 const NUM_RUNS = 300;
 
 // ---------------------------------------------------------------------------------------------
-// Verifier-owned primitives
+// Reference primitives
 // ---------------------------------------------------------------------------------------------
 
 const isPlainRec = (v: unknown): v is Rec => {
@@ -56,7 +56,7 @@ const isPlainRec = (v: unknown): v is Rec => {
 const isList = (v: unknown): v is unknown[] => Array.isArray(v);
 
 /**
- * Structural equality, the §14.6 domain: primitives by `Object.is`; plain arrays by length + index
+ * Structural equality over the register's domain: primitives by `Object.is`; plain arrays by length + index
  * (holes ≡ `undefined`); plain records by own enumerable keys, presence-aware; everything else
  * (Date, Map, Set, class instances, functions, typed arrays) by reference only.
  */
@@ -86,7 +86,7 @@ const same = (a: Slot, b: Slot): boolean =>
   a === ABSENT || b === ABSENT ? a === b : structEq(a, b);
 
 /**
- * Three-way merge by VALUE (§3 K4′: "records key-wise, leaves mine-wins"; arrays atomic): a side
+ * Three-way merge by VALUE (K4′: "records key-wise, leaves mine-wins"; arrays atomic): a side
  * structurally equal to the ancestor is unchanged and yields to the other; both changed ⇒ plain
  * records merge key by key (presence included), anything else ⇒ mine. Pure in values: no
  * reference shortcut, so an author holding shared references and a peer holding wire copies agree.
@@ -204,16 +204,16 @@ function unitDiff(prev: unknown, next: unknown): StoreOp[] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// K4′ reference: the positional three-way fold, WHEN SAFE (§3 K4′ verbatim). `guards` exist for
+// K4′ reference: the positional three-way fold, WHEN SAFE (K4′ verbatim). `guards` exist for
 // the NEUTERS only (the default is the law).
 // ---------------------------------------------------------------------------------------------
 
 type PositionalGuards = {
   readonly moved?: boolean;
-  /** apply the moved guard to `mine` too (default). `false` = the undo merge (F8 ruling B′): `mine`
+  /** apply the moved guard to `mine` too (default). `false` = the undo merge (F8, B′): `mine`
    * is my own inverse, whose forward write may itself have been a reorder; only OTHERS' moves count. */
   readonly movedMine?: boolean;
-  /** The §14.11 LAW (default false only so the pre-refinement guard stays constructible): fire only if the value LEFT its source slot (`side[j] ≠ anc[j]`),
+  /** The LAW (default false only so the pre-refinement guard stays constructible): fire only if the value LEFT its source slot (`side[j] ≠ anc[j]`),
    * so a copy or a duplicate-edit no longer reads as a move; every pure move still does. */
   readonly vanished?: boolean;
   readonly equalLength?: boolean;
@@ -270,15 +270,15 @@ function positionalWith(guards: PositionalGuards = {}) {
   };
 }
 
-/** The guard configuration the model runs under: the "vanished" form, the LAW since §14.11 ruling 1. */
+/** The guard configuration the model runs under: the "vanished" form, the LAW. */
 const POSITIONAL_GUARDS: PositionalGuards = { vanished: true };
 const positionalRef = positionalWith(POSITIONAL_GUARDS);
-/** The selective-undo merge (F8, ruling B′): `undoRef(N, P, C)` — anc = my forward `next`, mine = my
+/** The selective-undo merge (F8, B′): `undoRef(N, P, C)` — anc = my forward `next`, mine = my
  * inverse's target `P`, theirs = the current value. Equal length required; OTHERS moved since `N` ⇒
  * lww (my inverse whole); else per slot, both changed ⇒ `merge3Ref`. */
 const undoRef = positionalWith({ movedMine: false, vanished: true });
 // ---------------------------------------------------------------------------------------------
-// Generators (verifier-owned): element records with ids from a small alphabet (duplicates and
+// Generators: element records with ids from a small alphabet (duplicates and
 // re-use happen), optional nested record and nested scalar array; scalar arrays; copy-on-write
 // edits over a base.
 // ---------------------------------------------------------------------------------------------
@@ -457,8 +457,8 @@ const writerEditsArb = (kinds?: readonly EditKind[]) =>
 // K5 reference: `keyedArray(identity)` from its documented semantics (`op-sync.ts:305–315` doc
 // text: items matched by key, fields merge three-way against the ancestor item, additions on either
 // side survive, an item removed on one side and unedited on the other stays removed, order follows
-// mine with theirs-only items appended) PLUS K5 duplicate correspondence by VALUE (charter §3 K5 +
-// §11, P1b ruling): ONE pairing rule per side — (1) occurrences structurally equal to an ancestor
+// mine with theirs-only items appended) PLUS K5 duplicate correspondence by VALUE (K5 +
+// P1b): ONE pairing rule per side — (1) occurrences structurally equal to an ancestor
 // occurrence pair with it, in order; (2) the leftovers pair IN ORDER up to the smaller count (the
 // immutable-update convention, at any counts); (3) the surplus ancestor occurrences are removed, the
 // surplus new ones are additions; mine↔theirs through the shared ancestor occurrence; (4) additions
@@ -476,7 +476,7 @@ type Pairing = 'value' | 'reference'; // 'reference' is the K5 NEUTER only
  * it with theirs' additions in the ancestor seat). Returns, per side occurrence (index into `side`),
  * the ancestor occurrence index it pairs with, or -1 (added).
  */
-/** Identity equality = the `Map`/`Set` key equality (SameValueZero): `NaN` is one identity (astra r3 A3). */
+/** Identity equality = the `Map`/`Set` key equality (SameValueZero): `NaN` is one identity (A3). */
 const sameValueZero = (a: unknown, b: unknown): boolean =>
   a === b || (a !== a && b !== b);
 
@@ -805,7 +805,7 @@ function runArrays(
 }
 
 /**
- * The winner-first reduce the register documents (`mergeFold`), over verifier-owned merges: the live
+ * The winner-first reduce the register documents (`mergeFold`), over the reference merges: the live
  * siblings in the total order, each merged against ITS OWN `prev` (the base unless it observed).
  */
 function expectedReduce(
@@ -1140,7 +1140,7 @@ describe('P2a — production ≡ reference (structEq, merge3, positional)', () =
     });
   });
 
-  it('[PIN K7 unchanged side] astra F3: merge3([1],[1],[2]) = [2] on fresh references', () => {
+  it('[PIN K7 unchanged side] F3: merge3([1],[1],[2]) = [2] on fresh references', () => {
     expect(merge3([1], [1], [2])).toEqual([2]);
   });
 
@@ -1344,7 +1344,7 @@ describe('P2a — the register with NO policy folds array siblings positionally 
   });
 });
 
-// N1 (charter §14.2): admission + hydration parity at the sync's entry points.
+// N1: admission + hydration parity at the sync's entry points.
 const manualDriver = () => ({ destroy: () => undefined });
 const syncOf = (
   root: Rec,
@@ -1538,7 +1538,7 @@ describe('P2 — opSync emits units by default (K3); policyStrategy diffs units'
     ).toEqual({ arr: [1, 0] });
   });
 
-  it('[PIN scoped fork commit] (§14.7) the fork previews [1,0]; its commit (citing the fork-time frontier) folds with the remote [0,2] to [1,2] on both peers — preview and committed value differ by design', () => {
+  it('[PIN scoped fork commit] the fork previews [1,0]; its commit (citing the fork-time frontier) folds with the remote [0,2] to [1,2] on both peers — preview and committed value differ by design', () => {
     TestBed.runInInjectionContext(() => {
       type S = { arr: number[] };
       const sa = store<S>({ arr: [0, 0] });
@@ -1694,7 +1694,7 @@ describe('P2b — undoMerge ≡ undoRef; storeHistory undoes selectively', () =>
     );
   });
 
-  it("[PIN F8 selective undo] astra's [0,0] / A [1,0] / B [0,2] ⇒ C [1,2]; undoing A ⇒ [0,2] on both peers", () => {
+  it('[PIN F8 selective undo] [0,0] / A [1,0] / B [0,2] ⇒ C [1,2]; undoing A ⇒ [0,2] on both peers', () => {
     const r = undoRig([0, 0]);
     r.mine([1, 0]);
     r.theirs([0, 2]);
@@ -1714,7 +1714,7 @@ describe('P2b — undoMerge ≡ undoRef; storeHistory undoes selectively', () =>
     expect(r.a()).toEqual([5, 2]);
   });
 
-  it('[PIN F8 others moved] (OPEN-K-10) others reordered since my write ⇒ my inverse whole: P [5,6], N [1,6], C [6,1] ⇒ [5,6]', () => {
+  it('[PIN F8 others moved] others reordered since my write ⇒ my inverse whole: P [5,6], N [1,6], C [6,1] ⇒ [5,6]', () => {
     const r = undoRig([5, 6]);
     r.mine([1, 6]);
     r.theirs([6, 1], true);
@@ -1733,7 +1733,7 @@ describe('P2b — undoMerge ≡ undoRef; storeHistory undoes selectively', () =>
     expect(r.a()).toEqual([{ id: 'a', t: 'A', n: 5 }]);
   });
 
-  it('[PIN F8 own-reorder attachment] (accepted loss, OPEN-K-10; witnesses `movedMine: false`) P [a0,b0], my reorder [b0,a0], another writer edits b ⇒ C [b1,a0]; undo ⇒ [a1,b0]', () => {
+  it('[PIN F8 own-reorder attachment] (accepted loss; witnesses `movedMine: false`) P [a0,b0], my reorder [b0,a0], another writer edits b ⇒ C [b1,a0]; undo ⇒ [a1,b0]', () => {
     const a0 = { id: 'a', v: 0 };
     const b0 = { id: 'b', v: 0 };
     const r = undoRig([a0, b0]);
@@ -1795,7 +1795,7 @@ describe('P2b — the undo dispatch, inverse adds/deletes, redo, coalescing law 
     expect(k.a()).toEqual([a0, { id: 'b', v: 1 }]);
   });
 
-  it('[PIN undo add/delete] (§14.11.2) undoing my add removes the key only while it still holds what I added (an edit by others wins); undoing my delete always restores', () => {
+  it('[PIN undo add/delete] undoing my add removes the key only while it still holds what I added (an edit by others wins); undoing my delete always restores', () => {
     const rig = (root: Rec) => {
       const sa = signal<Rec>(root);
       const sb = signal<Rec>(root);
@@ -1852,7 +1852,7 @@ describe('P2b — the undo dispatch, inverse adds/deletes, redo, coalescing law 
     expect(r.b()).toEqual([1, 2]);
   });
 
-  it('[PIN N4 astra] [0,0] →(local) [1,0] →(remote) [1,2] →(local) [3,2] inside the coalescing window: the remote write closes the run (two entries); undo ⇒ [1,2], then [0,2]', () => {
+  it('[PIN N4] [0,0] →(local) [1,0] →(remote) [1,2] →(local) [3,2] inside the coalescing window: the remote write closes the run (two entries); undo ⇒ [1,2], then [0,2]', () => {
     let t = 0;
     const r = undoRig([0, 0], { coalesce: { ms: 1000 }, now: () => t });
     r.mine([1, 0]);
@@ -2017,7 +2017,7 @@ describe('P3 — keyedArray ≡ keyedArrayRef (K5)', () => {
     expect(expectConverged(r2)).toEqual([{ id: 'b', t: 'B', n: 0 }, fresh]);
   });
 
-  it("[PIN K5-wire] (the model's FINDING, now fixed) the winner reorders, the loser edits a nested array over a JSON wire ⇒ the edit survives on every replica", () => {
+  it("[PIN K5-wire] (the model's finding, now fixed) the winner reorders, the loser edits a nested array over a JSON wire ⇒ the edit survives on every replica", () => {
     const base = [
       { id: 'a', t: 'A', tags: [1] },
       { id: 'b', t: 'B' },
@@ -2038,11 +2038,11 @@ describe('P3 — keyedArray ≡ keyedArrayRef (K5)', () => {
 });
 
 // =============================================================================================
-// IMPL P6 — astra r3: one equality everywhere (G1/G2), per-path net coalescing (D1/D2), keyed
+// IMPL P6 — one equality everywhere (G1/G2), per-path net coalescing (D1/D2), keyed
 // pairs with no ancestor (A1), the opaque boundary (A2), holes, SameValueZero identities (A3)
 // =============================================================================================
 
-describe('P6 — one equality in the register and in rebaseOps (astra r3 G1/G2)', () => {
+describe('P6 — one equality in the register and in rebaseOps (G1/G2)', () => {
   const d = (p: number, next: unknown): OpEnvelope =>
     envelope(p === 1 ? 'A' : 'B', p, [
       { kind: 'set', path: ['d'], next, cites: [], epoch: 0 },
@@ -2132,7 +2132,7 @@ function recordRig(
   };
 }
 
-describe('P6 — a coalesced entry is the per-path NET change, with presence (astra r3 D1/D2)', () => {
+describe('P6 — a coalesced entry is the per-path NET change, with presence (D1/D2)', () => {
   const window = () => {
     let t = 0;
     return { coalesce: { ms: 1000, samePath: false }, now: () => t++ };
@@ -2167,7 +2167,7 @@ describe('P6 — a coalesced entry is the per-path NET change, with presence (as
   });
 });
 
-describe('P6 — keyed pairs with no ancestor, SameValueZero identities, holes (astra r3 A1/A3, law amendment 1)', () => {
+describe('P6 — keyed pairs with no ancestor, SameValueZero identities, holes (A1/A3, law amendment 1)', () => {
   /** Item bodies across the domain: undefined, null, scalars, nested arrays, records. */
   const bodyArb = fc.oneof(
     fc.constant(undefined),
@@ -2222,7 +2222,7 @@ describe('P6 — keyed pairs with no ancestor, SameValueZero identities, holes (
   });
 });
 
-describe('P6 — opaque values are atomic leaves (astra r3 A2)', () => {
+describe('P6 — opaque values are atomic leaves (A2)', () => {
   it('[PIN A2 equality] two separately allocated opaque({x:0}) are not structEq; one instance is', () => {
     const o = opaque({ x: 0 });
     expect(prodStructEq(opaque({ x: 0 }), opaque({ x: 0 }))).toBe(false);
@@ -2263,11 +2263,11 @@ describe('P6 — opaque values are atomic leaves (astra r3 A2)', () => {
 });
 
 // =============================================================================================
-// IMPL P7 — astra r4: a history entry is a pair of roots (overlap), presence-aware rebaseOps,
+// IMPL P7 — a history entry is a pair of roots (overlap), presence-aware rebaseOps,
 // and the cheap items of the manual list
 // =============================================================================================
 
-describe('P7 — a history entry is the pair of roots before and after the run (charter §16.1)', () => {
+describe('P7 — a history entry is the pair of roots before and after the run', () => {
   const window = () => {
     let t = 0;
     return { coalesce: { ms: 1000, samePath: false }, now: () => t++ };
@@ -2386,7 +2386,7 @@ describe('P7 — a history entry is the pair of roots before and after the run (
   });
 });
 
-describe('P7 — rebaseOps tells a present `undefined` from an absent key (charter §16.2)', () => {
+describe('P7 — rebaseOps tells a present `undefined` from an absent key', () => {
   it('[PIN G2 present undefined] pending a: 0→1 over remote a: 0→undefined with `preserve` at a ⇒ preserve(0, 1, undefined), and the rebased op carries an OWN prev: undefined', () => {
     const out = rebaseOps(
       { a: 1 },
@@ -2396,7 +2396,11 @@ describe('P7 — rebaseOps tells a present `undefined` from an absent key (chart
     );
     const a = (out.root as Rec)['a'];
     expect(isConflicted(a)).toBe(true);
-    expect(a).toMatchObject({ mine: 1, theirs: undefined, ancestor: 0 });
+    expect(a).toMatchObject({
+      mine: 1,
+      theirs: { '~mmstackDeleted': true },
+      ancestor: 0,
+    });
     const op = out.pending[0][0];
     expect(Object.hasOwn(op, 'prev')).toBe(true);
     expect((op as { prev?: unknown }).prev).toBeUndefined();
@@ -2410,7 +2414,7 @@ describe('P7 — rebaseOps tells a present `undefined` from an absent key (chart
   });
 });
 
-describe('P7 — manual-list items pinned (charter §16.4)', () => {
+describe('P7 — manual-list items pinned', () => {
   it('[PIN N1 hydrate deleted parent + pending] registers: root {a:{x:0}, k:1}, a concurrent delete of `a` (HLC 20) and edit of a.x (HLC 10): the edit is suppressed under the deleted parent; the pending write lands on top', () => {
     const conv = createConvergingApply();
     conv.ingest(
@@ -2501,7 +2505,7 @@ describe('P7 — manual-list items pinned (charter §16.4)', () => {
 });
 
 // =============================================================================================
-// IMPL P8 — astra r5: a batch carries the root it produced, out of band (charter §17.1)
+// IMPL P8 — a batch carries the root it produced, out of band
 // =============================================================================================
 
 /**
@@ -2543,7 +2547,7 @@ function defaultDriverRig(
   });
 }
 
-describe('P8 — history records the root a change produced, not the store at delivery (astra r5 P1)', () => {
+describe('P8 — history records the root a change produced, not the store at delivery (P1)', () => {
   it("[PIN deferred delivery] default driver, initial A write unflushed: A writes [1,0], B's [0,2] is received (A's envelope is deferred), store [1,2]; undo ⇒ {arr:[0,2]}, redo ⇒ [1,2]; B equal after delivery", () => {
     const r = defaultDriverRig({ arr: [0, 0] });
     r.sa.set({ arr: [1, 0] }); // not flushed
@@ -2601,7 +2605,7 @@ describe('P8 — history records the root a change produced, not the store at de
 });
 
 // =============================================================================================
-// IMPL P9 — astra r6: the outbox drains in place, never from a spliced copy (charter §18.1)
+// IMPL P9 — the outbox drains in place, never from a spliced copy
 // =============================================================================================
 
 /**
@@ -2626,7 +2630,7 @@ const sets = (env: OpEnvelope): string[] =>
     o.kind === 'set' ? [`${o.path.join('.')}=${String(o.next)}`] : [],
   );
 
-describe('P9 — the outbox drains in place (astra r6 P2)', () => {
+describe('P9 — the outbox drains in place (P2)', () => {
   it('[PIN nested flush undo] history subscribes first; a one-shot subscriber undoes on E1: the nested flush delivers E2 first, so undo takes back E2 (x 1), and a second undo takes back E1 (x 0)', () => {
     const r = twoDeferred();
     const off = r.a.subscribe(() => {

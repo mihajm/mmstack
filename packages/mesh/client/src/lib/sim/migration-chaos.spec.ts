@@ -2,8 +2,8 @@ import { runMigrationSimulation } from './chaos-harness';
 import { converged } from './invariants';
 
 describe('scenario: migration during partition', () => {
-  it('every v1 client ends "outdated" — the healed one too — and none adopt the v2 shape', () => {
-    const res = runMigrationSimulation({
+  it('every v1 client ends "outdated" — the healed one too — and none adopt the v2 shape', async () => {
+    const res = await runMigrationSimulation({
       seed: 1,
       v1Peers: 3,
       v2Peers: 2,
@@ -30,9 +30,9 @@ describe('scenario: migration during partition', () => {
     expect(res.v2Roots[0].labels.y).toBe('v2-write');
   });
 
-  it('holds across several seeds', () => {
+  it('holds across several seeds', async () => {
     for (let seed = 0; seed < 10; seed++) {
-      const res = runMigrationSimulation({
+      const res = await runMigrationSimulation({
         seed,
         v1Peers: 3,
         v2Peers: 2,

@@ -38,6 +38,29 @@ import { DocSection } from '../../../layout/doc-section';
           key whose tombstone has settled is dropped from the retained state, so
           a late joiner never resurrects it.
         </p>
+        <p>
+          The first two need the hello to name the room generation the client
+          holds; any other hello gets a snapshot. Each hello carries a request
+          id that the answering welcome echoes, and a later hello of the same
+          origin on another connection takes the seat: the earlier connection is
+          rejected <code>'displaced'</code>. Every welcome also carries the
+          room's <code>lineage</code>, the generation's <code>index</code> and
+          <code>replayBase</code>, and whether the room is <code>empty</code>.
+        </p>
+      </docs-section>
+
+      <docs-section title="Creating a room" id="seed">
+        <p>
+          A room is empty until the first envelope is admitted in its lineage. A
+          client that finds it empty seeds it with one envelope marked
+          <code>seed: true</code>: a single root <code>set</code> that cites
+          nothing, at epoch 0. The relay admits one seed per lineage. When two
+          clients race to create a room, the second seed is refused with a
+          <code>drop</code> whose reason is <code>'seeded'</code>, and its
+          sender stays in the room and takes the document from a snapshot. A
+          policy that must know whether a write is the room's first reads
+          <code>info.empty</code>, not <code>seq === 0</code>.
+        </p>
       </docs-section>
 
       <docs-section title="Trust" id="trust">
@@ -70,16 +93,25 @@ import { DocSection } from '../../../layout/doc-section';
           Rooms live in memory, and the relay exposes a seam rather than a
           storage engine. <code>onCommit</code> fires after every envelope is
           sequenced and retained, with the envelope and the room's current
-          <code
-            >{{ '{' }} seq, instance, registers, wm, schemaVersion
-            {{ '}' }}</code
-          >. The envelope is the persistence record: append it to a journal and
-          checkpoint the register state as often as you like.
+          <code>RoomState</code>, whose <code>checkpoint()</code> returns the
+          register state. The envelope is the persistence record: append it to a
+          journal and checkpoint the register state as often as you like.
           <code>relay.hydrate</code> restores a persisted room before clients
-          join and refuses once the room has state or members. Restoring the
-          persisted <code>instance</code> lets returning clients keep their
-          sequence watermark and catch up with a delta answer; omitting it falls
-          back to a full snapshot, which is always safe.
+          join and refuses once the room has state or members.
+        </p>
+        <p>
+          <strong>What a host must store and restore.</strong> Store
+          <code>state.generation</code> whole and <code>state.empty</code> with
+          every checkpoint, and hand both back to <code>hydrate</code>. A
+          checkpoint without a valid generation record restores as a new
+          lineage, and a client that joins a new lineage discards every write it
+          had not seen acknowledged. A host that stores only the sequence, the
+          registers and the watermarks throws away every client's pending writes
+          at every restart. Restoring the record also keeps the room's
+          <code>instance</code>, so returning clients catch up with a delta
+          answer. A room saved at protocol 5 has no lineage in its record, so it
+          restores as a new lineage once and hands a restore row to
+          <code>onRow</code>: store it like any other row.
         </p>
         <docs-code [code]="persistence" lang="ts" />
       </docs-section>
@@ -119,7 +151,9 @@ const policy = pathPrefixAcl([
   protected readonly persistence = `const relay = createRelay({
   onCommit: (room, env, state) => {
     journal.append(room, env); // your DB, KV, or DO storage
-    if (state.seq % 100 === 0) checkpoints.put(room, state);
+    if (state.seq % 100 === 0) {
+      checkpoints.put(room, { ...state, registers: state.checkpoint() }); // generation and empty included
+    }
   },
 });
 
@@ -127,7 +161,7 @@ const policy = pathPrefixAcl([
 const saved = await checkpoints.get(roomName);
 if (saved) {
   relay.hydrate(roomName, {
-    ...saved, // seq, instance, registers, wm, schemaVersion
+    ...saved, // seq, registers, wm, ranges, settled, schemaVersion, generation, empty
     journal: await journal.tail(roomName, saved.seq),
   });
 }`;

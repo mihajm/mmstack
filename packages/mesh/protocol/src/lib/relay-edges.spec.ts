@@ -18,6 +18,9 @@ import {
   type WelcomeMsg,
 } from './wire';
 
+let rids = 0;
+const nextRid = (): number => ++rids;
+
 type Peer = ReturnType<typeof peer>;
 
 function peer(
@@ -68,6 +71,7 @@ function peer(
         schemaVersion?: number;
         policyVersion?: number;
         proto?: number;
+        instance?: string;
       } = {},
     ) =>
       conn.receive({
@@ -76,6 +80,7 @@ function peer(
         origin,
         proto: MESH_PROTO_VERSION,
         policyVersion: 0,
+        rid: nextRid(),
         ...over,
       }),
     env: (ops: SyncOp[], over: Partial<OpEnvelope> = {}): OpEnvelope => {
@@ -611,7 +616,7 @@ describe('relay.cut: answers, seeds and the record', () => {
     expect(Object.keys(state().generation.firstStamps)).toEqual(['b']);
     expect(state().refused).toEqual({});
     const late = peer(relay, 'a', { writer: 'wa' });
-    late.hello({ seq: cutSeq });
+    late.hello({ seq: cutSeq, instance: relay.room('r')?.instance });
     expect(late.of('welcome')[0]).toMatchObject({ mode: 'delta' });
   });
 
@@ -851,6 +856,8 @@ const seqEnv = (
 const generation = (instance: string, seq: number) =>
   ({
     instance,
+    lineage: 'L',
+    replayBase: 1,
     seq,
     index: 1,
     reason: 'migration',
@@ -866,13 +873,19 @@ describe('relay.hydrate: what a checkpoint restores', () => {
     const relay = createRelay();
     expect(relay.hydrate('r', { seq: 3 })).toBe(true);
     expect(relay.hydrate('r', { seq: 5 })).toBe(false);
-    expect(relay.room('r')?.seq).toBe(3);
+    // the first checkpoint carried no generation record: its restore row took seq 4
+    expect(relay.room('r')?.seq).toBe(4);
   });
 
   it('a legacy zero high-water mark opens no range', () => {
     let state: RoomState | undefined;
     const relay = createRelay({ onCommit: (_r, _e, s) => void (state = s) });
-    relay.hydrate('r', { seq: 2, wm: { o: 0, a: 2 }, registers: rootSeed() });
+    relay.hydrate('r', {
+      seq: 2,
+      wm: { o: 0, a: 2 },
+      registers: rootSeed(),
+      generation: generation('g0', 0),
+    });
     const a = peer(relay, 'a');
     a.hello({ seq: 2 });
     a.env([set(['k'], 1)], { origin: 'a', writer: 'wa', version: 3 });
@@ -885,6 +898,7 @@ describe('relay.hydrate: what a checkpoint restores', () => {
     relay.hydrate('r', {
       seq: 1,
       registers: rootSeed(),
+      generation: generation('g0', 0),
       everMax: { z: { p: 9, l: 0 } },
     });
     const a = peer(relay, 'a');
@@ -916,7 +930,7 @@ describe('relay.hydrate: what a checkpoint restores', () => {
     ).not.toThrow();
     expect(relay.room('r')?.journal).toBe(3);
     const b = peer(relay, 'b');
-    b.hello({ seq: 4 });
+    b.hello({ seq: 4, instance: 'g1' });
     const w = b.of('welcome')[0] as unknown as {
       mode: string;
       envs: { seq: number }[];

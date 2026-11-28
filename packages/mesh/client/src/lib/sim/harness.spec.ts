@@ -9,8 +9,8 @@ import {
 import { runSimulation } from './harness';
 
 describe('mesh simulation harness — baseline convergence (no faults)', () => {
-  it('3 peers, concurrent writes over many rounds: all converge; journal audits', () => {
-    const res = runSimulation({
+  it('3 peers, concurrent writes over many rounds: all converge; journal audits', async () => {
+    const res = await runSimulation({
       seed: 1,
       peers: 3,
       rounds: 20,
@@ -26,8 +26,8 @@ describe('mesh simulation harness — baseline convergence (no faults)', () => {
     const r = relayRetainsJournal(undefined, res.journal, res.relayRegisters);
     expect(r.ok, r.message).toBe(true);
     expect(
-      seqDense(res.journal, res.seq).ok,
-      seqDense(res.journal, res.seq).message,
+      seqDense(res.journal, res.seq, res.rows).ok,
+      seqDense(res.journal, res.seq, res.rows).message,
     ).toBe(true);
     expect(
       versionsMonotone(res.journal).ok,
@@ -40,13 +40,18 @@ describe('mesh simulation harness — baseline convergence (no faults)', () => {
     ).toBe(true);
   });
 
-  it('property mode: convergence + audit + watermark monotonicity across 100 seeds', () => {
+  it('property mode: convergence + audit + watermark monotonicity across 100 seeds', async () => {
     for (let seed = 0; seed < 100; seed++) {
-      const res = runSimulation({ seed, peers: 3, rounds: 8, opsPerRound: 2 });
+      const res = await runSimulation({
+        seed,
+        peers: 3,
+        rounds: 8,
+        opsPerRound: 2,
+      });
       const c = converged(res.roots);
       const j = journalFoldMatchesClients(undefined, res.journal, res.roots);
       const r = relayRetainsJournal(undefined, res.journal, res.relayRegisters);
-      const d = seqDense(res.journal, res.seq);
+      const d = seqDense(res.journal, res.seq, res.rows);
       const m = versionsMonotone(res.journal); // invariant 4
       const o = commitOrdered(res.journal); // onCommit seq-ordered (no re-entrant flush)
       // seed printed in the message for exact repro
@@ -59,8 +64,8 @@ describe('mesh simulation harness — baseline convergence (no faults)', () => {
     }
   });
 
-  it('scales to more peers', () => {
-    const res = runSimulation({
+  it('scales to more peers', async () => {
+    const res = await runSimulation({
       seed: 42,
       peers: 6,
       rounds: 10,
@@ -71,10 +76,10 @@ describe('mesh simulation harness — baseline convergence (no faults)', () => {
     expect(j.ok, j.message).toBe(true);
   });
 
-  it('is reproducible: the same seed produces the identical run (roots, journal, origins)', () => {
+  it('is reproducible: the same seed produces the identical run (roots, journal, origins)', async () => {
     const cfg = { seed: 77, peers: 3, rounds: 12, opsPerRound: 3 } as const;
-    const a = runSimulation(cfg);
-    const b = runSimulation(cfg);
+    const a = await runSimulation(cfg);
+    const b = await runSimulation(cfg);
     expect(a.roots).toEqual(b.roots);
     expect(a.relayRegisters).toEqual(b.relayRegisters);
     // full journal equality (incl. origins/hlc) proves the RNG + clock are fully controlled; the
@@ -86,8 +91,13 @@ describe('mesh simulation harness — baseline convergence (no faults)', () => {
     expect(sansInstance(a.journal)).toEqual(sansInstance(b.journal));
   });
 
-  it('actually mutates state (the sim is not a no-op)', () => {
-    const res = runSimulation({ seed: 5, peers: 2, rounds: 6, opsPerRound: 2 });
+  it('actually mutates state (the sim is not a no-op)', async () => {
+    const res = await runSimulation({
+      seed: 5,
+      peers: 2,
+      rounds: 6,
+      opsPerRound: 2,
+    });
     expect(res.roots[0]).not.toEqual({
       counters: { a: 0, b: 0, c: 0 },
       labels: { x: '', y: '' },

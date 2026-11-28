@@ -8,6 +8,7 @@ import { store } from '@mmstack/primitives/core';
 import { meshSync, type MeshSyncOptions } from './mesh-sync';
 import { directTransport, type MeshTransportFactory } from './transport';
 import { installFakeLocks } from './testing/fake-locks';
+import { kvJournalStore } from './testing/journal-kv';
 
 const peer = (
   transport: MeshTransportFactory,
@@ -50,22 +51,60 @@ function wire() {
   return {
     transport,
     sent,
-    receive: (msg: ServerMsg) => receive(msg),
+    // a welcome the test hands over answers the last hello, as the relay's would
+    receive: (msg: ServerMsg) =>
+      receive(
+        msg.t === 'welcome' && msg.rid === undefined
+          ? { ...msg, rid: lastRid(sent) }
+          : msg,
+      ),
     disconnect: () => disconnect(1000, ''),
   };
 }
 
-const welcome = (members: string[]): ServerMsg => ({
-  t: 'welcome',
-  room: 'm',
-  instance: 'i',
-  mode: 'delta',
-  seq: 0,
-  envs: [],
-  peers: [],
-  members,
-  schemaVersion: 0,
-});
+const lastRid = (sent: ClientMsg[]): number | undefined =>
+  sent.flatMap((m) => (m.t === 'hello' ? [m.rid] : [])).at(-1);
+
+const welcome = (members: string[]): ServerMsg =>
+  ({
+    t: 'welcome',
+    room: 'm',
+    instance: 'i',
+    lineage: 'L',
+    index: 0,
+    replayBase: 0,
+    empty: false,
+    mode: 'snapshot',
+    seq: 1,
+    peers: [],
+    members,
+    schemaVersion: 0,
+    registers: [
+      {
+        path: [],
+        siblings: [
+          {
+            kind: 'set',
+            value: { title: 'initial' },
+            writer: 'seed',
+            origin: 'seed',
+            hlc: { p: 1, l: 0 },
+            epoch: 0,
+          },
+        ],
+        water: {},
+      },
+    ],
+    wm: {},
+    reason: 'genesis',
+    policy: 'replay',
+    extent: {},
+    preCutMax: {},
+    firstStamps: {},
+    receipts: {},
+    ranges: {},
+    settled: {},
+  }) as unknown as ServerMsg;
 
 describe('meshSync identity and membership', () => {
   it('keeps origin null until hello and publishes the origin actually sent', async () => {
@@ -111,6 +150,7 @@ describe('meshSync identity and membership', () => {
     try {
       const socket = wire();
       const mesh = peer(socket.transport);
+      await settle();
       const origin = mesh.origin();
       socket.receive(welcome(['a', 'b']));
       socket.receive({ t: 'member', room: 'm', origin: 'a' });
@@ -129,21 +169,23 @@ describe('meshSync identity and membership', () => {
     }
   });
 
-  it('publishes the new boot origin after an outbox handoff, never the persisted origin', async () => {
+  it("publishes the outbox's origin after a handoff: the next tab continues it, never the old slot's", async () => {
     const locks = installFakeLocks();
     try {
-      let saved: unknown = { origin: 'old', version: 0, envs: [] };
+      const saved = new Map<string, unknown>([
+        ['members', { origin: 'old', version: 0, envs: [] }],
+      ]);
       const outbox = {
         key: 'members',
-        store: {
-          get: () => saved,
-          set: (_key: string, value: unknown) => {
-            saved = value;
+        store: kvJournalStore({
+          get: (key: string) => saved.get(key),
+          set: (key: string, value: unknown) => {
+            saved.set(key, value);
           },
-          del: () => {
-            saved = undefined;
+          del: (key: string) => {
+            saved.delete(key);
           },
-        },
+        }),
       };
       const relay = createRelay();
       const connect = directTransport(relay, { writer: 'w' });
@@ -151,15 +193,19 @@ describe('meshSync identity and membership', () => {
       expect(a.origin()).toBeNull();
       await settle();
       expect(a.origin()).not.toBe('old');
-      const b = peer(connect, { outbox });
+      const b = locks.as(locks.tab(), () => peer(connect, { outbox }));
       await settle();
       expect(b.origin()).toBeNull();
       expect(b.members()).toEqual([]);
       a.close();
       await settle();
+      // the manager frees the lock a task later; the next tab boots after that
+      await new Promise<void>((r) => setTimeout(r, 0));
+      await settle();
       expect(b.origin()).toEqual(expect.any(String));
-      expect(b.origin()).not.toBe(a.origin());
-      expect((saved as { origin: string }).origin).toBe(b.origin());
+      expect(b.origin()).toBe(a.origin());
+      expect(b.origin()).not.toBe('old');
+      expect(saved.has('members')).toBe(false);
       b.close();
     } finally {
       locks.restore();
@@ -177,6 +223,7 @@ describe('meshSync shared signaling', () => {
       const mesh = peer(() =>
         (++connections === 1 ? first : second).transport(),
       );
+      await settle();
       first.receive(welcome(['a']));
       const offer: ServerMsg = {
         t: 'signal',
@@ -238,6 +285,7 @@ describe('meshSync shared signaling', () => {
     try {
       const socket = wire();
       const mesh = peer(socket.transport);
+      await settle();
       socket.receive(welcome(['a', 'b']));
       socket.receive({ t: 'member', room: 'm', origin: 'a', gone: true });
       const seen: ServerMsg[] = [];
@@ -255,9 +303,10 @@ describe('meshSync shared signaling', () => {
     }
   });
 
-  it('buffers bounded early offers, drops departed peers and rejects cross-room traffic', () => {
+  it('buffers bounded early offers, drops departed peers and rejects cross-room traffic', async () => {
     const socket = wire();
     const mesh = peer(socket.transport);
+    await settle();
     socket.receive(welcome(['a', 'b']));
     socket.receive({ t: 'signal', room: 'other', from: 'a', data: 'foreign' });
     socket.receive({ t: 'signal', room: 'm', from: 'a', data: 'departed' });
@@ -281,9 +330,10 @@ describe('meshSync shared signaling', () => {
     mesh.close();
   });
 
-  it('clears early offers when a fresh welcome replaces membership', () => {
+  it('clears early offers when a fresh welcome replaces membership', async () => {
     const socket = wire();
     const mesh = peer(socket.transport);
+    await settle();
     socket.receive(welcome(['a']));
     socket.receive({ t: 'signal', room: 'm', from: 'a', data: 'stale offer' });
     socket.receive(welcome(['b']));

@@ -17,14 +17,15 @@ import { DocSection } from '../../../layout/doc-section';
         <p>
           <code>mesh.status()</code> is
           <code
-            >'connecting' | 'waiting' | 'live' | 'reconnecting' |
-            'ejected'</code
+            >'connecting' | 'waiting' | 'live' | 'reconnecting' | 'ejected' |
+            'closed'</code
           >. Reconnection is automatic with exponential backoff. On reconnect
           the client resumes from a delta when it can, and re-applies any writes
-          made while offline on top of whatever the room moved to. A relay
-          restart is detected through a room epoch, so a stale sequence number
-          never corrupts state. With <code>register: 'track'</code> the store
-          also joins the nearest
+          made while offline on top of whatever the room moved to. Each hello
+          names the room generation the client holds, and only a hello that
+          names the current one gets a delta, so a sequence number from another
+          generation never corrupts state. With
+          <code>register: 'track'</code> the store also joins the nearest
           <a mmLink="/docs/primitives/transitions">transition scope</a>, so a
           reconnect shows up as <code>pending</code> to a boundary.
         </p>
@@ -38,8 +39,11 @@ import { DocSection } from '../../../layout/doc-section';
           <a mmLink="/docs/primitives/sync">merge policy</a> per path for
           anything else: reconcile a list by item identity with
           <code>keyedArray</code>, or keep both sides of a clash as data with
-          <code>preserve</code>. A custom merge can also wrap another CRDT such
-          as Yjs for rich text. The package README has the pattern.
+          <code>preserve</code>. In a preserved conflict, a side that deleted
+          the value is a <code>Deleted</code> marker, which
+          <code>isDeleted</code> tells apart, never <code>undefined</code>. A
+          custom merge can also wrap another CRDT such as Yjs for rich text. The
+          package README has the pattern.
         </p>
         <docs-code [code]="policies" lang="ts" />
       </docs-section>
@@ -48,24 +52,33 @@ import { DocSection } from '../../../layout/doc-section';
         <p>
           Writes made while disconnected are held locally and sent on reconnect.
           That queue lives in memory by default, so a reload loses any write the
-          room never acknowledged. Pass <code>outbox</code> to persist it to any
-          <code>AsyncStore</code>, the same interface
-          <code>persist</code> takes. On boot the client restores the queue and
-          resends the unacknowledged writes, each under the origin it was
-          recorded with. New writes go out under a fresh origin, since every
-          boot mints its own. The restored writes then rebase onto whatever the
-          room moved to.
+          room never acknowledged. Pass <code>outbox</code> to persist it to a
+          <code>JournalStore</code>, which <code>journalStore</code> from
+          <code>&#64;mmstack/primitives</code> builds over idb-keyval's own
+          functions. The outbox is a journal: every write is saved before it is
+          sent, and every answer about it is saved before it shows, at once,
+          with no timer. On boot the client restores the writes that are still
+          pending and resends them unchanged. They then rebase onto whatever the
+          room moved to. The saved outbox also keeps this client's origin, so
+          every boot that reads it continues as the same client. An outbox saved
+          by an earlier version of the library is deleted unread, and the writes
+          it held are not sent.
         </p>
         <p>
-          The saved queue is a single-writer slot, and a Web Lock on the key
-          elects its writer. <code>crossTab</code> sets what a second tab on the
-          same key does. <code>'queue'</code> (the default) waits with
+          Storage decides between tabs: when another tab has written the outbox
+          in a handle's place, that handle ends <code>ejected</code> with the
+          reason <code>'moved'</code>, and a write it had not saved by then is
+          not saved. A Web Lock on the key keeps live tabs from taking each
+          other's place. <code>crossTab</code> sets what a tab that did not get
+          the lock does. <code>'queue'</code> (the default) waits with
           <code>status()</code> reading <code>'waiting'</code> until the first
           tab closes, then takes over. <code>'ephemeral'</code> goes live at
-          once on its own origin and never touches the saved queue, so its
+          once on its own origin and never touches the saved outbox, so its
           unacknowledged writes are lost if it closes before the room
-          acknowledges them. <code>'off'</code> skips the lock so you can
-          coordinate ownership yourself.
+          acknowledges them. <code>'off'</code> skips the lock: every tab that
+          opens the key continues the same saved client, and when two tabs write
+          it, one of them ends <code>'moved'</code>, so making sure only one tab
+          uses it at a time is yours.
         </p>
         <p>
           The outbox persists your unacknowledged writes, not a full snapshot.
@@ -74,6 +87,38 @@ import { DocSection } from '../../../layout/doc-section';
           that rebases offline edits onto the room.
         </p>
         <docs-code [code]="outbox" lang="ts" />
+      </docs-section>
+
+      <docs-section title="Knowing a write landed" id="acked">
+        <p>
+          <code>status</code> describes the connection.
+          <code>mesh.acked()</code> answers whether what you wrote is the
+          room's: nothing pending, nothing still being saved, no conflict held.
+          It follows the sync engine, which takes a store write up at its next
+          tick, so read in the same turn as a write it still gives the earlier
+          answer. <code>whenAcked()</code> counts a write made in this turn and
+          resolves once nothing is outstanding, so await it before publishing
+          anything that must contain every edit. Before the outbox has loaded it
+          waits for the load. It rejects with the reason when the session ends
+          with writes outstanding, with <code>'storage'</code>,
+          <code>'moved'</code> or <code>'exhausted'</code> once the outbox can
+          no longer save, and with <code>'cleared'</code> after
+          <code>clearOutbox()</code>.
+        </p>
+        <p>
+          A write the room will never hold (refused by the relay, discarded with
+          a room generation, or saved by a build that can no longer send it) is
+          listed in <code>mesh.unstored()</code> with its envelope, its reason
+          and <code>dismiss()</code>. The list is saved with the outbox, so an
+          entry stays until you dismiss it. <code>clearOutbox()</code> discards
+          every write not yet in the room, every conflict and every
+          <code>unstored</code> entry, and ends the session; its promise
+          resolves once the store holds the wipe. On a handle that runs over
+          memory (no outbox, an <code>'ephemeral'</code> tab beside the tab that
+          holds the outbox, or an outbox that could not be read) it resolves
+          without touching a saved outbox the handle never held.
+        </p>
+        <docs-code [code]="acked" lang="ts" />
       </docs-section>
 
       <docs-section title="Assemble a base before connecting" id="whenReady">
@@ -99,10 +144,11 @@ import { DocSection } from '../../../layout/doc-section';
           others share state over <code>tabSync</code>. A write in any tab
           reaches the room through the leader, and a room write reaches every
           tab through <code>tabSync</code>. When the leader closes, another tab
-          takes over, resends the persisted writes and continues under its own
-          origin. Each layer is a separate reader on the store's op stream, so a
-          follower's <code>meshSync</code> stays idle until it holds the lock
-          and never opens a second connection.
+          takes over, resends the pending writes and continues as the same
+          client, under the saved outbox's origin. Each layer is a separate
+          reader on the store's op stream, so a follower's
+          <code>meshSync</code> stays idle until it holds the lock and never
+          opens a second connection.
         </p>
         <docs-code [code]="tabs" lang="ts" />
       </docs-section>
@@ -196,7 +242,7 @@ export class MeshClient {
   register: 'track', // a reconnect surfaces as pending to a <mm-suspense> boundary
 });
 
-mesh.status(); // 'connecting' | 'waiting' | 'live' | 'reconnecting' | 'ejected'`;
+mesh.status(); // 'connecting' | 'waiting' | 'live' | 'reconnecting' | 'ejected' | 'closed'`;
 
   protected readonly policies = `import { keyedArray, preserve } from '@mmstack/primitives';
 
@@ -208,20 +254,29 @@ meshSync(board, {
   ],
 });`;
 
-  protected readonly outbox = `import * as idbKeyval from 'idb-keyval';
+  protected readonly outbox = `import { del, get, update } from 'idb-keyval';
+import { journalStore } from '@mmstack/primitives';
 
 meshSync(board, {
   room, writer, transport,
-  outbox: { key: 'board-42', store: idbKeyval }, // survives a reload
+  outbox: { key: 'board-42', store: journalStore({ get, update, del }) }, // survives a reload
 });`;
+
+  protected readonly acked = `await mesh.whenAcked(); // every edit is the room's, and saved
+
+for (const w of mesh.unstored()) {
+  offerToWriteAgain(w.env, w.reason); // the envelope holds the values
+  w.dismiss();
+}`;
 
   protected readonly whenReady = `meshSync(graph, {
   room, writer, transport,
-  outbox: { key: 'graph-7', store: idbKeyval },
+  outbox: { key: 'graph-7', store: journalStore({ get, update, del }) },
   whenReady: () => baseReady, // resolves once the base is filled
 });`;
 
-  protected readonly tabs = `import { store, tabSync } from '@mmstack/primitives';
+  protected readonly tabs = `import { del, get, update } from 'idb-keyval';
+import { journalStore, store, tabSync } from '@mmstack/primitives';
 import { meshSync, webSocketTransport } from '@mmstack/mesh';
 
 const board = store<Board>(initialBoard());
@@ -230,7 +285,7 @@ meshSync(board, {
   room: 'board-42',
   writer: currentUserId,
   transport: webSocketTransport('wss://sync.example.com'),
-  outbox: { key: 'board-42', store: idbKeyval }, // one tab leads the connection
+  outbox: { key: 'board-42', store: journalStore({ get, update, del }) }, // one tab leads the connection
 });`;
 
   protected readonly presence = `mesh.setPresence({ cursor: [x, y], section: 'pricing' });

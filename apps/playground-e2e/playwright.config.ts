@@ -6,8 +6,8 @@ import { defineConfig, devices } from '@playwright/test';
 const baseURL = process.env['BASE_URL'] || 'http://localhost:4300';
 const port = new URL(baseURL).port || '80';
 
-// Real @mmstack/mesh-protocol relay over `ws`, for the WebRTC signaling and agent-as-peer
-// e2e. Built first because the workspace package resolves via tsconfig paths, not Node.
+// Real @mmstack/mesh-protocol relay over `ws`, for the worker + mesh e2e.
+// Built first because the workspace package resolves via tsconfig paths, not Node.
 const relayPort = process.env['RELAY_PORT'] || '4301';
 
 /**
@@ -42,28 +42,13 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: {
-        ...devices['Desktop Chrome'],
-        // Expose real loopback ICE candidates: headless Chromium can't resolve the mDNS
-        // `.local` names it uses to hide local IPs, which makes loopback WebRTC flaky.
-        launchOptions: {
-          args: [
-            '--disable-features=WebRtcHideLocalIpsWithMdns',
-            '--force-webrtc-ip-handling-policy=default',
-          ],
-        },
-      },
+      use: { ...devices['Desktop Chrome'] },
     },
     {
-      // Safari coverage for the interaction engines. The WebRTC/mesh suites
-      // (loopback ICE needs the Chromium launch flags) stay Chromium-only.
+      // Safari coverage for the interaction engines. The worker + mesh suite stays Chromium-only.
       name: 'webkit',
       use: { ...devices['Desktop Safari'] },
-      testIgnore: [
-        '**/webrtc.spec.ts',
-        '**/mesh-agent.spec.ts',
-        '**/worker-mesh.spec.ts',
-      ],
+      testIgnore: ['**/worker-mesh.spec.ts'],
     },
   ],
 });

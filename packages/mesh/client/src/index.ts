@@ -19,6 +19,8 @@ export {
   type SeatSync,
   type SyncHealth,
   type SyncHealthStatus,
+  type UnstoredReason,
+  type UnstoredWrite,
 } from './lib/mesh-sync';
 export {
   directTransport,

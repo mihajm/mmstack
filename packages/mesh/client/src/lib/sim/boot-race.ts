@@ -4,7 +4,7 @@ import { persist, type AsyncStore } from '@mmstack/primitives/core';
 import { meshSync } from '../mesh-sync';
 import { directTransport } from '../transport';
 import { prng } from './prng';
-import { BASE_TIME, installRng, simStore, type SimDoc } from './model';
+import { BASE_TIME, installRng, settle, simStore, type SimDoc } from './model';
 
 const DOC_KEY = 'sim-doc';
 
@@ -42,7 +42,7 @@ export type BootRaceResult = {
 };
 
 /**
- * The boot-race capstone (op-substrate-unification "Client-wiring finding"): a rebooting peer
+ * The boot-race capstone: a rebooting peer
  * attaches BOTH `persist(disk)` and `meshSync(relay)` to one store, with disk holding stale offline
  * edits and the relay holding the room's live (diverged) state. `persist`'s boot-window guard
  * ("explicit write wins over stale disk") turns the outcome into an unarbitrated race decided by
@@ -69,10 +69,10 @@ export async function runBootRace(opt: {
       });
       return { s, mesh };
     });
-    TestBed.tick();
+    await settle(); // the room peer's journal loads and it creates the room
     room.s.labels.x.set('from-room');
     room.s.counters.a.set(7);
-    TestBed.tick();
+    await settle(); // its writes are stored, then sent and admitted
     const roomState = structuredClone(room.s());
 
     // disk holds a STALE snapshot from an offline session (never reached the relay)

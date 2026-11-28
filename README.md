@@ -9,7 +9,7 @@ An ecosystem of reactive, type-safe libraries to supercharge your Angular Signal
 
 ## Vision
 
-Hey, thanks for checking out @mmstack! :) We're building an ecosystem of libraries focused on highly reactive, type-safe, and performant tools, diving deep into areas where standard Angular patterns sometimes leave us wanting more, especially when chasing truly fine-grained reactivity and predictable state. Think advanced async/resource management [@mmstack/resource](https://www.npmjs.com/package/@mmstack/resource), deep signal stores & concurrency primitives [@mmstack/primitives](https://www.npmjs.com/package/@mmstack/primitives), route-level transitions & preloading [@mmstack/router-core](https://www.npmjs.com/package/@mmstack/router-core), off-thread state [@mmstack/worker](https://www.npmjs.com/package/@mmstack/worker), multiplayer sync [@mmstack/mesh](https://www.npmjs.com/package/@mmstack/mesh) & more. If that piques your fancy, give some of them a try, & you'll be sure to love 'em.
+Hey, thanks for checking out @mmstack! :) We're building an ecosystem of libraries focused on highly reactive, type-safe, and performant tools, diving deep into areas where standard Angular patterns sometimes leave us wanting more, especially when chasing truly fine-grained reactivity and predictable state. Think advanced async/resource management [@mmstack/resource](https://www.npmjs.com/package/@mmstack/resource), deep signal stores & concurrency primitives [@mmstack/primitives](https://www.npmjs.com/package/@mmstack/primitives), route-level transitions & preloading [@mmstack/router-core](https://www.npmjs.com/package/@mmstack/router-core), off-thread state [@mmstack/worker](https://www.npmjs.com/package/@mmstack/worker), local-first sync for signal stores [@mmstack/mesh](https://www.npmjs.com/package/@mmstack/mesh) & more. If that piques your fancy, give some of them a try, & you'll be sure to love 'em.
 
 ## Key packages
 
@@ -24,7 +24,7 @@ Hey, thanks for checking out @mmstack! :) We're building an ecosystem of librari
 - **[`@mmstack/di`](./packages/di/README.md):** Dependency injection utilities like `injectable`, `injectAsync` & `provideLazy`.
 - **[`@mmstack/worker`](./packages/worker/README.md)** (experimental)**:** Off-thread state & compute. A worker owns state, the UI reads a live replica.
 - **[`@mmstack/telemetry-core`](./packages/telemetry/core/README.md)** (experimental)**:** Signals-native telemetry with explicit, zone-free context. Spans, events, errors, metrics & logs, with adapters for OTLP ([-otel](./packages/telemetry/otel/README.md)), PostHog ([-posthog](./packages/telemetry/posthog/README.md)) & Sentry ([-sentry](./packages/telemetry/sentry/README.md)).
-- **[`@mmstack/mesh`](./packages/mesh/client/README.md)** (experimental)**:** Multiplayer for signal stores. Sync a store across tabs, a worker, a relay or peers; it reads exactly like a local store. Pairs with [`@mmstack/mesh-protocol`](./packages/mesh/protocol/README.md), a zero-dependency relay you can run anywhere.
+- **[`@mmstack/mesh`](./packages/mesh/client/README.md)** (experimental)**:** Local-first sync for signal stores. Sync a store across tabs, a worker, a relay or peers; it reads exactly like a local store. Pairs with [`@mmstack/mesh-protocol`](./packages/mesh/protocol/README.md), a zero-dependency relay you can run anywhere.
 
 Packages marked experimental are released and usable today, but their APIs may still shift between minor versions while we dogfood them.
 

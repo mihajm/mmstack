@@ -3,6 +3,7 @@ import {
   createRelay,
   MESH_PROTO_VERSION,
   type RegisterCheckpoint,
+  type RoomState,
   type SeqEnvelope,
 } from '@mmstack/mesh-protocol';
 import {
@@ -42,7 +43,7 @@ function outboxPeer(origin: string, physical: number) {
 }
 
 describe('Tier 7: read-your-writes across crash + restore (INVARIANT)', () => {
-  it('an unacked offline write survives a crash and is re-handed to the transport for resend', () => {
+  it('an unacked offline write survives a crash and is restored as its own write, announcing nothing: the journal resends it', () => {
     const captured: OpEnvelope[] = [];
     TestBed.runInInjectionContext(() => {
       const a = outboxPeer('o1', 10);
@@ -61,13 +62,18 @@ describe('Tier 7: read-your-writes across crash + restore (INVARIANT)', () => {
       b.sync.subscribe((e) => resent.push(e));
       b.sync.restore(captured, 1);
       const root = b.sig();
+      const announced = resent.length;
+      b.sig.k.set('after');
+      b.sync.flush();
       b.sync.destroy();
-      return { root, resent };
+      return { root, announced, next: resent };
     });
 
     expect(out.root.k).toBe('offline'); // read-your-writes: the offline edit is on the rebooted store
-    expect(out.resent).toHaveLength(1); // and handed back to the transport to resend the unacked tail
-    expect(out.resent[0].version).toBe(1);
+    // restore hands nothing to subscribers: the client's journal holds the tail and resends it
+    expect(out.announced).toBe(0);
+    expect(out.next).toHaveLength(1); // the next write is minted above the restored high-water
+    expect(out.next[0].version).toBe(2);
   });
 
   it('monotonic-reads: restore never regresses the already-exposed value below what was persisted', () => {
@@ -95,9 +101,9 @@ describe('Tier 7: read-your-writes across crash + restore (INVARIANT)', () => {
   });
 });
 
-describe('Tier 7: epoch floor across crash + boot (INVARIANT — dissolved by fresh-origin fencing)', () => {
-  // The epoch floor never needs to persist. A dot is (origin, hlc), and every boot mints a FRESH
-  // origin, so per-origin epoch monotonicity holds vacuously (a fresh origin has no emission history).
+describe('Tier 7: epoch floor across crash + boot, at an engine without a floor holder (INVARIANT)', () => {
+  // The journaled client keeps one origin per journal and gives the engine its floors from the
+  // journal's fold; these cases pin the engine on its own, which keeps today's floors.
   // The correct boot flow is restore (resend the unacked tail verbatim) then HYDRATE the room
   // checkpoint before writing: a post-crash write STAMPS against the live siblings it just loaded, so
   // it adopts the exposed epoch at the path and competes there. A write made blind (before any hydrate)
@@ -235,23 +241,18 @@ describe('Tier 7: effect exactly-once across relay restart replay (INVARIANT)', 
     let snapInstance = '';
     let snapRegisters: readonly RegisterCheckpoint[] = [];
     let snapWm: Readonly<Record<string, number>> = {};
+    let snapGeneration: RoomState['generation'] | undefined;
+    let snapEmpty = true;
     const journalEnvs: SeqEnvelope[] = [];
-    const onCommit = (
-      _room: string,
-      env: SeqEnvelope,
-      state: {
-        seq: number;
-        instance: string;
-        checkpoint(): readonly RegisterCheckpoint[];
-        wm: Readonly<Record<string, number>>;
-      },
-    ) => {
+    const onCommit = (_room: string, env: SeqEnvelope, state: RoomState) => {
       fired.push(env.seq);
       journalEnvs.push(env);
       snapSeq = state.seq;
       snapInstance = state.instance;
       snapRegisters = state.checkpoint();
       snapWm = state.wm;
+      snapGeneration = state.generation;
+      snapEmpty = state.empty;
     };
 
     // drive a room to a few commits directly through a relay connection (no timers)
@@ -266,6 +267,7 @@ describe('Tier 7: effect exactly-once across relay restart replay (INVARIANT)', 
       origin: 'o',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: 1,
     });
     const emit = (v: number, next: unknown) =>
       conn.receive({
@@ -294,6 +296,8 @@ describe('Tier 7: effect exactly-once across relay restart replay (INVARIANT)', 
       instance: snapInstance,
       registers: snapRegisters,
       wm: snapWm,
+      generation: snapGeneration,
+      empty: snapEmpty,
       journal: [...journalEnvs], // the reloaded journal must NOT re-fire onCommit
     });
     expect(fired).toEqual([1, 2, 3]); // hydrate reloaded the journal without re-firing the effect
@@ -308,6 +312,7 @@ describe('Tier 7: effect exactly-once across relay restart replay (INVARIANT)', 
       origin: 'o2',
       proto: MESH_PROTO_VERSION,
       policyVersion: 0,
+      rid: 1,
     });
     conn2.receive({
       t: 'env',

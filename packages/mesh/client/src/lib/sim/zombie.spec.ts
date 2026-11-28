@@ -10,8 +10,8 @@ import { runZombieSimulation } from './chaos-harness';
  * zero latency it always converges and the winning write is the correct relay-committed one.)
  */
 describe('scenario: zombie writer (silent-drop, socket stays open)', () => {
-  it('no corruption, no loss, and a moderate silence fully reconverges', () => {
-    const res = runZombieSimulation({
+  it('no corruption, no loss, and a moderate silence fully reconverges', async () => {
+    const res = await runZombieSimulation({
       seed: 1,
       peers: 3,
       rounds: 14,
@@ -27,10 +27,10 @@ describe('scenario: zombie writer (silent-drop, socket stays open)', () => {
     expect(converged(res.roots).ok, converged(res.roots).message).toBe(true);
   });
 
-  it('robust guarantees across seeds and silence lengths: no corruption, all live, honest peers converge', () => {
+  it('robust guarantees across seeds and silence lengths: no corruption, all live, honest peers converge', async () => {
     for (let seed = 0; seed < 12; seed++) {
       for (const silenceForRounds of [2, 5]) {
-        const res = runZombieSimulation({
+        const res = await runZombieSimulation({
           seed,
           peers: 3,
           rounds: 14,

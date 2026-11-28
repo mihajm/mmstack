@@ -13,8 +13,8 @@ const hasNegative = (root: unknown): boolean =>
   );
 
 describe('scenario: policy tripwire ejection', () => {
-  it('ejects the rogue; honest peers stay live, converge, and never see the poison', () => {
-    const res = runEjectionSimulation({
+  it('ejects the rogue; honest peers stay live, converge, and never see the poison', async () => {
+    const res = await runEjectionSimulation({
       seed: 1,
       honestPeers: 3,
       rounds: 12,
@@ -42,9 +42,9 @@ describe('scenario: policy tripwire ejection', () => {
     expect(res.honestRoots.some(hasNegative)).toBe(false);
   });
 
-  it('holds across several seeds', () => {
+  it('holds across several seeds', async () => {
     for (let seed = 0; seed < 12; seed++) {
-      const res = runEjectionSimulation({
+      const res = await runEjectionSimulation({
         seed,
         honestPeers: 3,
         rounds: 10,

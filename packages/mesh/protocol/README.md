@@ -42,6 +42,7 @@ type OpEnvelope = {
   hlc: { p: number; l: number }; // hybrid logical clock, for last-writer-wins ordering
   policyVersion: number; // the room policy this writer validated against
   ops: readonly SyncOp[];
+  seed?: true; // marks the write that creates the room (see Creating a room)
 };
 ```
 
@@ -50,6 +51,9 @@ lists the sibling writes the emitter observed at that path (exactly those get su
 uncited concurrent write survives as a sibling), and `epoch` is the op's precedence term. An op
 without citations cannot be merged soundly, so envelopes from another protocol version are
 rejected outright rather than silently mixed into a room.
+
+The protocol version is `MESH_PROTO_VERSION`, now 6. A relay rejects a hello of any other version
+with the reason `'proto'`, so upgrade this package and `@mmstack/mesh` together.
 
 `origin` and `writer` are separate on purpose. Two tabs of one signed-in user share a `writer`
 but differ by `origin`. `writer` is a stable, opaque pseudonym: the protocol forbids putting a
@@ -88,6 +92,40 @@ When a client joins, the relay answers with one of three shapes:
   late joiner ends up with exactly the state (and the supersession knowledge) of a peer that
   saw every envelope. Deletes ride along as tombstone registers, so a late joiner never
   resurrects a removed key.
+
+The first two need the hello to name the room generation the client holds (`instance`). A hello
+that names another generation, or none, is answered with a snapshot. Each hello also carries a
+request id (`rid`): a positive safe integer, higher than every id the connection used before. The
+welcome that answers it carries the same `rid`, so a client can tell which hello an answer belongs
+to; a welcome the relay sends on its own, after a cut, has none. A hello with an invalid `rid`,
+`origin`, `instance` or `schemaVersion` is rejected `'malformed'`: the origin is checked as an
+envelope's is (a non-empty string with no control character), and a schema version is a whole
+number of 0 or more. When a second connection says hello with the same origin, it
+takes the seat, and the earlier connection gets a `reject` with the reason `'displaced'`: nothing
+more of it is admitted or answered in that room until it says hello again.
+
+Every welcome also says where the room stands:
+
+- `lineage`: the room's identity across generations, minted when the room is created and kept by
+  every cut.
+- `index`: the generation's place in its lineage, 0 at creation and one more at every cut.
+- `replayBase`: the index of the first generation of the unbroken run of replaying cuts that ends
+  here. A pending write of this lineage made at index `i` still continues here exactly when
+  `i >= replayBase`.
+- `empty`: no envelope was ever admitted in this lineage.
+
+### Creating a room
+
+A room is empty until the first envelope is admitted in its lineage, and every welcome says so. A
+client that finds the room empty seeds it with one envelope marked `seed: true`: a single root
+`set` that cites nothing, at epoch 0. A `seed` mark on any other shape makes the envelope
+malformed (`'seed-shape'`). The relay admits one seed per lineage. When two clients race to create
+the same room, the first seed is admitted and the second is answered with a `drop` whose reason is
+`'seeded'`. Its sender is not ejected: it stays in the room and takes the document from a snapshot.
+A refusal does not end the room's emptiness, so `empty` is the test for a first write, not
+`seq === 0`. On the host side, `relay.room(name)` returns the room's `seq`, `instance`, `members`,
+`journal` length, `stalled` and the same `empty` a welcome would carry now; a cut that supplies a
+seed also ends emptiness.
 
 ## Trust: `OpPolicy` and the tripwire
 
@@ -134,12 +172,14 @@ your codebase, not here.
 
 ### Rules that need to know the room is empty
 
-Every hook takes the room name and a trailing `info: PolicyRoomInfo` — `{ seq }`, the room's
-sequence **before** this envelope is given one, so `0` means the envelope is the room's first.
+Every hook takes the room name and a trailing `info: PolicyRoomInfo`: `seq`, the room's sequence
+**before** this envelope is given one, and `empty`, true when no envelope was ever admitted in the
+room's lineage, so the envelope would be its first. A refusal advances `seq` and leaves the room
+empty, so `seq === 0` is not the test; `empty` is.
 
 The case that needs it is the root. A client joining a room it finds empty seeds it with a `set`
-at the root path; that write establishes the document. The identical op on a room already at
-`seq >= 1` is something else entirely: a concurrent root sibling that wins the root register by
+at the root path; that write establishes the document. The identical op on a room that is not
+empty is something else entirely: a concurrent root sibling that wins the root register by
 clock and shadows every leaf that lived only inside the earlier seed's value. So a rule like "an
 agent may never write the root" would lock agents out of creating rooms, and "an agent may write
 the root" would let one flatten a live document. Only the relay knows which it is:
@@ -147,12 +187,12 @@ the root" would let one flatten a live document. Only the relay knows which it i
 ```ts
 const policy: OpPolicy = {
   canWrite: (ctx, path, room, info) =>
-    path.length > 0 || ctx.kind !== 'agent' || info?.seq === 0,
+    path.length > 0 || ctx.kind !== 'agent' || info?.empty === true,
 };
 ```
 
-`info` is absent when the caller cannot know the sequence. A client running the same policy
-before it emits supplies its own last observed sequence, which can only lag the relay's, so the
+`info` is absent when the caller cannot know the room's state. A client running the same policy
+before it emits supplies what its last welcome told it, which can only lag the relay's, so the
 emit-side check is at worst more permissive than the relay's — it never refuses an honest write
 the room would have taken.
 
@@ -214,25 +254,34 @@ export class MeshRoom {
 
 ## Persistence
 
-Rooms live in memory. That covers dev and single-process deployments, and when the relay
-restarts, the first client to rejoin seeds the room from its own local state, so nothing is
-lost as long as somebody was online. For durability beyond that, the relay exposes a seam
+Rooms live in memory. That covers dev and single-process deployments. When the relay restarts,
+the room comes back empty, as a new lineage, and the first client to rejoin seeds it from its own
+local state, so the document survives as long as somebody was online. Writes the other clients
+had not yet seen acknowledged belong to the old lineage, and they discard them. For durability beyond that, the relay exposes a seam
 rather than a storage engine, because the envelope already is the persistence record: an
 event-sourced journal is just `register checkpoint + envelopes`, compacted by re-checkpointing.
 
 `onCommit` fires synchronously after every envelope is sequenced and retained, with the
-envelope and the room's current `{ seq, instance, checkpoint(), wm, ranges, settled, schemaVersion }`.
-Append the envelope to your journal, and checkpoint the register state as often as you like.
-`checkpoint()` is a thunk — walking every register is the dominant per-commit cost, so it runs
-only when you ask, and it must be called inside the callback because it reads live state:
+envelope and the room's current `RoomState`: `{ seq, instance, empty, checkpoint(), wm, ranges,
+settled, schemaVersion, generation, everMax, refused }`.
+Append the envelope to your journal and store a checkpoint with it. The state you restore must
+include the room's last commit. `hydrate` takes the room as the checkpoint describes it and keeps
+only journal entries at or below the checkpoint's `seq`, so a commit made after the checkpoint
+cannot be replayed into it. A room restored from an older checkpoint hands out sequence numbers it
+already gave, and a client that held one of the lost writes says hello at that sequence and is
+answered `'up-to-date'` without the write that now has it. So store a checkpoint at every commit,
+and at every row `onRow` hands you (a cut or a refusal also moves the sequence), in the same write
+as the envelope or row. `checkpoint()` is a thunk that walks every register, and it must be called
+inside the callback because it reads live state:
 
 ```ts
 const relay = createRelay({
   onCommit: (room, env, state) => {
-    journal.append(room, env); // your DB, KV, or DO storage
-    if (state.seq % 100 === 0) {
-      checkpoints.put(room, { ...state, registers: state.checkpoint() });
-    }
+    // your DB, KV, or DO storage: the envelope and the checkpoint it leaves, in one write
+    store.commit(room, env, { ...state, registers: state.checkpoint() });
+  },
+  onRow: (room, row, state) => {
+    store.commit(room, row, { ...state, registers: state.checkpoint() });
   },
 });
 ```
@@ -276,16 +325,37 @@ members, so your load can race a fast client without corrupting a live sequence 
 const saved = await checkpoints.get(roomName);
 if (saved) {
   relay.hydrate(roomName, {
-    ...saved, // seq, instance, registers, ranges, settled
+    ...saved, // seq, registers, wm, ranges, settled, schemaVersion, generation, empty, everMax, refused
     journal: await journal.tail(roomName, saved.seq),
   });
 }
 ```
 
-Restoring the persisted `instance` nonce is what lets clients that were connected before the
-restart keep their sequence watermark and catch up with a cheap `delta` answer. Omit it and
-they fall back to a full snapshot, which is always safe. The optional journal tail is only
-there to make those delta answers possible; the room is complete without it.
+> **What a host must store and restore.** Store `state.generation` whole and `state.empty` with
+> every checkpoint, and hand both back to `hydrate`. Store the generation record as it is: never
+> rebuild one of its fields from another. A checkpoint without a valid generation record restores
+> as a **new lineage**, and a client that joins a new lineage discards every write it had not yet
+> seen acknowledged. So a host that stores only `seq`, the registers, `wm` and `schemaVersion`
+> throws away every client's pending writes at every restart.
+
+The generation record carries the room's `lineage`, its `instance` nonce, `index`, `replayBase` and
+the `receipts` (the versions of each origin the lineage admitted). Restoring it keeps the room's
+`instance`, which lets clients that were connected before the restart keep their sequence
+watermark and catch up with a cheap `delta` answer. `RoomSnapshot.instance` is deprecated and
+ignored: the instance comes from the generation record. The optional journal tail is only there
+to make those delta answers possible; the room is complete without it.
+
+A checkpoint whose record is missing or not well formed (including every checkpoint saved by a
+relay at protocol 5, whose records have no lineage) restores as a new lineage: a fresh lineage and
+instance at index 0, with the checkpoint's registers, schema version, sequence and `empty`, and
+none of its admission evidence, receipts or journal. Such a room owes one restore row: a `CutRow`
+whose `record.reason` is `'restore'`, at the next sequence. The relay hands it to `onRow` before
+the room's first other row or answer after the restore (never from inside `hydrate`), and every
+welcome waits for its durability. Store it like any other row. Upgrading a stored room from
+protocol 5 therefore costs the writes clients still held unacknowledged at the upgrade, once.
+
+`empty` comes back true only when it was stored true and no register holds a live `set`. Absent,
+the room is taken as not empty.
 
 Persist `state.ranges` and `state.settled` with the checkpoint and hand them back. The ranges are
 the room's admission evidence — which versions of each origin it holds — and are what lets it
@@ -300,7 +370,8 @@ of order, never admitted later; an admission rule that filled holes would have t
 at the first version the origin could have written instead. The rule removes only what no
 future write can observe — tombstones and epoch baselines are never collected — so a room that
 collected differently across a restart is indistinguishable to every client; what recovery must
-carry exactly is the evidence: registers with their baselines, ranges, settled vector, instance.
+carry exactly is the evidence: registers with their baselines, ranges, settled vector, and the
+generation record.
 
 Every room has a **generation**, its `instance` nonce. Every envelope carries the generation it
 was written in, and the relay refuses one from any other. A migration mints a new generation:
@@ -319,6 +390,12 @@ again. The next `hello` for an unloaded name gets a brand-new room at seq 0, so 
 without that gate grows a second sequence space into an old journal, and the two then read as
 one history.
 
+The relay drops a room from memory on its own only when the host knows nothing of it: no members,
+empty, at schema version 0, nobody ejected, never hydrated, and no row ever handed to the host.
+Every other room, including a hydrated one and an empty one that has only refused writes, stays
+in memory until you call `unload`, so a host that serves many rooms calls it for each room that has
+gone quiet.
+
 A room whose durability promise REJECTED, or whose `onCommit` or `onRow` threw, is stalled: the
 failed head stays queued, every later answer queues behind it, and nothing is released again —
 including the welcome, so the room answers nobody. A hook that throws stalls the room before its
@@ -334,18 +411,22 @@ then re-hydrates the name from the substrate, which is where the truth was all a
 
 Some envelopes are neither valid nor an offence. The relay answers the submitting connection
 with a `drop` message naming the origin, version and reason — never broadcast — and reports the
-same through `onDrop(room, env, reason)`. A `'duplicate'` drop is the write's acknowledgement, so
-it is held like the echo, behind everything the room has not released yet; the other three in the
-table go out at once, whatever is pending. The journaled refusals, `'citation'` and
-`'epoch-bump'`, are held behind their own row the same way. A client resends its whole
-unacknowledged tail after every welcome, so every entry is classified one round trip later:
+same through `onDrop(room, env, reason)`. The `drop` also carries the `instance` the envelope was
+stamped with, the sender's own value rather than the room's. A `'duplicate'` drop is the write's
+acknowledgement, so it is held like the echo, behind everything the room has not released yet, and
+so is `'schema'`, since the room's data shape is committed state. `'generation'` and `'order'` go
+out at once, whatever is pending. The journaled refusals, `'citation'`, `'epoch-bump'` and
+`'seeded'`, are held behind their own row the same way. A client sends each pending
+write at most once per connection and generation, and each one is classified one round trip after
+it was sent:
 
 | reason         | what happened                                                                                                                                                                                                                                   |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `'duplicate'`  | the room already holds this (origin, version): a resend after a lost echo. This IS the acknowledgement; the write is never sequenced a second time                                                                                              |
+| `'duplicate'`  | the room's lineage holds this (origin, version): a resend after a lost echo. This IS the acknowledgement; the write is never sequenced a second time                                                                                            |
 | `'generation'` | written in another room generation (the `instance` on the envelope differs). Refused before any other evidence can answer, so an old generation's version numbers mean nothing in the new one                                                   |
 | `'schema'`     | a straggler stamped with a data shape older than the room's, arriving after a migration — its sender is outdated, not malicious                                                                                                                 |
 | `'order'`      | a version below the origin's admitted maximum that was never admitted. On one FIFO connection with in-order resend that cannot be a loss in transit, so it is a configuration violating that assumption (two tabs on one origin without a lock) |
+| `'seeded'`     | a marked seed for a room that is no longer empty: another client created it first. Journaled like `'citation'`, so every resend gets the same answer; its sender is not ejected and takes the document from a snapshot                          |
 
 A refused write is not in the room. The writer drops it locally, hands it to the application
 (the values are in the envelope) and hydrates from a snapshot; whether to write it again is the

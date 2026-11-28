@@ -20,11 +20,13 @@ import {
 } from '@mmstack/mesh-protocol';
 import {
   createConvergingApply,
+  OP_PROTO_VERSION,
   ownEpochs,
   type MergePolicyEntry,
   type OpEnvelope,
   type OpSync,
   type StoreOp,
+  validateEnvelope,
   validateOps,
 } from '@mmstack/primitives/core';
 import {
@@ -500,6 +502,11 @@ export function meshSession<T extends object>(
   let gen: InstalledGeneration | undefined;
   let admission: ClientAdmission = emptyAdmission();
   let cover: RegisterStore = createRegisterStore();
+  // an own write that is recorded joins the evidence and the register store, at every place one is
+  const ingestOwn = (env: OpEnvelope): void => {
+    admitLocal(admission, env);
+    cover.ingest(env);
+  };
   let announcedInst: string | undefined;
   // what the last welcome said of the room, for the emit-side policy
   let lastEmpty = false;
@@ -926,6 +933,7 @@ export function meshSession<T extends object>(
             return false;
           }
           if (!first || first.k !== 'write') return false;
+          for (const r of caught) if (r.k === 'write') ingestOwn(r.env);
           void submit([
             {
               k: 'answered',
@@ -1226,6 +1234,11 @@ export function meshSession<T extends object>(
       admittedOwn(env.origin, env.version);
       return false;
     }
+    // an envelope the engine will drop is handed to it for the drop alone: it is no delivery
+    if (env.proto !== OP_PROTO_VERSION || validateEnvelope(env) !== null) {
+      sync.receive(env);
+      return false;
+    }
     const verdict = admitLocal(admission, env);
     if (verdict === 'duplicate') return false; // a duplicate delivery applies nothing
     if (verdict === 'below-max') {
@@ -1390,8 +1403,7 @@ export function meshSession<T extends object>(
       const conflicts = [...new Set([...old, ...carriedRefused])];
       const env = mintSeed();
       if (!env) return false;
-      admitLocal(admission, env);
-      cover.ingest(env);
+      ingestOwn(env);
       seededHere.add(env.version);
       group.push({
         k: 'seed',
@@ -1486,10 +1498,7 @@ export function meshSession<T extends object>(
           continue;
         }
       }
-      if (snapshot) {
-        admitLocal(admission, env);
-        cover.ingest(env);
-      }
+      if (snapshot) ingestOwn(env);
       replay.push(env);
     }
     const evidence = registers ? ownEpochs(registers, sync.origin) : undefined;
@@ -1864,8 +1873,7 @@ export function meshSession<T extends object>(
         capture.push(record);
         return;
       }
-      admitLocal(admission, env);
-      cover.ingest(env);
+      ingestOwn(env);
       void submit([record]);
     }),
   );
@@ -1978,11 +1986,7 @@ export function meshSession<T extends object>(
           // never recorded, so never sent
           if (threw || !usable()) neverSaved(caught);
           else if (caught.length) {
-            for (const r of caught)
-              if (r.k === 'write') {
-                admitLocal(admission, r.env);
-                cover.ingest(r.env);
-              }
+            for (const r of caught) if (r.k === 'write') ingestOwn(r.env);
             void submit(caught);
           }
         }

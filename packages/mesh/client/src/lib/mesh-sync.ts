@@ -592,8 +592,15 @@ export function meshSync<T extends object>(
   const peerMap = signal<ReadonlyMap<string, MeshPeer>>(new Map());
   const compaction = signal<CompactionState | undefined>(undefined);
   const peers = computed(() => [...peerMap().values()]);
-  const conflicts = computed(() => view()?.conflicts ?? []);
-  const unstored = computed(() => view()?.unstored ?? []);
+  // a clear after the ending wipes the outbox past the session, so the view still lists them
+  const conflicts = computed(() => {
+    changes();
+    return wiped ? [] : (view()?.conflicts ?? []);
+  });
+  const unstored = computed(() => {
+    changes();
+    return wiped ? [] : (view()?.unstored ?? []);
+  });
   const generation = computed(() => view()?.generation);
   const policyVersion = opt.policyVersion ?? 0;
   const lockName = opt.outbox

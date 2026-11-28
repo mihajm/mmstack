@@ -231,7 +231,8 @@ function opShapeFault(op: unknown): OpShapeFault | null {
  * the envelope (no clock, no local state), so every replica accepts or rejects a given envelope
  * identically. This validates SHAPE, not authority: it closes malformed input (control characters
  * in an id or path segment that could forge a path-key separator, a path segment that is neither a
- * string nor a non-negative integer, a non-integer version, an unknown op kind, a negative epoch,
+ * string nor a non-negative integer, a non-integer version, a schema version that is not a safe
+ * integer (`'schema-version'`), an unknown op kind, a negative epoch,
  * a malformed cite, a cite of the envelope's own origin above the envelope's own stamp, a root
  * delete, two ops racing on one path). Last, a seed mark: present, it must be `true` on exactly one
  * root `set` that cites nothing at epoch 0, or the envelope is rejected `'seed-shape'`. Authority and
@@ -248,6 +249,11 @@ export function validateEnvelope(env: OpEnvelope): string | null {
   if (!isCleanId(env.writer)) return 'writer';
   if (!isFiniteHlc(env.hlc)) return 'hlc';
   if (!Number.isInteger(env.version) || env.version <= 0) return 'version';
+  // a seed or a migration carries it on the wire, though this type does not name it
+  const schemaVersion = (env as { readonly schemaVersion?: unknown })
+    .schemaVersion;
+  if (schemaVersion !== undefined && !Number.isSafeInteger(schemaVersion))
+    return 'schema-version';
   if (!Array.isArray(env.ops)) return 'ops';
   const seenPaths = new Set<string>();
   for (const op of env.ops) {

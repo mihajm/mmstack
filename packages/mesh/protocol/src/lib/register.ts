@@ -21,15 +21,19 @@ export const pathKey = keyOf;
 export function extentOf(
   seed: readonly RegisterCheckpoint[],
 ): Record<string, Record<string, Hlc>> {
-  const out: Record<string, Record<string, Hlc>> = {};
+  const out = new Map<string, Map<string, Hlc>>();
   for (const r of seed) {
-    const at = (out[keyOf(r.path)] ??= {});
+    const key = keyOf(r.path);
+    const at = out.get(key) ?? new Map<string, Hlc>();
+    out.set(key, at);
     for (const s of r.siblings) {
-      const cur = at[s.origin];
-      if (!cur || compareHlc(s.hlc, cur) > 0) at[s.origin] = s.hlc;
+      const cur = at.get(s.origin);
+      if (!cur || compareHlc(s.hlc, cur) > 0) at.set(s.origin, s.hlc);
     }
   }
-  return out;
+  return Object.fromEntries(
+    [...out].map(([key, at]) => [key, Object.fromEntries(at)]),
+  );
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>

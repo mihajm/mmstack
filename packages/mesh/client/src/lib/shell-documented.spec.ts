@@ -9,6 +9,7 @@ import {
   createStoreContext,
   journalStore,
   keyedArray,
+  OP_PROTO_VERSION,
   preserve,
   store,
   tabSync,
@@ -406,6 +407,146 @@ describe('clearOutbox() after the handle ended by itself: the two storage reason
     expect([first, await outcome(mesh.clearOutbox())]).toEqual([
       'rejected:storage',
       'resolved',
+    ]);
+    mesh.close();
+  });
+});
+
+// one write the relay refused as a conflict and one it refused outright, so both lists hold an entry
+async function refuseTwo(
+  w: ReturnType<typeof scripted>,
+  write: (title: string) => void,
+): Promise<void> {
+  const reasons = ['citation', 'order'];
+  for (const [i, reason] of reasons.entries()) {
+    write(`w${i}`);
+    await settle();
+    const env = w.envs()[i];
+    w.push({
+      t: 'drop',
+      room: 'm',
+      origin: env.origin,
+      version: env.version,
+      instance: env.instance,
+      reason,
+      seq: 1,
+    } as ServerMsg);
+    await settle();
+  }
+}
+
+describe('clearOutbox() empties conflicts() and unstored()', () => {
+  const listed = (h: {
+    conflicts(): readonly unknown[];
+    unstored(): readonly unknown[];
+  }) => ({ conflicts: h.conflicts().length, unstored: h.unstored().length });
+
+  for (const when of ['after an eject', 'while live'] as const) {
+    it(`meshSync, ${when}`, async () => {
+      const w = scripted();
+      const { s, mesh } = shell({
+        transport: w.factory,
+        outbox: { key: 'k', store: kvStore().kv, crossTab: 'off' },
+      });
+      await settle();
+      w.welcome();
+      await settle();
+      await refuseTwo(w, (title) => s.update((x) => ({ ...x, title })));
+      if (when === 'after an eject') {
+        w.eject();
+        await settle();
+        expect(mesh.status()).toBe('ejected');
+      }
+      expect(listed(mesh)).toEqual({ conflicts: 1, unstored: 1 });
+      const generation = mesh.generation();
+      expect(await outcome(mesh.clearOutbox())).toBe('resolved');
+      await settle();
+      expect(listed(mesh)).toEqual({ conflicts: 0, unstored: 0 });
+      expect(mesh.generation()).toEqual(generation);
+      mesh.close();
+    });
+
+    it(`agentSeat, ${when}`, async () => {
+      const w = scripted();
+      const seat = agentSeat<State>(initial(), {
+        room: 'm',
+        writer: 'a',
+        transport: w.factory,
+      });
+      await settle();
+      w.welcome();
+      await settle();
+      await refuseTwo(w, (title) => seat.setAtPath('title', title));
+      if (when === 'after an eject') {
+        w.eject();
+        await settle();
+        expect(seat.status()).toBe('ejected');
+      }
+      expect(listed(seat)).toEqual({ conflicts: 1, unstored: 1 });
+      expect(await outcome(seat.clearOutbox())).toBe('resolved');
+      await settle();
+      expect(listed(seat)).toEqual({ conflicts: 0, unstored: 0 });
+      seat.close();
+    });
+  }
+});
+
+describe('a malformed envelope of another origin is dropped, and is not taken as delivered', () => {
+  const from = (over: object): ServerMsg =>
+    ({
+      t: 'env',
+      room: 'm',
+      env: {
+        proto: OP_PROTO_VERSION,
+        instance: 'i1',
+        origin: 'peer',
+        writer: 'p',
+        version: 1,
+        hlc: { p: 5, l: 0 },
+        policyVersion: 0,
+        ops: [
+          { kind: 'set', path: ['title'], next: 'ok', cites: [], epoch: 0 },
+        ],
+        seq: 2,
+        ...over,
+      },
+    }) as unknown as ServerMsg;
+
+  it('the same origin and version, well-formed, still lands after it', async () => {
+    const w = scripted();
+    const { s, mesh } = shell({ transport: w.factory });
+    await settle();
+    w.welcome();
+    await settle();
+    w.push(
+      from({
+        ops: [
+          { kind: 'set', path: ['title'], next: 'bad', cites: [], epoch: -1 },
+        ],
+      }),
+    );
+    await settle();
+    expect([s().title, mesh.health().droppedInvalidEnvelopes]).toEqual([
+      'init',
+      1,
+    ]);
+    w.push(from({ seq: 3 }));
+    await settle();
+    expect(s().title).toBe('ok');
+    mesh.close();
+  });
+
+  it('ops that are not a list are counted as dropped, and nothing throws', async () => {
+    const w = scripted();
+    const { s, mesh } = shell({ transport: w.factory });
+    await settle();
+    w.welcome();
+    await settle();
+    expect(() => w.push(from({ ops: null }))).not.toThrow();
+    await settle();
+    expect([s().title, mesh.health().droppedInvalidEnvelopes]).toEqual([
+      'init',
+      1,
     ]);
     mesh.close();
   });

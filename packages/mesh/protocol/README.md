@@ -99,10 +99,12 @@ request id (`rid`): a positive safe integer, higher than every id the connection
 welcome that answers it carries the same `rid`, so a client can tell which hello an answer belongs
 to; a welcome the relay sends on its own, after a cut, has none. A hello with an invalid `rid`,
 `origin`, `instance` or `schemaVersion` is rejected `'malformed'`: the origin is checked as an
-envelope's is (a non-empty string with no control character), and a schema version is a whole
-number of 0 or more. When a second connection says hello with the same origin, it
+envelope's is (a non-empty string with no control character), and a schema version is a safe
+integer. An envelope's `schemaVersion`, when present, must be a safe integer too, or the envelope
+is malformed (`'schema-version'`). When a second connection says hello with the same origin, it
 takes the seat, and the earlier connection gets a `reject` with the reason `'displaced'`: nothing
-more of it is admitted or answered in that room until it says hello again.
+more of it is admitted or answered in that room until it says hello again. Who may take a seat is
+the host's choice, see [Origins and seats](#origins-and-seats).
 
 Every welcome also says where the room stands:
 
@@ -169,6 +171,75 @@ agent peer can be given a narrower surface than a human. It denies every path th
 grants. For richer rules, write your own `OpPolicy` with `canWrite` and `validate`.
 Schema-aware validation (deriving a policy from your data model) composes on top and stays in
 your codebase, not here.
+
+### Origins and seats
+
+An envelope is admitted only under the origin its connection said hello with in that room. One
+under any other origin, held by another member or by nobody, is a violation with the reason
+`'origin-mismatch'`: the sender is ejected, and nothing of the envelope is sequenced or recorded,
+so the origin's owner can still write that version. An envelope that also names another writer is
+reported as `'writer-mismatch'`.
+
+The relay does not know which writer an origin belongs to. Without `canJoin`, any authenticated
+connection may say hello under any origin, take that seat (displacing its holder) and write under
+it. Such a relay trusts its members not to use each other's origins. `canJoin` is the host's gate:
+it is asked at every hello that would take a seat, a first hello, a reconnect or a second hello on
+one connection, after the hello's other checks. A refusal rejects the hello `'unauthorized'`; the
+seat's holder keeps it, and nobody else hears of it. A throw reaches the caller with nothing of the
+join done. An origin belongs to one saved outbox of one client, whichever rooms it is used in.
+So this host binds each origin, alone and not per room, to the first writer that joins under it
+in any room. A gate keyed by room would let a writer claim, in a room the origin's owner has not
+joined yet, an origin it saw in another room.
+
+```ts
+const owners = new Map<string, string>(); // keep this where you keep your users
+
+const relay = createRelay({
+  canJoin: (ctx, _room, origin) => {
+    const owner = owners.get(origin);
+    if (owner === undefined) owners.set(origin, ctx.writer);
+    return owner === undefined || owner === ctx.writer;
+  },
+});
+```
+
+A host that restarts must keep that map where it keeps its users; otherwise the protection starts
+again at each origin's next hello. A `@mmstack/mesh` client keeps the origin of its saved outbox
+for every boot that reads it, also a boot under another writer: with this map that boot's hello is
+refused. Give each writer an outbox key of its own, or let the gate allow the writers that may
+continue an origin.
+
+### Who may migrate
+
+A write stamped with a `schemaVersion` above the room's is a migration: it cuts the room and
+replaces every member's document. It must carry the new document as a root `set`. One that does
+not is ejected as a violation with the reason `'can-migrate'` and the detail `'unrooted'`, and the
+room stays as it was. `canMigrate` says who may migrate. The relay asks it once per migrating
+write, after every other check, and a denial ejects the sender with the reason `'can-migrate'`:
+no cut, no new instance, and the room keeps its version. Without the hook, every writer the rest
+of the policy admits may migrate.
+
+A seed above the room's version is not a migration: it cuts nothing, and the room starts at the
+version the seed carries. That still decides who can join, since every client that declares a
+lower version is refused `'schema'`. So the relay asks the same hook before it admits such a
+seed, with `seed: true` (a migration is asked with `seed: false`). A denial ejects the sender, and
+the room stays empty at its version, ready for another client's seed. A seed that the room refuses
+`'seeded'` raises nothing and is not asked about, nor is a seed at or below the room's version.
+This host lets anyone create a room at the version it deploys and lets only a deploy migrate:
+
+```ts
+const deployed = 3;
+
+const policy: OpPolicy = {
+  canMigrate: (ctx, room, { from, to, seed }) =>
+    seed
+      ? to <= deployed
+      : ctx.claims?.['role'] === 'deploy' && to === from + 1,
+};
+```
+
+The origin check, `canJoin`, `canMigrate` and every other relay check stand only for rooms that go
+through a relay. Rooms joined peer to peer trust their members, and none of this applies there.
 
 ### Rules that need to know the room is empty
 
@@ -311,9 +382,11 @@ unreleased and `onDurabilityFailed` fires once. Nothing is un-ingested and nothi
 with state that will not survive; recovery is a process restart, after which the writers still
 holding those envelopes unacknowledged resend them.
 
-A hook may call back into the relay before it returns, for instance an in-process adapter whose
-connection writes, resends or joins. The document traffic that causes waits behind the hook's own
-envelope or row: with a hook that returns nothing it is out by the time your outermost call into
+A hook that observes (the commit and row hooks, `onJoin` and the like) may call back into the
+relay before it returns, for instance an in-process adapter whose connection writes, resends or
+joins. The hooks that decide are not among them: the policy's hooks and `canJoin` answer and do
+nothing else, and one that calls back into the relay before it returns gets no guarantee. The
+document traffic an observing hook's call causes waits behind the hook's own envelope or row: with a hook that returns nothing it is out by the time your outermost call into
 the relay returns, with a promise once that promise resolves. Membership, presence, signal and
 direct messages, and the refusals that go out at once, are sent from inside the hook.
 

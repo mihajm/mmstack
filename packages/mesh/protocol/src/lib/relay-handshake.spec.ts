@@ -715,11 +715,13 @@ describe("relay: the hello's schema reject goes through the release queue", () =
     ]);
   });
 
-  it('a fresh room cannot be outdated: a negative schema version is malformed, and the room it opened is evicted', () => {
+  it('the eviction check runs with the reject: a fresh room an outdated hello opened is evicted', () => {
     const h = harness();
     const x = h.open('x');
     x.hello({ schemaVersion: -1 });
-    expect(x.got).toEqual([{ t: 'reject', room: 'r', reason: 'malformed' }]);
+    expect(x.got).toEqual([
+      { t: 'reject', room: 'r', reason: 'schema', expected: 0 },
+    ]);
     expect(h.relay.room('r')).toBeUndefined();
   });
 
@@ -760,7 +762,10 @@ describe("relay: the hello's schema reject goes through the release queue", () =
     m.write({ seed: true, schemaVersion: 1 });
     const outdated = h.open('x');
     outdated.hello({ schemaVersion: 0 });
-    m.write({ schemaVersion: 2 });
+    m.write({
+      schemaVersion: 2,
+      ops: [{ kind: 'set', path: [], next: { k: {} }, cites: [], epoch: 0 }],
+    });
     await h.releaseAll();
     expect(welcomes(m.got).at(-1)?.schemaVersion).toBe(2);
     expect(outdated.got).toEqual([

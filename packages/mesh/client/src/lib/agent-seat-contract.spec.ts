@@ -196,6 +196,67 @@ describe('agentSeat: acked across the end of a seat', () => {
     await expect(a.whenAcked()).rejects.toThrow('closed');
   });
 
+  it('closeWhenAcked() sends a write made in the same tick before it closes; close() does not', async () => {
+    const relay = createRelay();
+    const { a, b } = await pair(relay);
+    a.doc.title.set('last');
+    const done = a.closeWhenAcked();
+    expect(a.status()).not.toBe('closed');
+    await done;
+    expect(a.status()).toBe('closed');
+    await settle();
+    expect(b.snapshot().title).toBe('last');
+
+    const c = seat(relay, 'c');
+    await settle();
+    c.doc.title.set('lost');
+    c.close();
+    await settle();
+    expect(b.snapshot().title).toBe('last');
+    b.close();
+  });
+
+  it('closeWhenAcked() waits on a relay that does not answer, and close() ends the wait with closed', async () => {
+    const relay = createRelay({ onCommit: () => new Promise(() => undefined) });
+    const a = seat(relay, 'a');
+    await settle();
+    a.doc.title.set('held');
+    let outcome = 'pending';
+    const done = a.closeWhenAcked().then(
+      () => (outcome = 'resolved'),
+      (e: unknown) => (outcome = e instanceof Error ? e.message : 'rejected'),
+    );
+    await settle();
+    expect(outcome).toBe('pending');
+    expect(a.status()).not.toBe('closed');
+    a.close();
+    await done;
+    expect(outcome).toBe('closed');
+    expect(a.status()).toBe('closed');
+  });
+
+  it('closeWhenAcked() closes and rejects with the reason when a write can no longer land', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const policy = pathPrefixAcl([
+        { prefix: ['nested'], allow: () => true },
+        { prefix: [], allow: (ctx) => ctx.writer !== 'scoped' },
+      ]);
+      const relay = createRelay({ policy });
+      const owner = seat(relay, 'owner');
+      await settle();
+      const rogue = seat(relay, 'scoped', { policy });
+      await settle();
+      rogue.setAtPath('title', 'out-of-scope');
+      await expect(rogue.closeWhenAcked()).rejects.toThrow('can-write');
+      expect(rogue.status()).toBe('ejected');
+      expect(owner.snapshot().title).toBe('init');
+      owner.close();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('a clean close keeps acked() true and never calls onEject', async () => {
     const relay = createRelay();
     const onEject = vi.fn();

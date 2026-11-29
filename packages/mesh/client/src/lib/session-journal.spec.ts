@@ -772,6 +772,22 @@ describe('session journal validators', () => {
       expect(isJournalRecord(JSON.parse(JSON.stringify(r)))).toBe(true);
   });
 
+  it('accepts every record kind as plain objects of another realm', () => {
+    const foreignObject = Object.create(null) as object;
+    const foreign = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(foreign);
+      if (typeof value !== 'object' || value === null) return value;
+      const copy = Object.create(foreignObject) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(value)) copy[k] = foreign(v);
+      return copy;
+    };
+    for (const r of good) {
+      const copy = foreign(r);
+      expect(Object.getPrototypeOf(copy)).not.toBe(Object.prototype);
+      expect(isJournalRecord(copy)).toBe(true);
+    }
+  });
+
   it.each<[string, unknown]>([
     ['a non-object', 'born'],
     ['null', null],

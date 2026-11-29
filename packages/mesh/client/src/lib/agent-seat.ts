@@ -273,8 +273,17 @@ export type AgentSeat<T extends object> = {
    * answer they had at close, and `stableSnapshot()` is null. Closed before the seat has started,
    * they answer once its journal has been read: with nothing written, `acked()` reads `true` and
    * `whenAcked()` resolves; until then `acked()` is `false` and `whenAcked()` waits.
+   * A write made in the same tick is never sent: to send it first, use `closeWhenAcked()`.
    */
   close(): void;
+  /**
+   * Close once `whenAcked()`, called now, settles: every write made so far is in the room, or one
+   * of them can no longer land. The seat stays in the room until then. The promise settles as that
+   * `whenAcked()` does, after the close: resolved when everything was acknowledged, rejected with
+   * its reason otherwise. Nothing times out: against a relay that never answers, call `close()`
+   * when you have waited long enough, and the promise rejects with `'closed'`.
+   */
+  closeWhenAcked(): Promise<void>;
 };
 
 /**
@@ -518,6 +527,26 @@ export function agentSeat<T extends object>(
     return booted.then(whenAcked);
   };
 
+  const close = (): void => {
+    if (closeCalled) return;
+    closeCalled = true;
+    flush(); // a write made this tick is part of what the seat wrote
+    if (bootFailure !== undefined) frozenAcked = acked();
+    else if (!session) {
+      if (hold.written()) {
+        frozenAcked = false;
+        lostWrites = true; // the held writes were never recorded
+      }
+      hold.drop();
+      for (const a of clearAtBoot.splice(0)) a.reject(new Error('closed'));
+      boot?.end();
+    }
+    frozen = true;
+    closed = true; // sync is destroyed below: later writes are unwatched, so no more proofs
+    session?.close();
+    sync?.destroy();
+  };
+
   return {
     doc,
     // from its ending the seat answers for itself: the session's own status and peers follow a moment later
@@ -617,25 +646,8 @@ export function agentSeat<T extends object>(
       liveAt: (path) => (sync ? sync.liveAt(path) : []),
       appliedFrontier: () => (sync ? sync.appliedFrontier() : {}),
     },
-    close: () => {
-      if (closeCalled) return;
-      closeCalled = true;
-      flush(); // a write made this tick is part of what the seat wrote
-      if (bootFailure !== undefined) frozenAcked = acked();
-      else if (!session) {
-        if (hold.written()) {
-          frozenAcked = false;
-          lostWrites = true; // the held writes were never recorded
-        }
-        hold.drop();
-        for (const a of clearAtBoot.splice(0)) a.reject(new Error('closed'));
-        boot?.end();
-      }
-      frozen = true;
-      closed = true; // sync is destroyed below: later writes are unwatched, so no more proofs
-      session?.close();
-      sync?.destroy();
-    },
+    close,
+    closeWhenAcked: () => whenAcked().finally(close),
   };
 }
 

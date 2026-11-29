@@ -460,6 +460,15 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * Destroying the injector closes it the same way.
    */
   close(): void;
+  /**
+   * Close once `whenAcked()`, called now, settles: every write made so far is in the room, or one
+   * of them can no longer land. The handle stays in the room, and keeps the outbox lock, until
+   * then. The promise settles as that `whenAcked()` does, after the close: resolved when
+   * everything was acknowledged, rejected with its reason otherwise. Nothing times out: while
+   * offline it waits, so call `close()` when you have waited long enough, and the promise rejects
+   * with `'closed'`. Destroying the injector closes at once, as `close()` does.
+   */
+  closeWhenAcked(): Promise<void>;
 };
 
 /**
@@ -1287,5 +1296,9 @@ export function meshSync<T extends object>(
       appliedFrontier: () => (started ? sync.appliedFrontier() : {}),
     },
     close: teardown,
+    closeWhenAcked: () =>
+      whenAcked().finally(() => {
+        if (!appClosed) teardown();
+      }),
   };
 }

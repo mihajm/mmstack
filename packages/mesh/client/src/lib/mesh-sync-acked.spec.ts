@@ -89,6 +89,47 @@ describe('meshSync acked: everything written through this handle is in the room'
     await rejected;
   });
 
+  it('closeWhenAcked() closes after a write made in the same tick is in the room', async () => {
+    const relay = createRelay();
+    const a = peer(relay, 'wa');
+    await settle();
+    const b = peer(relay, 'wb');
+    await settle();
+    a.s.title.set('last');
+    let outcome = 'pending';
+    const done = a.mesh.closeWhenAcked().then(
+      () => (outcome = 'resolved'),
+      (e: unknown) => (outcome = e instanceof Error ? e.message : 'rejected'),
+    );
+    expect(a.mesh.status()).not.toBe('closed');
+    await settle();
+    await done;
+    expect(outcome).toBe('resolved');
+    expect(a.mesh.status()).toBe('closed');
+    expect(b.s.title()).toBe('last');
+    b.mesh.close();
+  });
+
+  it('closeWhenAcked() waits while the room has not answered, and close() ends the wait with closed', async () => {
+    const relay = createRelay({ onCommit: never });
+    const a = peer(relay, 'wa');
+    await settle();
+    a.s.title.set('held');
+    let outcome = 'pending';
+    const done = a.mesh.closeWhenAcked().then(
+      () => (outcome = 'resolved'),
+      (e: unknown) => (outcome = e instanceof Error ? e.message : 'rejected'),
+    );
+    await settle();
+    expect(outcome).toBe('pending');
+    expect(a.mesh.status()).not.toBe('closed');
+    a.mesh.close();
+    await settle();
+    await done;
+    expect(outcome).toBe('closed');
+    expect(a.mesh.status()).toBe('closed');
+  });
+
   it('closing with nothing outstanding keeps acked() true and does not call onEject', async () => {
     const relay = createRelay();
     const onEject = vi.fn();

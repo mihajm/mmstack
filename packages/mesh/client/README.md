@@ -628,6 +628,12 @@ or for `acked()` to read `true`, before you close. A save in storage's hands at 
 land later, and the outbox stays whole either way: when it lands after the next tab has read the
 outbox, that tab's next save is refused and it ends `ejected` with the reason `'moved'`.
 
+`closeWhenAcked()` does that wait for you: it closes once `whenAcked()`, called at that moment,
+settles, and its promise settles the same way after the close. A seat needs it for a last write:
+a seat keeps nothing on storage, so a write followed by `close()` in the same turn is never sent.
+Nothing times out. Against a relay that does not answer, or while offline, call `close()` when you
+have waited long enough. Destroying the injector still closes at once.
+
 The relay answers every write it neither echoes nor ejects, so the tail is always classified one
 round trip after a welcome. A resend of a write the room already holds comes back as `duplicate`,
 which is the acknowledgement. A `generation` drop is not a refusal: the write was stamped with a

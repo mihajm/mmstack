@@ -216,6 +216,9 @@ function build(
   const handleCrash = (): void => {
     if (destroyed) return;
     restarting = false;
+    // the failed worker is finished: a `ready` it still sends must not bring the connection back
+    if (port) closePort(port);
+    port = null as unknown as WorkerPortLike;
     dropConnection();
     if (restart === 'manual') return;
     const delay = restartDelay(attempt++);
@@ -248,7 +251,9 @@ function build(
     handshaken = false;
     const current = spawn();
     port = current;
-    current.onmessage = (ev) => onMessage(ev.data as WorkerEnvelope);
+    current.onmessage = (ev) => {
+      if (!destroyed && port === current) onMessage(ev.data as WorkerEnvelope);
+    };
     // property setters, not addEventListener (perturbs node MessagePort delivery)
     const evt = current as unknown as {
       onerror?: ((e?: unknown) => void) | null;

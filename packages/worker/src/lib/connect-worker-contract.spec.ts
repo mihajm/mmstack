@@ -90,6 +90,14 @@ function fakeWorkers(tasks: Record<string, (i: any, c: any) => any> = {}) {
 
 const injector = () => TestBed.inject(Injector);
 
+const READY = {
+  type: 'ready',
+  hostId: 'stale',
+  stores: [],
+  published: [],
+  tasks: [],
+};
+
 describe('connectWorker: port errors', () => {
   it('an error before ready is a startup failure: rejects pending tasks and respawns', async () => {
     const { spawn, spawned } = fakeWorkers({ never });
@@ -109,6 +117,47 @@ describe('connectWorker: port errors', () => {
     expect(spawned).toHaveLength(2);
     expect(spawned[0].terminated).toBe(true);
     expect(ref.connected()).toBe(true);
+    ref.destroy();
+  });
+
+  it('a worker that fails to start and then answers ready is not taken as connected', async () => {
+    const { spawn, spawned } = fakeWorkers({ add: (x: number) => x + 1 });
+    let delay = 60_000;
+    const ref = connectWorker(spawn, {
+      injector: injector(),
+      restartDelay: () => delay,
+    });
+    spawned[0].onerror?.(new Event('error'));
+    expect(ref.connected()).toBe(false);
+    expect(spawned[0].terminated).toBe(true);
+    spawned[0].onmessage?.({ data: READY });
+    await tick();
+    expect(ref.connected()).toBe(false);
+    expect(spawned).toHaveLength(1);
+    await expect(ref.runTask('add', 1)).rejects.toHaveProperty(
+      'name',
+      'WorkerCrashedError',
+    );
+    delay = 0;
+    ref.destroy();
+  });
+
+  it('a frame from a replaced worker is ignored', async () => {
+    const { spawn, spawned } = fakeWorkers({ add: (x: number) => x + 1 });
+    const ref = connectWorker(spawn, {
+      injector: injector(),
+      restartDelay: () => 0,
+    });
+    await tick();
+    expect(ref.connected()).toBe(true);
+    ref.restart();
+    expect(spawned).toHaveLength(2);
+    expect(ref.connected()).toBe(false);
+    spawned[0].onmessage?.({ data: READY });
+    expect(ref.connected()).toBe(false);
+    await tick();
+    expect(ref.connected()).toBe(true);
+    await expect(ref.runTask('add', 1)).resolves.toBe(2);
     ref.destroy();
   });
 

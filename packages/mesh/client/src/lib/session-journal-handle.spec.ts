@@ -531,6 +531,47 @@ async function written() {
   return g.map;
 }
 
+describe('sessionBoot: the origin prefix', () => {
+  const booted = async (store: JournalStore, prefix?: string) => {
+    const boot = sessionBoot({ store, key: 'k' }, {}, prefix);
+    await boot.loaded;
+    const opened = boot.open();
+    await opened.born;
+    opened.journal.close();
+    return opened.origin;
+  };
+
+  it('a minted origin starts with the prefix, and is stored with it', async () => {
+    const g = gated();
+    const origin = await booted(g.store, 'w1/');
+    expect(origin.startsWith('w1/')).toBe(true);
+    expect(origin.length).toBeGreaterThan('w1/'.length);
+    expect(await booted(g.store, 'w1/')).toBe(origin);
+  });
+
+  it('two boots under one prefix mint different origins', async () => {
+    const a = await booted(gated().store, 'w1/');
+    const b = await booted(gated().store, 'w1/');
+    expect(a).not.toBe(b);
+  });
+
+  it('a journal that holds an origin keeps it, whatever the prefix of a later boot', async () => {
+    const g = gated();
+    const origin = await booted(g.store);
+    expect(await booted(g.store, 'w2/')).toBe(origin);
+    expect(origin.startsWith('w2/')).toBe(false);
+  });
+
+  it('a memory journal mints under the prefix too', async () => {
+    const boot = sessionBoot(undefined, {}, 'w1/');
+    await boot.loaded;
+    const opened = boot.open();
+    await opened.born;
+    expect(opened.origin.startsWith('w1/')).toBe(true);
+    boot.end();
+  });
+});
+
 describe('sessionBoot: ended at each step', () => {
   it('during the delete: no read is ever issued, and the load rejects closed', async () => {
     const m = manual();

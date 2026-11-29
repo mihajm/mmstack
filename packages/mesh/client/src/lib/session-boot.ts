@@ -204,11 +204,13 @@ const bornReason = (e: unknown): string => {
  * Boots the journal under `key` in `store` (a memory journal without one): removes the old client's
  * slot under `key` unread, when the store can delete, then reads the journal. Nothing is written
  * until `open()`. A stored journal that cannot be read is left untouched and this boot runs over a
- * memory journal.
+ * memory journal. An origin minted by `open()` starts with `originPrefix`; a journal that holds an
+ * origin keeps it.
  */
 export function sessionBoot(
   outbox: { readonly store: JournalStore; readonly key: string } | undefined,
   hooks: SessionBootHooks = {},
+  originPrefix = '',
 ): SessionBoot {
   let ended = false;
   let reading = false;
@@ -281,7 +283,7 @@ export function sessionBoot(
       };
       const had = journal.state().origin;
       if (had) return { ...opened, origin: had, born: Promise.resolve() };
-      const origin = mintOrigin();
+      const origin = originPrefix + mintOrigin();
       const landed = journal.submit([{ k: 'born', origin }]);
       const stop = journal.ended();
       const born = landed

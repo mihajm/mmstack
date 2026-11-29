@@ -109,6 +109,12 @@ export type AgentSeatOptions = {
   readonly room: string;
   /** Opaque principal pseudonym — provided, never minted. One identity per seat. */
   readonly writer: string;
+  /**
+   * A string that every origin this seat mints starts with. A host that gives each writer a prefix
+   * of its own can tell at the hello whose an origin is, with nothing stored: its relay's `canJoin`
+   * compares the origin's start with the writer it authenticated.
+   */
+  readonly originPrefix?: string;
   readonly transport: MeshTransportFactory;
   /** Per-path merge policies for rebase/convergence (`lww` default). */
   readonly policies?: readonly MergePolicyEntry[];
@@ -369,7 +375,7 @@ export function agentSeat<T extends object>(
     ) === null;
 
   const start = async (): Promise<void> => {
-    const b = sessionBoot(undefined);
+    const b = sessionBoot(undefined, {}, opt.originPrefix);
     boot = b;
     let read: BootRead | undefined;
     let opened: BootOpen;

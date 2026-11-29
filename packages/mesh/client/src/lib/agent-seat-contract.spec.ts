@@ -136,6 +136,19 @@ const snapshotWelcome = (seq: number, rid: number | undefined): ServerMsg =>
   }) as ServerMsg;
 
 describe('agentSeat: direct doc writes', () => {
+  it('a seat joins under an origin that starts with originPrefix', async () => {
+    const joined: string[] = [];
+    const relay = createRelay({
+      onJoin: (_room, _ctx, origin) => joined.push(origin),
+    });
+    const a = seat(relay, 'a', { originPrefix: 'a/' });
+    await settle();
+    expect(joined).toHaveLength(1);
+    expect(joined[0].startsWith('a/')).toBe(true);
+    expect(joined[0].length).toBeGreaterThan('a/'.length);
+    a.close();
+  });
+
   it('a write straight to seat.doc reaches the room on its own, and so does the next one', async () => {
     const relay = createRelay();
     const { a, b } = await pair(relay);

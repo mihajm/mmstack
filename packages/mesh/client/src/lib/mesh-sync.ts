@@ -161,6 +161,13 @@ export type MeshSyncOptions = {
   readonly room: string;
   /** Opaque principal pseudonym — provided, never minted. */
   readonly writer: string;
+  /**
+   * A string that every origin this client mints starts with. A host that gives each writer a prefix
+   * of its own can tell at the hello whose an origin is, with nothing stored: its relay's `canJoin`
+   * compares the origin's start with the writer it authenticated. A saved outbox
+   * keeps the origin it was created with, whatever this says on a later boot.
+   */
+  readonly originPrefix?: string;
   readonly transport: MeshTransportFactory;
   /** Per-path merge policies for rebase/convergence (`lww` default). */
   readonly policies?: readonly MergePolicyEntry[];
@@ -1081,15 +1088,19 @@ export function meshSync<T extends object>(
         ? { store: opt.outbox.store, key: opt.outbox.key }
         : undefined;
     memory = !outbox;
-    const b = sessionBoot(outbox, {
-      onUnreadable: () => {
-        // a memory journal takes no place in the outbox: the lock goes to the next tab now
-        memory = true;
-        releaseLock();
-        unreadableOutbox = true;
-        changed();
+    const b = sessionBoot(
+      outbox,
+      {
+        onUnreadable: () => {
+          // a memory journal takes no place in the outbox: the lock goes to the next tab now
+          memory = true;
+          releaseLock();
+          unreadableOutbox = true;
+          changed();
+        },
       },
-    });
+      opt.originPrefix,
+    );
     boot = b;
     let read: BootRead;
     try {

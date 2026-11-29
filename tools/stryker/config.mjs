@@ -118,7 +118,8 @@ export function defineStrykerConfig({
     coverageAnalysis: 'perTest',
     mutate,
     ignorePatterns: [
-      'dist',
+      '**/dist/**',
+      '!/dist/packages/alibi/**',
       'tmp',
       'out-tsc',
       'coverage',

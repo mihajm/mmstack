@@ -23,7 +23,7 @@
       "defaultConfiguration": "production"
     },
     "test": {
-      "executor": "@nx/angular:unit-test"
+      "executor": "@mmstack/alibi-angular:unit-test"
     },
     "mutate": {
       "executor": "./tools/stryker:mutate"

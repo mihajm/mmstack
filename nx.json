@@ -27,6 +27,22 @@
         "watch": false
       }
     },
+    "@mmstack/alibi-angular:unit-test": {
+      "cache": true,
+      "dependsOn": [{ "projects": ["alibi-angular"], "target": "build" }],
+      "inputs": [
+        "default",
+        "^production",
+        "{workspaceRoot}/alibi.runner.mts",
+        "{workspaceRoot}/alibi.config.*",
+        { "dependentTasksOutputFiles": "**/*", "transitive": false }
+      ],
+      "options": {
+        "watch": false,
+        "isolate": true,
+        "runnerConfig": "alibi.runner.mts"
+      }
+    },
     "@nx/angular:package": {
       "cache": true,
       "dependsOn": ["^build"],
@@ -43,14 +59,32 @@
         }
       ]
     },
-    "mutate": {
-      "cache": false,
-      "parallelism": false
-    },
-    "mutate-report": {
-      "cache": false,
-      "parallelism": false
-    }
+    "mutate": [
+      {
+        "cache": false,
+        "parallelism": false,
+        "options": { "runner": "angular" }
+      },
+      {
+        "filter": { "projects": ["alibi", "mesh-protocol", "translate-tools"] },
+        "cache": false,
+        "parallelism": false,
+        "options": { "runner": "vitest" }
+      }
+    ],
+    "mutate-report": [
+      {
+        "cache": false,
+        "parallelism": false,
+        "options": { "runner": "angular" }
+      },
+      {
+        "filter": { "projects": ["alibi", "mesh-protocol", "translate-tools"] },
+        "cache": false,
+        "parallelism": false,
+        "options": { "runner": "vitest" }
+      }
+    ]
   },
   "generators": {
     "@nx/angular:application": {

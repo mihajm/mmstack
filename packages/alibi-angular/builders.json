@@ -1,0 +1,9 @@
+{
+  "builders": {
+    "unit-test": {
+      "implementation": "./src/lib/ng.ts",
+      "schema": "./builder.schema.json",
+      "description": "The Angular unit-test builder, with a step before it: when no test has to run, nothing is built and the stored results are reported."
+    }
+  }
+}

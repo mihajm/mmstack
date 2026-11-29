@@ -1,0 +1,9 @@
+{
+  "executors": {
+    "unit-test": {
+      "implementation": "../../dist/packages/alibi-angular/executor.mjs",
+      "schema": "./executor.schema.json",
+      "description": "The Angular unit-test executor, with a step before it: when no test has to run, nothing is built and the stored results are reported."
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "alibi",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "packages/alibi/src",
+  "projectType": "library",
+  "tags": ["scope:alibi"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": [
+        "{projectRoot}/src/**/*.ts",
+        "!{projectRoot}/src/**/*.spec.ts",
+        "!{projectRoot}/src/**/*.support.ts",
+        "{projectRoot}/tsdown.config.ts",
+        "{projectRoot}/tsconfig.json",
+        "{projectRoot}/tsconfig.lib.json",
+        "{workspaceRoot}/tsconfig.base.json",
+        "{projectRoot}/package.json",
+        { "externalDependencies": ["tsdown"] }
+      ],
+      "outputs": ["{workspaceRoot}/dist/packages/alibi"],
+      "options": {
+        "command": "tsdown",
+        "cwd": "packages/alibi"
+      }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "vitest run",
+        "cwd": "packages/alibi"
+      }
+    },
+    "mutate": {
+      "executor": "./tools/stryker:mutate"
+    },
+    "mutate-report": {
+      "executor": "./tools/stryker:mutate-report"
+    }
+  }
+}

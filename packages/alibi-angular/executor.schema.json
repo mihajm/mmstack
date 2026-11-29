@@ -1,0 +1,9 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "title": "alibi unit-test",
+  "description": "The options of @nx/angular:unit-test, handed to it unchanged; its schema's defaults are filled in by the step.",
+  "outputCapture": "direct-nodejs",
+  "type": "object",
+  "properties": {},
+  "additionalProperties": true
+}

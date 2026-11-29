@@ -1,0 +1,49 @@
+{
+  "name": "alibi-angular",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "packages/alibi-angular/src",
+  "projectType": "library",
+  "tags": ["scope:alibi"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "dependsOn": [{ "projects": ["alibi"], "target": "build" }, "link"],
+      "inputs": [
+        "{projectRoot}/src/**/*.ts",
+        "!{projectRoot}/src/**/*.spec.ts",
+        "!{projectRoot}/src/**/*.support.ts",
+        "{projectRoot}/tsdown.config.ts",
+        "{projectRoot}/tsconfig.json",
+        "{projectRoot}/tsconfig.lib.json",
+        "{workspaceRoot}/tsconfig.base.json",
+        "{projectRoot}/package.json",
+        "{projectRoot}/executors.json",
+        "{projectRoot}/executor.schema.json",
+        "{projectRoot}/builders.json",
+        "{projectRoot}/builder.schema.json",
+        { "externalDependencies": ["tsdown"] }
+      ],
+      "outputs": ["{workspaceRoot}/dist/packages/alibi-angular"],
+      "options": {
+        "command": "tsdown",
+        "cwd": "packages/alibi-angular"
+      }
+    },
+    "link": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "command": "node link.mjs",
+        "cwd": "packages/alibi-angular"
+      }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "vitest run",
+        "cwd": "packages/alibi-angular"
+      }
+    }
+  }
+}

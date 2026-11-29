@@ -103,8 +103,11 @@ class AngularVitestRunner extends VitestTestRunner {
     /** @type {any} */ (globalThis)[BRIDGE] = (/** @type {any} */ instance) => {
       vitest = instance;
     };
+    // The test target turns isolation on for alibi's result cache; a mutation run reuses nothing, so it
+    // keeps the builder's own default.
     const overrides = {
       watch: true,
+      isolate: false,
       runnerConfig: RUNNER_CONFIG,
       filter: NO_INITIAL_RUN,
     };

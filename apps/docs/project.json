@@ -65,7 +65,7 @@
       }
     },
     "test": {
-      "executor": "@angular/build:unit-test",
+      "executor": "@mmstack/alibi-angular:unit-test",
       "options": {
         "setupFiles": ["apps/docs/src/test-setup.ts"]
       }

@@ -34,7 +34,7 @@
       }
     },
     "test": {
-      "executor": "@nx/angular:unit-test",
+      "executor": "@mmstack/alibi-angular:unit-test",
       "options": {
         "watch": false
       }

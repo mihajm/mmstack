@@ -1,0 +1,30 @@
+{
+  "name": "@mmstack/alibi-angular",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Angular unit-test builder's addon for @mmstack/alibi.",
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "executors": "./executors.json",
+  "builders": "./builders.json",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mihajm/mmstack.git",
+    "directory": "packages/alibi-angular"
+  },
+  "peerDependencies": {
+    "@mmstack/alibi": "0.0.0",
+    "@angular/build": "^22.0.0",
+    "@nx/angular": "^24.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@nx/angular": {
+      "optional": true
+    }
+  },
+  "sideEffects": false
+}

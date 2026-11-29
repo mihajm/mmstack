@@ -67,7 +67,7 @@
       }
     },
     "test": {
-      "executor": "@angular/build:unit-test"
+      "executor": "@mmstack/alibi-angular:unit-test"
     }
   }
 }

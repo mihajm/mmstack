@@ -18,6 +18,9 @@
     "lib": ["esnext", "dom"],
     "skipLibCheck": true,
     "paths": {
+      "@mmstack/alibi/addon": ["./packages/alibi/src/lib/addon.ts"],
+      "@mmstack/alibi/testing": ["./packages/alibi/src/testing.ts"],
+      "@mmstack/alibi-angular": ["./packages/alibi-angular/src/index.ts"],
       "@mmstack/form-adapters": ["./packages/form/adapters/src/index.ts"],
       "@mmstack/form-core": ["./packages/form/core/src/index.ts"],
       "@mmstack/form-material": ["./packages/form/material/src/index.ts"],

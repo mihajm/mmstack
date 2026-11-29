@@ -1,0 +1,22 @@
+{
+  "name": "@mmstack/alibi",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A per-test result cache for vitest.",
+  "type": "module",
+  "bin": {
+    "alibi": "./cli.mjs"
+  },
+  "exports": {
+    ".": "./plugin.mjs",
+    "./addon": "./addon.mjs",
+    "./package.json": "./package.json"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mihajm/mmstack.git",
+    "directory": "packages/alibi"
+  },
+  "sideEffects": false
+}

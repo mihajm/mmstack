@@ -127,6 +127,34 @@ describe('meshSync identity and membership', () => {
     mesh.close();
   });
 
+  it('says hello under an origin that starts with originPrefix', async () => {
+    const socket = wire();
+    const mesh = peer(socket.transport, { originPrefix: 'w/' });
+    await settle();
+    const hello = socket.sent.find((msg) => msg.t === 'hello');
+    expect(mesh.origin()?.startsWith('w/')).toBe(true);
+    expect(hello?.origin).toBe(mesh.origin());
+    mesh.close();
+  });
+
+  it('a relay whose canJoin reads the prefix admits the writer and refuses another', async () => {
+    const relay = createRelay({
+      canJoin: (ctx, _room, origin) => origin.startsWith(`${ctx.writer}/`),
+    });
+    const own = peer(directTransport(relay, { writer: 'w' }), {
+      originPrefix: 'w/',
+    });
+    const other = peer(directTransport(relay, { writer: 'w' }), {
+      originPrefix: 'x/',
+    });
+    await settle();
+    expect(own.status()).toBe('live');
+    expect(other.status()).toBe('ejected');
+    expect(other.health().reason).toBe('unauthorized');
+    own.close();
+    other.close();
+  });
+
   it('tracks quiet members independently of presence and removes departed members', async () => {
     const relay = createRelay();
     const connect = directTransport(relay, { writer: 'w' });

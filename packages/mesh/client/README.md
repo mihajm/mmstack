@@ -193,7 +193,11 @@ the outbox. The new tab's next save is then refused, and its handle ends `ejecte
 an earlier write that has already started, so over idb-keyval this is not expected.
 
 The saved outbox also keeps this client's origin, so every boot that reads it continues as the same
-client: one origin per saved outbox, stable across reloads. Two keys are written, `<key>:log` and
+client: one origin per saved outbox, stable across reloads. Pass `originPrefix` to make every origin
+this client mints start with a string of yours. A host that gives each writer its own prefix can
+then check at the hello whose an origin is, with nothing stored: its relay's `canJoin` compares the
+start of the origin with the writer it authenticated. `agentSeat` takes the same option. An outbox
+that already holds an origin keeps it, so set the prefix before the first boot, or clear the outbox. Two keys are written, `<key>:log` and
 `<key>:snap`, and nothing is deleted from them. An outbox saved by an earlier version of this
 library under `key` itself is not read: it is deleted unread at each boot, when the store can
 delete, and the writes it held are not sent.

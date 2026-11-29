@@ -1,6 +1,6 @@
 {
   "name": "@mmstack/mesh",
-  "version": "22.16.0",
+  "version": "22.16.1",
   "description": "Local-first sync for signal stores: multi-writer, offline-capable, reads like a local store.",
   "keywords": [
     "angular",

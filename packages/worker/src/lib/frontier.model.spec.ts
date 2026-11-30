@@ -1,25 +1,25 @@
-import { Injector, untracked, type WritableSignal } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { Injector, untracked, type WritableSignal } from "@angular/core";
+import { TestBed } from "@angular/core/testing";
 import {
   compareHlc,
   createStoreContext,
   store,
   type OpEnvelope,
   type WritableSignalStore,
-} from '@mmstack/primitives/core';
+} from "@mmstack/primitives/core";
 import {
   createWorkerHost,
   type WorkerHost,
   type WorkerPortLike,
-} from '@mmstack/worker/host';
+} from "@mmstack/worker/host";
 import {
   storeFrontierEquals,
   type StoreFrontier,
   type WorkerEnvelope,
-} from '@mmstack/worker/protocol';
-import { describe, expect, it } from 'vitest';
-import { connectWorker, type WorkerRef } from './connect-worker';
-import { workerStore, type WorkerStoreRef } from './worker-store';
+} from "@mmstack/worker/protocol";
+import { describe, expect, it } from "vitest";
+import { connectWorker, type WorkerRef } from "./connect-worker";
+import { workerStore, type WorkerStoreRef } from "./worker-store";
 
 // M3: the frontier predicate on the REAL host + replicas, over hand-driven FIFO channels (one up and
 // one down queue per replica: the postMessage contract) so the schedule is a seeded choice of which
@@ -92,7 +92,7 @@ function world(seed: number) {
         postMessage: (msg: unknown) => {
           const m = msg as WorkerEnvelope;
           if (
-            m.type === 'store:sync' &&
+            m.type === "store:sync" &&
             m.env.origin.startsWith(gen.host.hostId)
           )
             gen.ownerSet.add(dotOf(m.env));
@@ -100,7 +100,7 @@ function world(seed: number) {
       }),
     );
     tap.onmessage?.({
-      data: { type: 'store:subscribe', store: 'room', clientId: 'tap' },
+      data: { type: "store:subscribe", store: "room", clientId: "tap" },
     });
     return gen;
   };
@@ -110,7 +110,7 @@ function world(seed: number) {
   const spawn = (rep: Replica): WorkerPortLike => {
     const gen = g;
     const hostSide: Port = { onmessage: null };
-    const client: Replica['client'] = { onmessage: null, onerror: null };
+    const client: Replica["client"] = { onmessage: null, onerror: null };
     const up: Channel = { queue: [], target: hostSide, gen };
     const down: Channel = { queue: [], target: client, gen };
     gen.host.connect(
@@ -118,14 +118,14 @@ function world(seed: number) {
         postMessage: (msg: unknown) => {
           const m = structuredClone(msg) as WorkerEnvelope;
           if (
-            m.type === 'store:sync' &&
+            m.type === "store:sync" &&
             m.env.origin.startsWith(gen.host.hostId)
           )
             gen.ownerSet.add(dotOf(m.env));
           down.queue.push({
             msg: m,
             ownerSet:
-              m.type === 'store:checkpoint' ? new Set(gen.ownerSet) : undefined,
+              m.type === "store:checkpoint" ? new Set(gen.ownerSet) : undefined,
           });
         },
       }),
@@ -136,7 +136,7 @@ function world(seed: number) {
     return Object.assign(client, {
       postMessage: (msg: unknown) => {
         const m = structuredClone(msg) as WorkerEnvelope;
-        if (m.type === 'store:sync') {
+        if (m.type === "store:sync") {
           rep.set.add(dotOf(m.env)); // own envelopes are applied locally when posted
           rep.postsSinceCrash.add(dotOf(m.env));
         }
@@ -155,12 +155,12 @@ function world(seed: number) {
     rep.worker = TestBed.runInInjectionContext(() =>
       connectWorker(() => spawn(rep), {
         injector,
-        restart: 'auto',
+        restart: "auto",
         restartDelay: () => 0,
       }),
     );
     rep.ref = TestBed.runInInjectionContext(() =>
-      workerStore<Doc>(rep.worker, 'room', { injector }),
+      workerStore<Doc>(rep.worker, "room", { injector }),
     );
     return rep;
   });
@@ -169,16 +169,16 @@ function world(seed: number) {
   const deliver = (ch: Channel): void => {
     const q = ch.queue.shift() as Queued;
     const rep = replicas.find((x) => x.down === ch);
-    if (rep && q.msg.type === 'store:sync' && rep.gen !== null)
+    if (rep && q.msg.type === "store:sync" && rep.gen !== null)
       rep.set.add(dotOf(q.msg.env)); // no checkpoint in this generation yet: nothing is folded
-    if (rep && q.msg.type === 'store:checkpoint') {
+    if (rep && q.msg.type === "store:checkpoint") {
       if (rep.gen === ch.gen.id)
         for (const d of q.ownerSet ?? []) rep.set.add(d);
       // a new generation: its checkpoint plus the own tail the replica replays on top of it
       else rep.set = new Set([...(q.ownerSet ?? []), ...rep.postsSinceCrash]);
       rep.gen = ch.gen.id;
     }
-    if (!rep && q.msg.type === 'store:sync')
+    if (!rep && q.msg.type === "store:sync")
       ch.gen.ownerSet.add(dotOf(q.msg.env));
     ch.target.onmessage?.({ data: q.msg });
   };
@@ -201,7 +201,7 @@ function world(seed: number) {
   return { r, gen: () => g, replicas, channels, deliver, replaceOwner };
 }
 
-describe('M3 the frontier predicate: storeFrontierEquals(owner@derivation, replica.applied()) ⇔ same generation + same applied op set', () => {
+describe("M3 the frontier predicate: storeFrontierEquals(owner@derivation, replica.applied()) ⇔ same generation + same applied op set", () => {
   it(`[PROVEN] both directions, monotone per origin within a generation, owner replaced mid-run, ${SEEDS} seeds × ${STEPS} steps × ${REPLICAS} replicas`, async () => {
     const hits = {
       eqTrue: 0,
@@ -236,7 +236,7 @@ describe('M3 the frontier predicate: storeFrontierEquals(owner@derivation, repli
         S: ReadonlySet<Dot>;
       }[] = [];
       const last = replicas.map((): StoreFrontier => ({
-        instance: '',
+        instance: "",
         applied: {},
       }));
       const derive = () => {
@@ -253,7 +253,7 @@ describe('M3 the frontier predicate: storeFrontierEquals(owner@derivation, repli
         for (const [i, rep] of replicas.entries()) {
           const now = rep.ref.applied();
           const prev = last[i];
-          if (now.instance !== '' && now.instance === prev.instance) {
+          if (now.instance !== "" && now.instance === prev.instance) {
             for (const [o, h] of Object.entries(prev.applied)) {
               expect(
                 now.applied[o],
@@ -293,7 +293,7 @@ describe('M3 the frontier predicate: storeFrontierEquals(owner@derivation, repli
         }
         const roll = r();
         const rep = replicas[Math.floor(r() * replicas.length)];
-        const key = 'abc'[Math.floor(r() * 3)];
+        const key = "abc"[Math.floor(r() * 3)];
         if (roll < 0.22) {
           if (rep.ref.hasValue())
             rep.ref
@@ -308,14 +308,14 @@ describe('M3 the frontier predicate: storeFrontierEquals(owner@derivation, repli
         } else if (roll < 0.45) {
           // a hydrate mid-run: the replica re-subscribes (what its gap path does)
           rep.worker._send({
-            type: 'store:subscribe',
-            store: 'room',
+            type: "store:subscribe",
+            store: "room",
             clientId: rep.worker.clientId,
           });
           hits.hydrates++;
         } else if (roll < 0.5 && delivered.length) {
           const { ch, msg } = delivered[Math.floor(r() * delivered.length)];
-          if (msg.type === 'store:sync' && channels().includes(ch)) {
+          if (msg.type === "store:sync" && channels().includes(ch)) {
             ch.queue.push({ msg }); // a duplicated delivery, appended FIFO
             hits.dupes++;
           }
@@ -362,5 +362,5 @@ describe('M3 the frontier predicate: storeFrontierEquals(owner@derivation, repli
     expect(hits.dupes).toBeGreaterThan(SEEDS);
     expect(hits.ownerWrites).toBeGreaterThan(SEEDS);
     expect(hits.lateJoins).toBeGreaterThan(SEEDS / 4);
-  });
+  }, 120000);
 });

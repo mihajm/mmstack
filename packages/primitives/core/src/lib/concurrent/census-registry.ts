@@ -44,7 +44,8 @@ export interface CensusOptions {
    * enrolment, for a member that enrols pending): a window-relative deadline would silently extend
    * a late enrollee's, which is the opposite of what a backstop is for. Settling clears a breach,
    * and going pending again starts a fresh budget. The clock runs while the census is observed;
-   * a boundary always observes it. Absent by default; a census without
+   * a boundary always observes it. Registering never reads the member: its first read is on the
+   * next microtask, so a member can register while it is still being built. Absent by default; a census without
    * one has no liveness of its own and relies entirely on its members settling.
    *
    * Non-readiness members (enrolled facades, indicator-only members) are deliberately NOT armed:
@@ -189,11 +190,22 @@ export function createCensus(options: CensusOptions = {}): CensusRegistry {
       }
       return pending && fired() === stretch;
     });
-    // a member that registers pending starts its first stretch at registration
-    untracked(breached);
+    // A member that registers pending starts its first stretch at registration. It is read on the
+    // next microtask, never here: a member often registers while it is being built, and reading it
+    // on that stack can re-enter the computation that is building it.
+    let left = false;
+    queueMicrotask(() => {
+      if (left) return;
+      try {
+        untracked(breached);
+      } catch {
+        // nobody is asking here: the member rethrows to its next reader
+      }
+    });
     return {
       member: withSettlementDeadline(member, breached, deadline.ms),
       cancel: () => {
+        left = true;
         cancelClock?.();
         cancelClock = undefined;
       },

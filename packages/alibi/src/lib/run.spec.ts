@@ -195,6 +195,7 @@ async function go(dir: string, o: Go = {}): Promise<Out> {
         include: ['**/*.spec.ts'],
         fsModuleCache: false,
         maxWorkers: 2,
+        slowTestThreshold: Infinity,
         env: { LOADS: loads },
         ...o.test,
       },

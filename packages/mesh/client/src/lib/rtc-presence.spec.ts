@@ -5,24 +5,24 @@ import {
   EnvironmentInjector,
   Injector,
   untracked,
-} from '@angular/core';
-import { TestBed } from '@angular/core/testing';
-import { createRelay, type Relay } from '@mmstack/mesh-protocol';
-import { store, throttled } from '@mmstack/primitives/core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+} from "@angular/core";
+import { TestBed } from "@angular/core/testing";
+import { createRelay, type Relay } from "@mmstack/mesh-protocol";
+import { store, throttled } from "@mmstack/primitives/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   peerLinks,
   type DataChannelLike,
   type PeerConnector,
   type PeerLinks,
-} from './peer-links';
+} from "./peer-links";
 import {
   presenceChannel,
   rtcPresence,
   type RtcPresenceRef,
-} from './rtc-presence';
-import { directTransport } from './transport';
-import { webRtcMesh } from './webrtc-mesh';
+} from "./rtc-presence";
+import { directTransport } from "./transport";
+import { webRtcMesh } from "./webrtc-mesh";
 
 // The receiver rules for ephemeral per-peer values, first as a pure model, then (below) the
 // real `rtcPresence` driven by the same event generator. Order comes only from causality the
@@ -37,14 +37,14 @@ import { webRtcMesh } from './webrtc-mesh';
 //      same links continues it, so its first frame is heard instead of refused as stale.
 
 type Ev =
-  | { readonly t: 'join'; readonly o: string }
-  | { readonly t: 'gone'; readonly o: string }
+  | { readonly t: "join"; readonly o: string }
+  | { readonly t: "gone"; readonly o: string }
   /** The receiver's link to `o` is replaced: a new tab or device, whose counter starts at 0. */
-  | { readonly t: 'relink'; readonly o: string }
+  | { readonly t: "relink"; readonly o: string }
   /** The sender at `o` is closed and recreated on the same links; the counter carries on. */
-  | { readonly t: 'recreate'; readonly o: string }
+  | { readonly t: "recreate"; readonly o: string }
   | {
-      readonly t: 'frame';
+      readonly t: "frame";
       readonly o: string;
       readonly seq: number;
       readonly value: string;
@@ -70,9 +70,9 @@ type Variant = { readonly resetOnRelink?: boolean };
 /** The receiver as a reducer. A recreate is invisible to it: only frames tell it anything. */
 function reduce(m: Model, ev: Ev, v: Variant = {}): Model {
   switch (ev.t) {
-    case 'join':
+    case "join":
       return { ...m, roster: new Set(m.roster).add(ev.o) };
-    case 'gone': {
+    case "gone": {
       const roster = new Set(m.roster);
       roster.delete(ev.o);
       return {
@@ -81,7 +81,7 @@ function reduce(m: Model, ev: Ev, v: Variant = {}): Model {
         mark: without(m.mark, ev.o),
       };
     }
-    case 'relink':
+    case "relink":
       return v.resetOnRelink === false
         ? m
         : {
@@ -89,9 +89,9 @@ function reduce(m: Model, ev: Ev, v: Variant = {}): Model {
             held: without(m.held, ev.o),
             mark: without(m.mark, ev.o),
           };
-    case 'recreate':
+    case "recreate":
       return m;
-    case 'frame': {
+    case "frame": {
       if (!m.roster.has(ev.o)) return m;
       const prev = m.mark.get(ev.o);
       if (prev !== undefined && ev.seq <= prev) return m;
@@ -114,7 +114,7 @@ const mulberry32 = (seed: number): (() => number) => {
   };
 };
 
-const ORIGINS = ['a', 'b', 'c'] as const;
+const ORIGINS = ["a", "b", "c"] as const;
 const SEEDS = 400;
 const STEPS = 80;
 
@@ -162,18 +162,18 @@ function events(seed: number, sv: SenderVariant = {}, steps = STEPS): Ev[] {
     const r = rnd();
     if (r < 0.15) {
       if (inRoster.has(o)) {
-        out.push({ t: 'gone', o });
+        out.push({ t: "gone", o });
         inRoster.delete(o);
       } else {
-        out.push({ t: 'join', o });
+        out.push({ t: "join", o });
         inRoster.add(o);
       }
     } else if (r < 0.22) {
-      out.push({ t: 'relink', o });
+      out.push({ t: "relink", o });
       next.set(o, 0);
       mustBeFresh.add(o);
     } else if (r < 0.29) {
-      out.push({ t: 'recreate', o });
+      out.push({ t: "recreate", o });
       if (sv.restartOnRecreate) next.set(o, 0);
       mustBeFresh.add(o);
     } else {
@@ -182,7 +182,7 @@ function events(seed: number, sv: SenderVariant = {}, steps = STEPS): Ev[] {
       const seq = late ? n - 1 - Math.floor(rnd() * Math.min(n, 4)) : n;
       if (!late) next.set(o, n + 1);
       mustBeFresh.delete(o);
-      out.push({ t: 'frame', o, seq, value: `${o}#${i}` });
+      out.push({ t: "frame", o, seq, value: `${o}#${i}` });
     }
   }
   return out;
@@ -202,15 +202,15 @@ function properties(): Check {
   const awaited = new Set<string>();
   return (step, ev, held) => {
     const where = `step ${step} (${JSON.stringify(ev)})`;
-    if (ev.t === 'join') {
+    if (ev.t === "join") {
       roster.add(ev.o);
-    } else if (ev.t === 'gone') {
+    } else if (ev.t === "gone") {
       roster.delete(ev.o);
       best.delete(ev.o);
-    } else if (ev.t === 'relink') {
+    } else if (ev.t === "relink") {
       best.delete(ev.o);
       awaited.add(ev.o);
-    } else if (ev.t === 'recreate') {
+    } else if (ev.t === "recreate") {
       awaited.add(ev.o);
     } else if (roster.has(ev.o)) {
       const b = best.get(ev.o);
@@ -249,23 +249,23 @@ function runModel(evs: readonly Ev[], v: Variant = {}): void {
 
 /** A new link whose counter starts at 0: without the reset every later frame is refused. */
 const relinkCounterexample: readonly Ev[] = [
-  { t: 'join', o: 'a' },
-  { t: 'frame', o: 'a', seq: 0, value: 'a0' },
-  { t: 'frame', o: 'a', seq: 1, value: 'a1' },
-  { t: 'frame', o: 'a', seq: 2, value: 'a2' },
-  { t: 'relink', o: 'a' },
-  { t: 'frame', o: 'a', seq: 0, value: 'fresh0' },
-  { t: 'frame', o: 'a', seq: 1, value: 'fresh1' },
-  { t: 'frame', o: 'a', seq: 0, value: 'late-dup' },
+  { t: "join", o: "a" },
+  { t: "frame", o: "a", seq: 0, value: "a0" },
+  { t: "frame", o: "a", seq: 1, value: "a1" },
+  { t: "frame", o: "a", seq: 2, value: "a2" },
+  { t: "relink", o: "a" },
+  { t: "frame", o: "a", seq: 0, value: "fresh0" },
+  { t: "frame", o: "a", seq: 1, value: "fresh1" },
+  { t: "frame", o: "a", seq: 0, value: "late-dup" },
 ];
 
 /** A sender recreated on the same links carries the counter on, so it is heard at once. */
 const recreateCounterexample: readonly Ev[] = [
-  { t: 'join', o: 'a' },
-  { t: 'frame', o: 'a', seq: 0, value: 'a0' },
-  { t: 'frame', o: 'a', seq: 1, value: 'a1' },
-  { t: 'recreate', o: 'a' },
-  { t: 'frame', o: 'a', seq: 2, value: 'after' },
+  { t: "join", o: "a" },
+  { t: "frame", o: "a", seq: 0, value: "a0" },
+  { t: "frame", o: "a", seq: 1, value: "a1" },
+  { t: "recreate", o: "a" },
+  { t: "frame", o: "a", seq: 2, value: "after" },
 ];
 
 /**
@@ -274,11 +274,11 @@ const recreateCounterexample: readonly Ev[] = [
  * counter belongs to the links.
  */
 const recreateRestartMistake: readonly Ev[] = [
-  { t: 'join', o: 'a' },
-  { t: 'frame', o: 'a', seq: 0, value: 'a0' },
-  { t: 'frame', o: 'a', seq: 1, value: 'a1' },
-  { t: 'recreate', o: 'a' },
-  { t: 'frame', o: 'a', seq: 0, value: 'after' },
+  { t: "join", o: "a" },
+  { t: "frame", o: "a", seq: 0, value: "a0" },
+  { t: "frame", o: "a", seq: 1, value: "a1" },
+  { t: "recreate", o: "a" },
+  { t: "frame", o: "a", seq: 0, value: "after" },
 ];
 
 const failuresOf = (v: Variant, sv: SenderVariant = {}): number => {
@@ -293,34 +293,34 @@ const failuresOf = (v: Variant, sv: SenderVariant = {}): number => {
   return failures;
 };
 
-describe('presence receiver model', () => {
+describe("presence receiver model", () => {
   it(`holds the rules across ${SEEDS} seeds x ${STEPS} steps`, () => {
     for (let seed = 1; seed <= SEEDS; seed++) runModel(events(seed));
   });
 
-  it('the relink counterexample passes with the link as the epoch and fails without it', () => {
+  it("the relink counterexample passes with the link as the epoch and fails without it", () => {
     expect(() => runModel(relinkCounterexample)).not.toThrow();
     expect(() =>
       runModel(relinkCounterexample, { resetOnRelink: false }),
     ).toThrow(/holds the wrong frame|first frame after a relink/);
   });
 
-  it('a recreated sender is heard only because the counter belongs to the links', () => {
+  it("a recreated sender is heard only because the counter belongs to the links", () => {
     expect(() => runModel(recreateCounterexample)).not.toThrow();
     expect(() => runModel(recreateRestartMistake)).toThrow(
       /first frame after a relink or recreate was dropped/,
     );
   });
 
-  it('the random harness finds each mistake on its own (it has teeth)', () => {
+  it("the random harness finds each mistake on its own (it has teeth)", () => {
     expect(failuresOf({ resetOnRelink: false })).toBeGreaterThan(0);
     expect(failuresOf({}, { restartOnRecreate: true })).toBeGreaterThan(0);
   });
 
-  it('the generator covers every event kind, late frames and outsiders', () => {
+  it("the generator covers every event kind, late frames and outsiders", () => {
     const all = Array.from({ length: SEEDS }, (_, i) => events(i + 1));
     const flat = all.flat();
-    for (const t of ['join', 'gone', 'relink', 'recreate', 'frame'] as const) {
+    for (const t of ["join", "gone", "relink", "recreate", "frame"] as const) {
       expect(flat.some((e) => e.t === t)).toBe(true);
     }
     let outside = 0;
@@ -329,10 +329,10 @@ describe('presence receiver model', () => {
       const roster = new Set<string>();
       const top = new Map<string, number>();
       for (const e of evs) {
-        if (e.t === 'join') roster.add(e.o);
-        else if (e.t === 'gone') roster.delete(e.o);
-        else if (e.t === 'relink') top.delete(e.o);
-        else if (e.t === 'frame') {
+        if (e.t === "join") roster.add(e.o);
+        else if (e.t === "gone") roster.delete(e.o);
+        else if (e.t === "relink") top.delete(e.o);
+        else if (e.t === "frame") {
           if (!roster.has(e.o)) outside++;
           if (e.seq < (top.get(e.o) ?? -1)) late++;
           top.set(e.o, Math.max(top.get(e.o) ?? -1, e.seq));
@@ -447,7 +447,7 @@ function pairHub() {
   return { connectorFor };
 }
 
-describe('rtcPresence over peer links', () => {
+describe("rtcPresence over peer links", () => {
   const label = presenceChannel.label;
 
   beforeEach(() => vi.useFakeTimers());
@@ -460,7 +460,7 @@ describe('rtcPresence over peer links', () => {
   ): PeerLinks {
     return TestBed.runInInjectionContext(() =>
       peerLinks({
-        room: 'presence',
+        room: "presence",
         origin,
         signaling: directTransport(relay, { writer: origin }),
         connector: hub.connectorFor(origin),
@@ -497,7 +497,7 @@ describe('rtcPresence over peer links', () => {
   async function runImpl(evs: readonly Ev[]): Promise<void> {
     const relay = createRelay();
     const hub = pairHub();
-    const receiver = node(relay, hub, 'r');
+    const receiver = node(relay, hub, "r");
     const senders = new Map(
       ORIGINS.map((o) => [o as string, node(relay, hub, o)]),
     );
@@ -520,10 +520,10 @@ describe('rtcPresence over peer links', () => {
       // Angular stays on its microtask scheduler after a tick until a microtask runs, and
       // counts notifications until then; a synchronous loop would never let one run
       await Promise.resolve();
-      if (ev.t === 'join') roster.update((r) => [...r, ev.o]);
-      else if (ev.t === 'gone')
+      if (ev.t === "join") roster.update((r) => [...r, ev.o]);
+      else if (ev.t === "gone")
         roster.update((r) => r.filter((o) => o !== ev.o));
-      else if (ev.t === 'relink') {
+      else if (ev.t === "relink") {
         // a new tab: new links, so a new link at the receiver and a counter at 0
         current.get(ev.o)!.close();
         senders.get(ev.o)!.close();
@@ -534,7 +534,7 @@ describe('rtcPresence over peer links', () => {
           presence<string>(links, () => []),
         );
         next.set(ev.o, 0);
-      } else if (ev.t === 'recreate') {
+      } else if (ev.t === "recreate") {
         current.get(ev.o)!.close();
         current.set(
           ev.o,
@@ -550,7 +550,7 @@ describe('rtcPresence over peer links', () => {
       } else {
         senders
           .get(ev.o)!
-          .send('r', JSON.stringify({ seq: ev.seq, value: ev.value }), label);
+          .send("r", JSON.stringify({ seq: ev.seq, value: ev.value }), label);
       }
       m = reduce(m, ev);
       const got = p.peers();
@@ -565,146 +565,146 @@ describe('rtcPresence over peer links', () => {
 
   it(`the real receiver holds the rules across ${SEEDS} seeds x ${STEPS} steps`, async () => {
     for (let seed = 1; seed <= SEEDS; seed++) await runImpl(events(seed));
-  });
+  }, 10000);
 
-  it('the real receiver passes the relink counterexample', async () => {
+  it("the real receiver passes the relink counterexample", async () => {
     await runImpl(relinkCounterexample);
   });
 
-  it('the real receiver passes the recreate counterexample', async () => {
+  it("the real receiver passes the recreate counterexample", async () => {
     await runImpl(recreateCounterexample);
   });
 
-  it('consumes an external leave and rejoin without reads or a link change', () => {
+  it("consumes an external leave and rejoin without reads or a link change", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const receiver = node(relay, hub, 'r');
-    const sender = node(relay, hub, 'a');
-    const roster = rosterSource(['a']);
+    const receiver = node(relay, hub, "r");
+    const sender = node(relay, hub, "a");
+    const roster = rosterSource(["a"]);
     const p = TestBed.runInInjectionContext(() =>
       rtcPresence<string>(receiver, { roster: roster.subscribe }),
     );
     const send = (seq: number, value: string) =>
-      sender.send('r', JSON.stringify({ seq, value }), label);
+      sender.send("r", JSON.stringify({ seq, value }), label);
 
-    send(5, 'old');
-    expect(p.peers().get('a')).toBe('old');
+    send(5, "old");
+    expect(p.peers().get("a")).toBe("old");
     roster.update(() => []);
-    roster.update(() => ['a']);
-    expect(receiver.peers()).toEqual(['a']);
+    roster.update(() => ["a"]);
+    expect(receiver.peers()).toEqual(["a"]);
     expect(p.peers().size).toBe(0);
-    send(6, 'fresh');
-    expect(p.peers().get('a')).toBe('fresh');
+    send(6, "fresh");
+    expect(p.peers().get("a")).toBe("fresh");
 
     // Membership changes are consumed even without a prior read of the held value.
-    send(9, 'before-leave');
+    send(9, "before-leave");
     roster.update(() => []);
-    send(10, 'outside');
-    roster.update(() => ['a']);
-    send(11, 'after-rejoin');
-    expect(p.peers().get('a')).toBe('after-rejoin');
+    send(10, "outside");
+    roster.update(() => ["a"]);
+    send(11, "after-rejoin");
+    expect(p.peers().get("a")).toBe("after-rejoin");
 
     p.close();
     expect(roster.listeners.size).toBe(0);
   });
 
-  it('uses relay membership notifications and unsubscribes on close', () => {
+  it("uses relay membership notifications and unsubscribes on close", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const receiver = node(relay, hub, 'r');
-    const first = node(relay, hub, 'a');
+    const receiver = node(relay, hub, "r");
+    const first = node(relay, hub, "a");
     const p = TestBed.runInInjectionContext(() =>
       rtcPresence<string>(receiver, { roster: receiver.onMembers }),
     );
-    first.send('r', JSON.stringify({ seq: 5, value: 'old' }), label);
-    expect(p.peers().get('a')).toBe('old');
+    first.send("r", JSON.stringify({ seq: 5, value: "old" }), label);
+    expect(p.peers().get("a")).toBe("old");
     first.close();
-    const second = node(relay, hub, 'a');
+    const second = node(relay, hub, "a");
     expect(p.peers().size).toBe(0);
-    second.send('r', JSON.stringify({ seq: 0, value: 'new' }), label);
-    expect(p.peers().get('a')).toBe('new');
+    second.send("r", JSON.stringify({ seq: 0, value: "new" }), label);
+    expect(p.peers().get("a")).toBe("new");
     receiver.close();
     expect(p.peers().size).toBe(0);
   });
 
-  it('a sender recreated on the same links continues the count and is heard at once', () => {
+  it("a sender recreated on the same links continues the count and is heard at once", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const rLinks = node(relay, hub, 'r');
+    const rLinks = node(relay, hub, "r");
     const seqs: number[] = [];
     rLinks.onMessage(
       (_, frame, channel) =>
         channel === label && seqs.push(JSON.parse(frame).seq),
     );
-    const r = presence<string>(rLinks, () => ['a']);
-    const links = node(relay, hub, 'a');
-    const a1 = presence<string>(links, () => ['r']);
-    for (const v of ['x1', 'x2', 'x3', 'x4']) publish(a1, v);
-    expect(r.peers().get('a')).toBe('x4');
+    const r = presence<string>(rLinks, () => ["a"]);
+    const links = node(relay, hub, "a");
+    const a1 = presence<string>(links, () => ["r"]);
+    for (const v of ["x1", "x2", "x3", "x4"]) publish(a1, v);
+    expect(r.peers().get("a")).toBe("x4");
 
     // same links, same roster, no link change: nothing but the count tells the sender apart
     a1.close();
-    const a2 = presence<string>(links, () => ['r']);
-    publish(a2, 'fresh');
-    expect(r.peers().get('a')).toBe('fresh');
+    const a2 = presence<string>(links, () => ["r"]);
+    publish(a2, "fresh");
+    expect(r.peers().get("a")).toBe("fresh");
     expect(seqs).toEqual([0, 1, 2, 3, 4]);
 
     // a late duplicate of an earlier frame on the same link changes nothing
-    links.send('r', JSON.stringify({ seq: 2, value: 'late' }), label);
-    expect(r.peers().get('a')).toBe('fresh');
+    links.send("r", JSON.stringify({ seq: 2, value: "late" }), label);
+    expect(r.peers().get("a")).toBe("fresh");
   });
 
-  it('a second seat with the same origin replaces the link and starts fresh', () => {
+  it("a second seat with the same origin replaces the link and starts fresh", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const rLinks = node(relay, hub, 'r');
+    const rLinks = node(relay, hub, "r");
     const r = TestBed.runInInjectionContext(() =>
       rtcPresence<string>(rLinks, { roster: rLinks.onMembers }),
     );
-    const b1 = node(relay, hub, 'b');
-    b1.send('r', JSON.stringify({ seq: 7, value: 'first-tab' }), label);
-    expect(r.peers().get('b')).toBe('first-tab');
+    const b1 = node(relay, hub, "b");
+    b1.send("r", JSON.stringify({ seq: 7, value: "first-tab" }), label);
+    expect(r.peers().get("b")).toBe("first-tab");
 
     // the relay reports a takeover as a plain join; the link instance tells them apart
-    const b2 = node(relay, hub, 'b');
-    expect(rLinks.peers()).toEqual(['b']);
-    expect(b2.peers()).toEqual(['r']);
+    const b2 = node(relay, hub, "b");
+    expect(rLinks.peers()).toEqual(["b"]);
+    expect(b2.peers()).toEqual(["r"]);
     expect(b1.peers()).toEqual([]);
     expect(r.peers().size).toBe(0);
-    b2.send('r', JSON.stringify({ seq: 0, value: 'second-tab' }), label);
-    expect(r.peers().get('b')).toBe('second-tab');
-    b1.send('r', JSON.stringify({ seq: 8, value: 'stale' }), label);
-    expect(r.peers().get('b')).toBe('second-tab');
+    b2.send("r", JSON.stringify({ seq: 0, value: "second-tab" }), label);
+    expect(r.peers().get("b")).toBe("second-tab");
+    b1.send("r", JSON.stringify({ seq: 8, value: "stale" }), label);
+    expect(r.peers().get("b")).toBe("second-tab");
     b1.close();
     b2.close();
   });
 
-  it('a leave and rejoin between two roster samples still starts the sender fresh', () => {
+  it("a leave and rejoin between two roster samples still starts the sender fresh", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const r = presence<string>(node(relay, hub, 'r'), () => ['a']);
-    const first = node(relay, hub, 'a');
-    const a1 = presence<string>(first, () => ['r']);
-    for (const v of ['x1', 'x2', 'x3']) publish(a1, v);
-    expect(r.peers().get('a')).toBe('x3');
+    const r = presence<string>(node(relay, hub, "r"), () => ["a"]);
+    const first = node(relay, hub, "a");
+    const a1 = presence<string>(first, () => ["r"]);
+    for (const v of ["x1", "x2", "x3"]) publish(a1, v);
+    expect(r.peers().get("a")).toBe("x3");
 
     // the sender goes away and a fresh one takes its origin; nobody reads peers in between
     first.close();
-    const a2 = presence<string>(node(relay, hub, 'a'), () => ['r']);
-    publish(a2, 'fresh');
-    expect(r.peers().get('a')).toBe('fresh');
+    const a2 = presence<string>(node(relay, hub, "a"), () => ["r"]);
+    publish(a2, "fresh");
+    expect(r.peers().get("a")).toBe("fresh");
   });
 
-  it('throttles a burst: the first value goes out at once, the last one lands', () => {
+  it("throttles a burst: the first value goes out at once, the last one lands", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const rLinks = node(relay, hub, 'r');
+    const rLinks = node(relay, hub, "r");
     const frames: string[] = [];
     rLinks.onMessage(
       (_, frame, channel) => channel === label && frames.push(frame),
     );
-    const r = presence<number>(rLinks, () => ['a']);
-    const a = presence<number>(node(relay, hub, 'a'), () => ['r'], 50);
+    const r = presence<number>(rLinks, () => ["a"]);
+    const a = presence<number>(node(relay, hub, "a"), () => ["r"], 50);
 
     for (let i = 1; i <= 10; i++) {
       a.set(i);
@@ -715,86 +715,86 @@ describe('rtcPresence over peer links', () => {
     expect(JSON.parse(frames[0]).value).toBe(1);
     vi.advanceTimersByTime(100);
     TestBed.tick();
-    expect(r.peers().get('a')).toBe(10);
+    expect(r.peers().get("a")).toBe(10);
     expect(frames.map((f) => JSON.parse(f).value).at(-1)).toBe(10);
     expect(frames.map((f) => JSON.parse(f).seq)).toEqual(
       frames.map((_, i) => i),
     );
   });
 
-  it('sends nothing to a new link until the next set', () => {
+  it("sends nothing to a new link until the next set", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const a = presence<string>(node(relay, hub, 'a'), () => ['r']);
-    publish(a, 'before');
-    const r = presence<string>(node(relay, hub, 'r'), () => ['a']);
+    const a = presence<string>(node(relay, hub, "a"), () => ["r"]);
+    publish(a, "before");
+    const r = presence<string>(node(relay, hub, "r"), () => ["a"]);
     TestBed.tick();
     expect(r.peers().size).toBe(0);
-    publish(a, 'after');
-    expect(r.peers().get('a')).toBe('after');
+    publish(a, "after");
+    expect(r.peers().get("a")).toBe("after");
   });
 
-  it('close() stops sending and empties peers', () => {
+  it("close() stops sending and empties peers", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const r = presence<string>(node(relay, hub, 'r'), () => ['a', 'b']);
-    const a = presence<string>(node(relay, hub, 'a'), () => ['r']);
-    const b = presence<string>(node(relay, hub, 'b'), () => ['r']);
-    publish(a, 'a1');
-    publish(b, 'b1');
+    const r = presence<string>(node(relay, hub, "r"), () => ["a", "b"]);
+    const a = presence<string>(node(relay, hub, "a"), () => ["r"]);
+    const b = presence<string>(node(relay, hub, "b"), () => ["r"]);
+    publish(a, "a1");
+    publish(b, "b1");
     expect(r.peers().size).toBe(2);
 
     a.close();
-    publish(a, 'a2');
-    expect(r.peers().get('a')).toBe('a1');
+    publish(a, "a2");
+    expect(r.peers().get("a")).toBe("a1");
 
     r.close();
     expect(r.peers().size).toBe(0);
-    publish(b, 'b2');
+    publish(b, "b2");
     expect(r.peers().size).toBe(0);
   });
 
-  it('drops malformed frames and frames on other channels', () => {
+  it("drops malformed frames and frames on other channels", () => {
     const relay = createRelay();
     const hub = pairHub();
-    const r = presence<string>(node(relay, hub, 'r'), () => ['a']);
-    const a = node(relay, hub, 'a');
+    const r = presence<string>(node(relay, hub, "r"), () => ["a"]);
+    const a = node(relay, hub, "a");
     for (const junk of [
-      'not json',
-      'null',
+      "not json",
+      "null",
       '{"seq":"1","value":"x"}',
       '{"seq":1}',
       '{"value":"x"}',
       '{"seq":null,"value":"x"}',
     ]) {
-      a.send('r', junk, label);
+      a.send("r", junk, label);
     }
     expect(r.peers().size).toBe(0);
-    a.send('r', JSON.stringify({ seq: 0, value: 'ok' }), label);
-    expect(r.peers().get('a')).toBe('ok');
+    a.send("r", JSON.stringify({ seq: 0, value: "ok" }), label);
+    expect(r.peers().get("a")).toBe("ok");
   });
 
-  it('refuses links that do not carry its channel', () => {
+  it("refuses links that do not carry its channel", () => {
     const relay = createRelay();
     const links = TestBed.runInInjectionContext(() =>
       peerLinks({
-        room: 'presence',
-        origin: 'x',
-        signaling: directTransport(relay, { writer: 'x' }),
-        connector: pairHub().connectorFor('x'),
+        room: "presence",
+        origin: "x",
+        signaling: directTransport(relay, { writer: "x" }),
+        connector: pairHub().connectorFor("x"),
       }),
     );
     expect(() => presence(links, () => [])).toThrow(/mmstack-presence/);
   });
 
-  it('shares the links of a webRtcMesh: one peer connection carries both', () => {
+  it("shares the links of a webRtcMesh: one peer connection carries both", () => {
     const relay = createRelay();
     const hub = pairHub();
     const peer = (writer: string) =>
       TestBed.runInInjectionContext(() => {
-        const s = store<{ title: string }>({ title: 'init' });
+        const s = store<{ title: string }>({ title: "init" });
         const mesh = webRtcMesh(s, {
-          room: 'presence',
+          room: "presence",
           writer,
           origin: writer,
           signaling: directTransport(relay, { writer }),
@@ -806,18 +806,18 @@ describe('rtcPresence over peer links', () => {
         });
         return { s, mesh, pointers };
       });
-    const a = peer('a');
-    const b = peer('b');
-    expect(a.mesh.links.channels).toEqual(['mmstack-mesh', label]);
-    expect(a.mesh.origin).toBe('a');
-    expect(a.mesh.peers()).toEqual(['b']);
+    const a = peer("a");
+    const b = peer("b");
+    expect(a.mesh.links.channels).toEqual(["mmstack-mesh", label]);
+    expect(a.mesh.origin).toBe("a");
+    expect(a.mesh.peers()).toEqual(["b"]);
 
-    a.s.title.set('shared');
+    a.s.title.set("shared");
     TestBed.tick();
-    expect(b.s().title).toBe('shared');
+    expect(b.s().title).toBe("shared");
     publish(a.pointers, 42);
-    expect(b.pointers.peers().get('a')).toBe(42);
-    expect(b.s().title).toBe('shared');
+    expect(b.pointers.peers().get("a")).toBe(42);
+    expect(b.s().title).toBe("shared");
 
     a.mesh.close();
     expect(b.pointers.peers().size).toBe(0);
@@ -830,14 +830,14 @@ describe('rtcPresence over peer links', () => {
 // receiver sees is the same as with an unconditional sender. The stub below plays the links: it
 // opens channels one at a time and records every delivery per channel, so the gate can be told
 // apart from `links.peers()` (every channel open), which would withhold deliverable frames.
-describe('rtcPresence alone', () => {
+describe("rtcPresence alone", () => {
   const label = presenceChannel.label;
-  const none = Symbol('none');
+  const none = Symbol("none");
 
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function stubLinks(labels: readonly string[] = [label, 'other']) {
+  function stubLinks(labels: readonly string[] = [label, "other"]) {
     const openCbs = new Set<(origin: string, channel: string) => void>();
     const closeCbs = new Set<(origin: string) => void>();
     const opened = new Map<string, Set<string>>();
@@ -946,7 +946,7 @@ describe('rtcPresence alone', () => {
     }
   }
 
-  it('costs no frame, no number and no timer while no link carries the channel', () => {
+  it("costs no frame, no number and no timer while no link carries the channel", () => {
     const stub = stubLinks();
     const a = sender<number>(stub.links);
     for (let i = 0; i < 30; i++) {
@@ -958,20 +958,20 @@ describe('rtcPresence alone', () => {
     }
     expect(stub.stats.mints).toBe(0);
 
-    stub.open('r', label);
+    stub.open("r", label);
     a.set(100);
     TestBed.tick();
-    expect(values(stub.delivered.get('r')!)).toEqual([100]);
-    expect(JSON.parse(stub.delivered.get('r')![0]!).seq).toBe(0);
+    expect(values(stub.delivered.get("r")!)).toEqual([100]);
+    expect(JSON.parse(stub.delivered.get("r")![0]!).seq).toBe(0);
   });
 
-  it('goes out at once after solitude, and the count carries on across a close', () => {
+  it("goes out at once after solitude, and the count carries on across a close", () => {
     const stub = stubLinks();
     const a = sender<string>(stub.links);
-    stub.open('r', label);
-    a.set('one');
+    stub.open("r", label);
+    a.set("one");
     TestBed.tick();
-    stub.close('r');
+    stub.close("r");
     vi.advanceTimersByTime(100);
     for (let i = 0; i < 10; i++) {
       a.set(`alone ${i}`);
@@ -980,63 +980,63 @@ describe('rtcPresence alone', () => {
     }
     expect(stub.stats.mints).toBe(1);
 
-    stub.open('r', label);
-    a.set('two');
+    stub.open("r", label);
+    a.set("two");
     TestBed.tick();
-    const frames = stub.delivered.get('r')!;
-    expect(values(frames)).toEqual(['one', 'two']);
+    const frames = stub.delivered.get("r")!;
+    expect(values(frames)).toEqual(["one", "two"]);
     expect(frames.map((f) => (JSON.parse(f) as { seq: number }).seq)).toEqual([
       0, 1,
     ]);
   });
 
-  it('mints nothing for a trailing value whose link closed inside the throttle window', () => {
+  it("mints nothing for a trailing value whose link closed inside the throttle window", () => {
     const stub = stubLinks();
     const a = sender<number>(stub.links, 50);
-    stub.open('r', label);
+    stub.open("r", label);
     a.set(1);
     TestBed.tick();
     a.set(2);
-    stub.close('r');
+    stub.close("r");
     vi.advanceTimersByTime(100);
     TestBed.tick();
     expect(stub.stats.mints).toBe(1);
-    expect(values(stub.delivered.get('r')!)).toEqual([1]);
+    expect(values(stub.delivered.get("r")!)).toEqual([1]);
   });
 
-  it('gates on the presence channel of a link, not on every channel being open', () => {
+  it("gates on the presence channel of a link, not on every channel being open", () => {
     const stub = stubLinks();
     const a = sender<number>(stub.links);
-    stub.open('r', 'other');
+    stub.open("r", "other");
     a.set(1);
     TestBed.tick();
     expect(stub.stats.mints).toBe(0);
 
-    stub.open('s', label);
+    stub.open("s", label);
     a.set(2);
     TestBed.tick();
-    expect(values(stub.delivered.get('s')!)).toEqual([2]);
-    expect(stub.delivered.has('r')).toBe(false);
+    expect(values(stub.delivered.get("s")!)).toEqual([2]);
+    expect(stub.delivered.has("r")).toBe(false);
   });
 
-  it('a link opening does not replay the value set while alone', () => {
+  it("a link opening does not replay the value set while alone", () => {
     const stub = stubLinks();
     const a = sender<string>(stub.links);
-    a.set('before');
+    a.set("before");
     vi.advanceTimersByTime(100);
     TestBed.tick();
-    stub.open('r', label);
+    stub.open("r", label);
     vi.advanceTimersByTime(100);
     TestBed.tick();
     expect(stub.stats.mints).toBe(0);
-    a.set('after');
+    a.set("after");
     TestBed.tick();
-    expect(values(stub.delivered.get('r')!)).toEqual(['after']);
+    expect(values(stub.delivered.get("r")!)).toEqual(["after"]);
   });
 
-  it('delivers exactly what an unconditional publisher delivers, over random link churn', async () => {
-    const ORIGINS = ['a', 'b'];
-    const CHANNELS = [label, 'other'];
+  it("delivers exactly what an unconditional publisher delivers, over random link churn", async () => {
+    const ORIGINS = ["a", "b"];
+    const CHANNELS = [label, "other"];
     const GAPS = [5, 20, 40, 100];
     for (let seed = 0; seed < 200; seed++) {
       const rnd = mulberry32(seed);

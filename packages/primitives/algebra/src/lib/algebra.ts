@@ -210,8 +210,8 @@ function labeledUnary(
   if (!level) return apply(value);
   const unwrap = openUnwrap();
   const operand = canonicalize(value, unwrap, false);
-  // The level of what coercion reads (arrays and box inners), not every label the unwrap crossed:
-  // a per-field view's record fields are crossed but never read by a coercion.
+  // The level of what coercion reads (arrays and box inners). A record's fields are not read
+  // here; a computed read finds them, labels and all, on the record it is handed.
   const at = level;
   return labelAt(
     at,

@@ -8,6 +8,7 @@ import {
   isLoading,
   isSentinel,
   loading,
+  registerCanonical,
   sensitive,
   sensitiveEqual,
   sentinelAware,
@@ -264,6 +265,41 @@ const focusExprArb: fc.Arbitrary<Expr> = fc.oneof(
   },
 );
 
+// Keyed reads: a computed read whose key is itself a source, over a per-field record or list (flat
+// or holding one more per-field record), so the key and the fields it reaches can differ in class.
+const keyArb = fc.constantFrom<Plain>('a', 'b', 0, 1, ['a'], ['b'], [0]);
+const leafArb = fc.oneof(
+  primArb,
+  fc.record({ a: primArb, b: primArb }, { noNullPrototype: true }),
+) as fc.Arbitrary<Plain>;
+const keyedSourcesArb = fc.tuple(
+  fc.record({
+    kind: fc.constant('value' as const),
+    v: fc.oneof(
+      fc.record({ a: leafArb, b: leafArb }, { noNullPrototype: true }),
+      fc.array(leafArb, { minLength: 1, maxLength: 2 }),
+    ) as fc.Arbitrary<Plain>,
+    sens: fc.constant('fields' as const),
+  }),
+  fc.record({
+    kind: fc.constant('value' as const),
+    v: keyArb,
+    sens: fc.constantFrom('fields' as const, 'whole' as const),
+  }),
+  focusSourceArb,
+);
+const keyedRead: Expr = {
+  t: 'key',
+  o: { t: 'src', i: 0 },
+  k: { t: 'src', i: 1 },
+};
+const keyedExprArb: fc.Arbitrary<Expr> = fc.oneof(
+  fc.constant(keyedRead),
+  fc.constant<Expr>({ t: 'key', o: keyedRead, k: { t: 'src', i: 1 } }),
+  fc.constant<Expr>({ t: 'un', op: '!', a: keyedRead }),
+  fc.constant<Expr>({ t: 'arr', es: [keyedRead, { t: 'src', i: 2 }] }),
+);
+
 describe('always-sensitive class: the law over the model generator', () => {
   it(
     '[PROVEN] A1 + A2: the bit changes no value, report or label, and sits exactly where the always sources alone label',
@@ -337,6 +373,29 @@ describe('always-sensitive class: the law over the model generator', () => {
   );
 
   it(
+    '[PROVEN] A1 + A2 over keyed reads: a source as the key of a computed read over a per-field source of the other class',
+    () => {
+      let crossed = 0;
+      fc.assert(
+        fc.property(
+          keyedExprArb,
+          keyedSourcesArb,
+          maskArb,
+          nestArb,
+          (tree, specs, mask, nest) => {
+            const mixed = checkLaw(tree, specs, mask, nest);
+            if (mask[0] && !mask[1] && mixed.always.length > 0) crossed++;
+          },
+        ),
+        { numRuns: RUNS },
+      );
+      if (ENV['SENSITIVE_DIFF_STATS']) console.info('keyed', RUNS, { crossed });
+      expect(crossed).toBeGreaterThan(RUNS / 40);
+    },
+    TIMEOUT,
+  );
+
+  it(
     '[PROVEN] A3: mode off, the declaration is the identity and registers nothing; programs compute the plain result',
     () => {
       const registered = () =>
@@ -377,6 +436,65 @@ describe('always-sensitive class: counterexample witnesses', () => {
     expect(isLabeled(v)).toBe(true);
     expect(always(v)).toBe(true);
   };
+
+  it('computed read: an ordinary labeled key over a per-field record reads an always field as always sensitive', () => {
+    const fields: SourceSpec = {
+      kind: 'value',
+      v: { a: 0, b: 0 },
+      sens: 'fields',
+    };
+    const key: SourceSpec = { kind: 'value', v: ['a'], sens: 'fields' };
+    const read: Expr = {
+      t: 'key',
+      o: { t: 'src', i: 0 },
+      k: { t: 'src', i: 2 },
+    };
+    const mixed = checkLaw(read, [fields, fields, key], [true, false, false]);
+    expect(mixed.always).toEqual(['']);
+    checkLaw(
+      { t: 'un', op: '!', a: { t: 'sort', a: read, by: 'default' } },
+      [fields, fields, key],
+      [true, false, false],
+    );
+  });
+
+  it('computed read through nested views: a record view under a box, a list view or another record view keeps its always fields', () => {
+    const tok = token();
+    const read = (o: unknown, k: unknown) =>
+      strictBinary(
+        o,
+        k,
+        (x, key) => (x as Record<string, unknown>)[key as string],
+      );
+    const record = () => registerCanonical({ a: tok }, { a: TOKEN });
+    expectAlways(read(sensitive(record()), 'a'));
+    const rawList = [{ a: TOKEN }];
+    const list = registerCanonical(
+      [registerCanonical({ a: tok }, rawList[0])],
+      rawList,
+    );
+    const fromList = read(list, sensitive(0));
+    expect(unboxAll(fromList)).toEqual({ a: TOKEN });
+    expect(isAlwaysSensitive(fromList)).toBe(true);
+    const fromPlainList = read([record()], sensitive(0));
+    expect(isAlwaysSensitive(fromPlainList)).toBe(true);
+    const rawOuter = { n: { a: TOKEN } };
+    const outer = registerCanonical(
+      { n: registerCanonical({ a: tok }, rawOuter.n) },
+      rawOuter,
+    );
+    const fromRecord = read(outer, sensitive('n'));
+    expect(unboxAll(fromRecord)).toEqual({ a: TOKEN });
+    expect(isAlwaysSensitive(fromRecord)).toBe(true);
+  });
+
+  it('identity: two views of one raw list are the same value to `===`, as before', () => {
+    setSensitiveMode(true);
+    const raw = [7];
+    const a = registerCanonical([sensitive(7)], raw);
+    const b = registerCanonical([sensitive(7)], raw);
+    expect(unbox(strictBinary(a, b, (l, r) => l === r))).toBe(true);
+  });
 
   it('slice: a method read off the token and invoked is always sensitive', () => {
     const tok = token();

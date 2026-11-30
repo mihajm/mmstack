@@ -217,6 +217,8 @@ export function underLabel<T>(fn: () => T, level: Level): T {
  */
 export interface Unwrap {
   walk?: ɵSensitiveWalk;
+  /** Each view replaced or passed on the way, by the raw value it stands for. */
+  views?: Map<object, object>;
   level: Level;
 }
 
@@ -227,8 +229,9 @@ export function openUnwrap(): Unwrap {
 /**
  * @internal The canonical form of `value` for one unwrap: boxes replaced by their inner value (the
  * real inner when it holds no label), labeled sentinels by their plain sentinel, edge views by their
- * raw value; arrays (and plain records when `objects`) copied only where something below changed,
- * by own enumerable data properties (accessors kept, never run), cycles and prototypes kept.
+ * raw value (a record view only when `objects`; otherwise it is kept, fields and labels); arrays
+ * (and plain records when `objects`) copied only where something below changed, by own enumerable
+ * data properties (accessors kept, never run), cycles and prototypes kept.
  */
 export function canonicalize(
   value: unknown,
@@ -239,10 +242,17 @@ export function canonicalize(
     (v) => {
       if (REGISTRY.inner.has(v)) return { into: REGISTRY.inner.get(v) };
       if (REGISTRY.plain.has(v)) return { to: REGISTRY.plain.get(v) };
-      // A view stands for its raw value; its fields are still visited for labels.
-      if (REGISTRY.canonical.has(v))
-        return { to: REGISTRY.canonical.get(v), scan: true };
-      return undefined;
+      if (!REGISTRY.canonical.has(v)) return undefined;
+      // A view is remembered by its raw value, so a result read out of a raw value (a member of
+      // a replaced view) maps back to the view that holds its labels.
+      const raw = REGISTRY.canonical.get(v);
+      if (typeof raw === 'object' && raw !== null)
+        (unwrap.views ??= new Map()).set(raw, v);
+      // At array depth a record view is handed on as it is: nothing there reads a record but a
+      // computed read, and that has to find the view's own fields, labels included.
+      if (!objects && !Array.isArray(v)) return undefined;
+      // Any other view stands for its raw value; its fields are still visited for labels.
+      return { to: raw, scan: true };
     },
     objects,
     {
@@ -257,11 +267,14 @@ export function canonicalize(
   return ɵwalkSensitive(value, unwrap.walk);
 }
 
-/** @internal A result that is a canonical value of this unwrap maps back to its original. */
+/**
+ * @internal A result that is a canonical value of this unwrap maps back to its original, and one
+ * that is the raw value of a view met on the way (a member read out of a replaced view) to that view.
+ */
 export function mapBack(result: unknown, unwrap: Unwrap): unknown {
   if (typeof result !== 'object' || result === null || !unwrap.walk)
     return result;
   for (const [original, copy] of unwrap.walk.copies)
     if (copy === result && original !== result) return original;
-  return result;
+  return unwrap.views?.get(result) ?? result;
 }

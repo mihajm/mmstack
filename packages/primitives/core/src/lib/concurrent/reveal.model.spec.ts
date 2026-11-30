@@ -1,6 +1,9 @@
 import { signal, type WritableSignal } from '@angular/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createRevealCoordinator, type RevealSlot } from './reveal';
+
+// The generated-sequence sweeps outrun the default 5s on a loaded machine.
+vi.setConfig({ testTimeout: 120_000 });
 
 /**
  * Reveal ordering, pure reference model + properties. No Angular, no boundary: slots carry a

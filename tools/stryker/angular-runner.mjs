@@ -76,7 +76,7 @@ class AngularVitestRunner extends VitestTestRunner {
       .join('\n');
     fs.writeFileSync(this.localSetupFile, setup);
 
-    const { project, include } = this.options.angularVitest ?? {};
+    const { project, include, exclude } = this.options.angularVitest ?? {};
     if (!project) throw new Error('angularVitest.project is required');
 
     const started = Date.now();
@@ -109,6 +109,7 @@ class AngularVitestRunner extends VitestTestRunner {
       filter: NO_INITIAL_RUN,
     };
     if (include?.length) Object.assign(overrides, { include });
+    if (exclude) Object.assign(overrides, { exclude });
     this.#builder = await nx.runExecutor(
       { project, target: 'test' },
       overrides,
@@ -201,6 +202,12 @@ export const strykerValidationSchema = {
         include: {
           description:
             'Overrides the test target include (relative to the project source root).',
+          type: 'array',
+          items: { type: 'string' },
+        },
+        exclude: {
+          description:
+            'Overrides the test target exclude (relative to the project source root).',
           type: 'array',
           items: { type: 'string' },
         },

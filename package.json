@@ -47,6 +47,7 @@
     "@atlaskit/pragmatic-drag-and-drop-live-region": "^2.1.0",
     "@formatjs/intl": "^6.1.6",
     "express": "^4.21.2",
+    "idb-keyval": "^6.3.0",
     "rxjs": "^7.8.2",
     "tsdown": "^0.23.7"
   },

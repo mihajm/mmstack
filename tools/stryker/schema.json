@@ -49,6 +49,11 @@
     "listFiles": {
       "type": "boolean",
       "description": "Print the files that would be mutated, with their tier, and exit."
+    },
+    "models": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also run the model specs (*.model.spec.ts, the test-model target) against each mutant. Default: only the specs of the test target."
     }
   },
   "additionalProperties": false

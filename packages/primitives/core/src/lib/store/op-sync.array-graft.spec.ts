@@ -91,7 +91,7 @@ describe('createConvergingApply — grafting through an array', () => {
     expect(Array.isArray(routes)).toBe(true);
   });
 
-  it('a delete under an array matches what applyOps does to the same value', () => {
+  it('a delete at an array slot never shows, and matches what applyOps does to the same value', () => {
     const conv = createConvergingApply();
     const root = applyOps(
       {},
@@ -102,8 +102,12 @@ describe('createConvergingApply — grafting through an array', () => {
       env([del(['routes', 0], 'x')], { p: 2, origin: 'B' }),
     );
 
-    expect(deltas.length).toBeGreaterThan(0);
+    expect(deltas).toEqual([]);
+    expect(conv.materialize()).toEqual({ routes: ['x', 'y'] });
     expect(conv.materialize()).toEqual(applyOps(root, deltas));
+    expect(
+      applyOps(root, [{ kind: 'delete', path: ['routes', 0], prev: 'x' }]),
+    ).toBe(root);
   });
 
   it('materialization agrees with incrementally applied deltas across a mixed array run', () => {

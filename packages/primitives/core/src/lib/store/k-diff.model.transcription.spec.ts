@@ -19,6 +19,8 @@ import {
   rebaseOps,
   syncedFork,
   undoMerge,
+  validateEnvelope,
+  validateOps,
   type MergePolicyEntry,
   type OpEnvelope,
   type OpSyncCheckpoint,
@@ -652,9 +654,13 @@ const envelope = (
   ops,
 });
 
-function replica(origin: string, policies?: readonly MergePolicyEntry[]) {
+function replica(
+  origin: string,
+  policies?: readonly MergePolicyEntry[],
+  initial: unknown = {},
+) {
   const conv = createConvergingApply({ policies, origin });
-  let root: unknown = {};
+  let root: unknown = initial;
   return {
     origin,
     receive(env: OpEnvelope): void {
@@ -2667,5 +2673,393 @@ describe('P9 — the outbox drains in place (P2)', () => {
     });
     r.a.flush();
     expect(seen).toEqual([['x=1'], ['x=2'], ['z=1']]);
+  });
+});
+
+// =============================================================================================
+// IMPL P10 — the length rule (protocol 7): the model's `[PIN length rule …]`s against production.
+// `state()` is the register's materialization, `folded()` the incremental path (the deltas, or the
+// writer's own apply, through `applyOps`); both are pinned.
+// =============================================================================================
+
+/** Every index of every array is present, at any depth (copied from the model). */
+function holeFree(v: unknown): boolean {
+  if (isList(v)) {
+    for (let i = 0; i < v.length; i++)
+      if (!(i in v) || !holeFree(v[i])) return false;
+    return true;
+  }
+  return isPlainRec(v) ? Object.values(v).every(holeFree) : true;
+}
+
+/** The shrunk counterexample of fast-check seed 1163201472 (copied from the model). */
+const LENGTH_RULE_SEED = {
+  sc: {
+    base: [
+      { id: 'b', t: 'B', n: 3, sub: { x: 0 }, tags: [] },
+      { id: 'c', t: 'B', n: 1 },
+      { id: 'c', t: 'B', n: 3, tags: [4, 0, 3] },
+      { id: 'e', t: 'B', n: 4, sub: { x: 2 }, tags: [4, 1, 0] },
+      { id: 'd', t: 'B', n: 3, sub: { x: 3 }, tags: [1, 3, 1] },
+    ],
+    writers: [
+      [
+        { kind: 'delKey', i: 11, j: 4, v: 931 },
+        { kind: 'dupRef', i: 0, j: 2, v: 0 },
+      ],
+      [
+        { kind: 'delKey', i: 9, j: 10, v: 486 },
+        { kind: 'rotate', i: 0, j: 4, v: 555 },
+        { kind: 'shuffle', i: 11, j: 2, v: 966 },
+      ],
+      [
+        { kind: 'field', i: 4, j: 8, v: 224 },
+        { kind: 'insert', i: 8, j: 9, v: 910 },
+        { kind: 'moveRewrite', i: 2, j: 3, v: 880 },
+      ],
+    ],
+    rank: [0, 1, 2],
+    orderSeed: 9,
+  },
+  old: [false, true, false],
+  seen: [true, true, false],
+} as { sc: Scenario; old: boolean[]; seen: boolean[] };
+
+describe('P10 — a per-index write never changes an array length (protocol 7)', () => {
+  const baseOf = (base: unknown[]) =>
+    envelope('BASE', 1, [
+      { kind: 'set', path: ['todos'], next: base, cites: [], epoch: 0 },
+    ]);
+  const deliverAll = (rs: ReturnType<typeof replica>[], envs: OpEnvelope[]) => {
+    for (const r of rs)
+      for (const e of envs) if (e.origin !== r.origin) r.receive(e);
+  };
+  const trio = (base?: unknown[]) => {
+    const all = [replica('A'), replica('B'), replica('O')];
+    if (base) for (const r of all) r.receive(baseOf(base));
+    return all;
+  };
+  const expectTodos = (
+    all: ReturnType<typeof replica>[],
+    todos: unknown,
+  ): void => {
+    for (const r of all) {
+      expect(r.state().todos).toEqual(todos);
+      expect(r.folded().todos).toEqual(todos);
+      expect(holeFree(r.state())).toBe(true);
+      expect(holeFree(r.folded())).toBe(true);
+    }
+  };
+
+  it('[PIN length rule, set past the end] base [1,2,3]; A writes [] (HLC 10), B concurrently `set(["todos",2],9)` (HLC 20) ⇒ [] on every replica, no hole; O then appends 7 as a unit ⇒ [7] on every replica, the writer included', () => {
+    const all = trio([1, 2, 3]);
+    const [A, B, O] = all;
+    const eA = A.emit(unitDiff({ todos: A.folded().todos }, { todos: [] }), 10);
+    const eB = B.emit(
+      [{ kind: 'set', path: ['todos', 2], prev: 3, next: 9 }],
+      20,
+    );
+    deliverAll(all, [eA, eB]);
+    expectTodos(all, []);
+    const cur = O.state().todos;
+    const eO = O.emit(unitDiff({ todos: cur }, { todos: [...cur, 7] }), 30);
+    deliverAll(all, [eO]);
+    expectTodos(all, [7]);
+  });
+
+  it('[PIN length rule, set at the length] base [1,2,3]; `set(["todos",3],9)` ⇒ [1,2,3]: an index write does not append', () => {
+    const all = trio([1, 2, 3]);
+    const e = all[1].emit([{ kind: 'set', path: ['todos', 3], next: 9 }], 20);
+    deliverAll(all, [e]);
+    expectTodos(all, [1, 2, 3]);
+  });
+
+  it('[PIN length rule, delete at a slot] base [1,2,3]; `delete(["todos",1])` ⇒ [1,2,3] with every index present: a removal is a whole-array write', () => {
+    const all = trio([1, 2, 3]);
+    const e = all[1].emit(
+      [{ kind: 'delete', path: ['todos', 1], prev: 2 }],
+      20,
+    );
+    deliverAll(all, [e]);
+    expectTodos(all, [1, 2, 3]);
+  });
+
+  it('[PIN length rule, an ignored delete hides nothing] base [{t:"a"},{t:"b"}]; B `delete(["todos",1])` (HLC 20), C `set(["todos",1,"t"],"x")` (HLC 30) ⇒ [{t:"a"},{t:"x"}], in either delivery order', () => {
+    for (const order of [0, 1]) {
+      const all = trio([{ t: 'a' }, { t: 'b' }]);
+      const eB = all[1].emit(
+        [{ kind: 'delete', path: ['todos', 1], prev: { t: 'b' } }],
+        20,
+      );
+      const eC = all[2].emit(
+        [{ kind: 'set', path: ['todos', 1, 't'], prev: 'b', next: 'x' }],
+        30,
+      );
+      deliverAll(all, order ? [eC, eB] : [eB, eC]);
+      expectTodos(all, [{ t: 'a' }, { t: 'x' }]);
+    }
+  });
+
+  it('[PIN length rule, a shown slot write overtaken by a delete] base [{t:"a"},{t:"b"}]; A `set(["todos",1],{t:"z"})` (HLC 10), then B, having seen it, `delete(["todos",1])` (HLC 20) ⇒ the base slot [{t:"a"},{t:"b"}] in every materialized value and in the store of every replica that received the delete (B applied its own raw op here; `emitOps` refuses it)', () => {
+    const all = trio([{ t: 'a' }, { t: 'b' }]);
+    const [A, B] = all;
+    const eA = A.emit(
+      [{ kind: 'set', path: ['todos', 1], prev: { t: 'b' }, next: { t: 'z' } }],
+      10,
+    );
+    deliverAll(all, [eA]);
+    expectTodos(all, [{ t: 'a' }, { t: 'z' }]);
+    const eB = B.emit(
+      [{ kind: 'delete', path: ['todos', 1], prev: { t: 'z' } }],
+      20,
+    );
+    deliverAll(all, [eB]);
+    for (const r of all.filter((x) => x !== B))
+      expect(r.folded().todos).toEqual([{ t: 'a' }, { t: 'b' }]);
+    for (const r of all)
+      expect(r.state().todos).toEqual([{ t: 'a' }, { t: 'b' }]);
+  });
+
+  it('[PIN length rule, admission] `validateEnvelope` refuses a `delete` whose last segment is an index with "index-delete"; a `delete` at a record key and a `set` at an index stay valid; a peer `opSync` drops the envelope whole', () => {
+    const env = (ops: OpEnvelope['ops']) => wire(envelope('B', 20, ops));
+    const indexDelete = env([
+      { kind: 'set', path: ['x'], next: 1, cites: [], epoch: 0 },
+      { kind: 'delete', path: ['todos', 1], prev: 2, cites: [], epoch: 0 },
+    ]);
+    expect(validateEnvelope(indexDelete)).toBe('index-delete');
+    expect(
+      validateEnvelope(
+        env([
+          {
+            kind: 'delete',
+            path: ['todos', 1, 't'],
+            prev: 'b',
+            cites: [],
+            epoch: 0,
+          },
+        ]),
+      ),
+    ).toBeNull();
+    expect(
+      validateEnvelope(
+        env([
+          { kind: 'set', path: ['todos', 1], next: 9, cites: [], epoch: 0 },
+        ]),
+      ),
+    ).toBeNull();
+    const rejected: string[] = [];
+    const { source, sync } = syncOf(
+      { todos: [1, 2, 3] },
+      { onReject: (_e, r) => rejected.push(r) },
+    );
+    sync.receive(indexDelete);
+    expect(rejected).toEqual(['index-delete']);
+    expect(source()).toEqual({ todos: [1, 2, 3] });
+  });
+
+  it('[PIN length rule, no array above] an empty room; `set(["todos",2],9)` ⇒ no `todos` on any replica: an index write does not create the array it writes into', () => {
+    const all = trio();
+    const e = all[1].emit([{ kind: 'set', path: ['todos', 2], next: 9 }], 20);
+    deliverAll(all, [e]);
+    for (const r of all) {
+      expect((r.state() as Root | undefined)?.todos).toBeUndefined();
+      expect(r.folded().todos).toBeUndefined();
+    }
+  });
+
+  it('[PIN length rule, an array no register covers] three stores start from {todos:[1,2,3]} with no seed; B `set(["todos",1],9)` ⇒ [1,9,3] in every store; `set(["todos",5],9)` ⇒ unchanged in every store; a stored index `delete` with no register above is ignored by the store and by the materialization', () => {
+    const start = () => ({ todos: [1, 2, 3] });
+    const all = ['A', 'B', 'O'].map((o) => replica(o, undefined, start()));
+    const e1 = all[1].emit(
+      [{ kind: 'set', path: ['todos', 1], prev: 2, next: 9 }],
+      20,
+    );
+    deliverAll(all, [e1]);
+    for (const r of all) expect(r.folded().todos).toEqual([1, 9, 3]);
+    const e2 = all[2].emit([{ kind: 'set', path: ['todos', 5], next: 9 }], 30);
+    deliverAll(all, [e2]);
+    for (const r of all) {
+      expect(r.folded().todos).toEqual([1, 9, 3]);
+      expect(holeFree(r.folded())).toBe(true);
+      expect((r.state() as Root | undefined)?.todos).toBeUndefined();
+    }
+    const D = replica('D', undefined, start());
+    D.receive(
+      envelope('E', 40, [
+        { kind: 'delete', path: ['todos', 1], prev: 2, cites: [], epoch: 0 },
+      ]),
+    );
+    expect(D.folded().todos).toEqual([1, 2, 3]);
+    expect((D.state() as Root | undefined)?.todos).toBeUndefined();
+  });
+
+  it('[PIN length rule, an array no register covers, either order] the same stores; A writes [] as a unit (HLC 10), B concurrently `set(["todos",2],9)` (HLC 20) ⇒ [] in every store whichever arrives first', () => {
+    const start = () => ({ todos: [1, 2, 3] });
+    const [A, B, X, Y] = ['A', 'B', 'X', 'Y'].map((o) =>
+      replica(o, undefined, start()),
+    );
+    const eA = A.emit(unitDiff({ todos: A.folded().todos }, { todos: [] }), 10);
+    const eB = B.emit(
+      [{ kind: 'set', path: ['todos', 2], prev: 3, next: 9 }],
+      20,
+    );
+    deliverAll([X], [eA, eB]);
+    deliverAll([Y], [eB, eA]);
+    expect(Y.folded().todos).toEqual([]);
+    deliverAll([A, B], [eA, eB]);
+    for (const r of [A, B, X, Y]) {
+      expect(r.folded().todos).toEqual([]);
+      expect(r.state().todos).toEqual([]);
+    }
+  });
+
+  it('[PIN length rule, emitOps] `validateOps` refuses an index `delete` with "index-delete", so `emitOps` throws on such a batch and changes nothing, the other ops of the batch included', () => {
+    expect(
+      validateOps([
+        { kind: 'set', path: ['x'], next: 1 },
+        { kind: 'delete', path: ['todos', 1], prev: 2 },
+      ]),
+    ).toBe('index-delete');
+    expect(
+      validateOps([{ kind: 'delete', path: ['todos', 1, 't'], prev: 'b' }]),
+    ).toBeNull();
+    const { source, sync } = syncOf({ todos: [1, 2, 3], x: 0 });
+    const sent: OpEnvelope[] = [];
+    sync.subscribe((e) => sent.push(e));
+    expect(() =>
+      sync.emitOps([
+        { kind: 'set', path: ['x'], next: 1 },
+        { kind: 'delete', path: ['todos', 1], prev: 2 },
+      ]),
+    ).toThrow(/index-delete/);
+    sync.flush();
+    expect(source()).toEqual({ todos: [1, 2, 3], x: 0 });
+    expect(sent).toEqual([]);
+  });
+
+  it('[PIN length rule, set in range] base [1,2,3]; `set(["todos",2],9)` ⇒ [1,2,9] on every replica', () => {
+    const all = trio([1, 2, 3]);
+    const e = all[1].emit(
+      [{ kind: 'set', path: ['todos', 2], prev: 3, next: 9 }],
+      20,
+    );
+    deliverAll(all, [e]);
+    expectTodos(all, [1, 2, 9]);
+  });
+
+  it('[PIN length rule, the write returns with its slot] base [1,2,3]; A writes [] (HLC 10), B concurrently `set(["todos",2],9)` (HLC 20); O has observed A only and writes [5,6,7] (HLC 30) ⇒ [5,6,9] on every replica', () => {
+    const all = trio([1, 2, 3]);
+    const [A, B, O] = all;
+    const eA = A.emit(unitDiff({ todos: A.folded().todos }, { todos: [] }), 10);
+    const eB = B.emit(
+      [{ kind: 'set', path: ['todos', 2], prev: 3, next: 9 }],
+      20,
+    );
+    O.receive(eA);
+    const eO = O.emit(
+      unitDiff({ todos: O.folded().todos }, { todos: [5, 6, 7] }),
+      30,
+    );
+    deliverAll(all, [eA, eB, eO]);
+    for (const r of all) expect(r.state().todos).toEqual([5, 6, 9]);
+    for (const r of all) expect(r.folded().todos).toEqual([5, 6, 9]);
+  });
+
+  it('[PIN length rule, applyOps] an op that would write an index the array does not hold, delete in an array, or create an array is ignored whole; an in-range index and record vivification apply', () => {
+    const root = { todos: [1, 2, 3], r: { a: 1 } };
+    const same = (ops: StoreOp[]) => expect(applyOps(root, ops)).toBe(root);
+    same([{ kind: 'set', path: ['todos', 3], next: 9 }]);
+    same([{ kind: 'set', path: ['todos', 7], next: 9 }]);
+    same([{ kind: 'set', path: ['todos', 5, 't'], next: 9 }]);
+    same([{ kind: 'set', path: ['todos', 'length'], next: 0 }]);
+    same([{ kind: 'delete', path: ['todos', 1], prev: 2 }]);
+    same([{ kind: 'set', path: ['list', 0], next: 9 }]);
+    same([{ kind: 'set', path: ['r', 'a', 2], next: 9 }]);
+    expect(
+      applyOps(root, [
+        { kind: 'set', path: ['todos', 3], next: 9 },
+        { kind: 'set', path: ['todos', 2], prev: 3, next: 9 },
+      ]),
+    ).toEqual({ todos: [1, 2, 9], r: { a: 1 } });
+    expect(
+      applyOps(root, [{ kind: 'set', path: ['n', 'm', 'k'], next: 1 }]),
+    ).toEqual({ todos: [1, 2, 3], r: { a: 1 }, n: { m: { k: 1 } } });
+    expect(
+      applyOps(root, [{ kind: 'delete', path: ['r', 'a'], prev: 1 }]),
+    ).toEqual({ todos: [1, 2, 3], r: {} });
+  });
+
+  it('[PIN length rule, hydrate a v6 checkpoint] a protocol 6 checkpoint whose root holds an appended index loads and is re-materialized: [1,2,3]', () => {
+    const conv = createConvergingApply();
+    conv.ingest(baseOf([1, 2, 3]));
+    conv.ingest(
+      envelope('B', 20, [
+        { kind: 'set', path: ['todos', 3], next: 9, cites: [], epoch: 0 },
+      ]),
+    );
+    const { source, sync } = syncOf({});
+    sync.hydrate({
+      proto: 6,
+      root: { todos: [1, 2, 3, 9] },
+      registers: conv.checkpoint(),
+      wm: { BASE: 1, B: 1 },
+    });
+    expect(source()).toEqual({ todos: [1, 2, 3] });
+  });
+
+  it(`[PROVEN→impl] length rule: mixed unit / per-slot emitters, a healer that has observed a random subset and appends as a unit ⇒ every replica, the healer included, holds the same value, that value has no hole, and it survives a JSON round trip unchanged (${NUM_RUNS} runs)`, () => {
+    fc.assert(
+      fc.property(
+        scenarioArb().chain((sc) =>
+          fc.record({
+            sc: fc.constant(sc),
+            old: fc.array(fc.boolean(), {
+              minLength: sc.writers.length,
+              maxLength: sc.writers.length,
+            }),
+            seen: fc.array(fc.boolean(), {
+              minLength: sc.writers.length,
+              maxLength: sc.writers.length,
+            }),
+          }),
+        ),
+        ({ sc, old, seen }) => {
+          const ws = sc.writers.map((_, k) => replica(`W${k}`));
+          const O = replica('O');
+          const all = [...ws, O];
+          for (const r of all) r.receive(baseOf(sc.base));
+          const envs1: OpEnvelope[] = [];
+          sc.writers.forEach((edits, k) => {
+            const own = ws[k].folded().todos;
+            const mine = applyEdits(own, edits);
+            const ops = old[k]
+              ? diffOps({ todos: own }, { todos: mine })
+              : unitDiff({ todos: own }, { todos: mine });
+            if (ops.length) envs1.push(ws[k].emit(ops, 10 * (sc.rank[k] + 1)));
+          });
+          const observed = envs1.filter((e) => seen[Number(e.origin.slice(1))]);
+          deliverAll([O], observed);
+          expect(holeFree(O.state())).toBe(true);
+          const cur = O.state().todos;
+          const eO = O.emit(
+            unitDiff({ todos: cur }, { todos: [...cur, 9] }),
+            100,
+          );
+          deliverAll(ws, [eO]);
+          deliverAll(
+            all,
+            envs1.filter((e) => !observed.includes(e)),
+          );
+          deliverAll(ws, observed);
+          const states = all.map((r) => r.state());
+          for (const st of states) {
+            expect(structEq(st, states[0])).toBe(true);
+            expect(holeFree(st)).toBe(true);
+            expect(structEq(st, wire(st))).toBe(true);
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS, examples: [[LENGTH_RULE_SEED]] },
+    );
   });
 });

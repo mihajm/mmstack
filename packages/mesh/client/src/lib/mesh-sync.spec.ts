@@ -858,7 +858,26 @@ describe('ingress validation (client ↔ relay twin)', () => {
             { kind: 'set', path: ['a'], next: 2, cites: [], epoch: 0 },
           ]),
       ),
+      patch(
+        (e) =>
+          (e.ops = [
+            { kind: 'delete', path: ['a', 1], prev: 0, cites: [], epoch: 0 },
+          ]),
+      ),
+      patch(
+        (e) =>
+          (e.ops = [
+            { kind: 'set', path: ['a', 1], next: 0, cites: [], epoch: 0 },
+          ]),
+      ),
     ];
+    const [indexDelete, indexSet] = samples.slice(-2);
+    expect(validateEnvelope(indexDelete)).toBe('index-delete');
+    expect(validateEnvelopeWire(indexDelete as WireEnvelope)).toBe(
+      'index-delete',
+    );
+    expect(validateEnvelope(indexSet)).toBeNull();
+    expect(validateEnvelopeWire(indexSet as WireEnvelope)).toBeNull();
     for (const env of samples) {
       expect(validateEnvelopeWire(env as WireEnvelope)).toBe(
         validateEnvelope(env),

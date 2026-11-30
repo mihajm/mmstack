@@ -55,8 +55,17 @@ import type { WritableSignalStore } from './types';
  * client cannot read a cut welcome, so the fence moves with the relay's.
  *
  * Version 6: the handshake carries a request id.
+ *
+ * Version 7 changes MATERIALIZATION, not shape: a per-index write never changes an array's length.
+ * A `set` whose last segment lands in a plain array shows only where the array holds that index,
+ * and a `delete` at an array slot never shows; such a write is skipped as if absent and shows again
+ * once its slot exists. With no register above it, the write is passed on and the value that holds
+ * it applies the same rule, so an index write never creates an array. A `delete` whose last
+ * segment is a number is refused (`index-delete`). A v6 and a v7 replica holding the same
+ * registers can materialize different arrays; the register format is unchanged, so a v6
+ * checkpoint still loads, and what sits under a register is re-materialized under the v7 rule.
  */
-export const OP_PROTO_VERSION = 6;
+export const OP_PROTO_VERSION = 7;
 
 type Key = string | number;
 
@@ -234,10 +243,11 @@ function opShapeFault(op: unknown): OpShapeFault | null {
  * string nor a non-negative integer, a non-integer version, a schema version that is not a safe
  * integer (`'schema-version'`), an unknown op kind, a negative epoch,
  * a malformed cite, a cite of the envelope's own origin above the envelope's own stamp, a root
- * delete, two ops racing on one path). Last, a seed mark: present, it must be `true` on exactly one
- * root `set` that cites nothing at epoch 0, or the envelope is rejected `'seed-shape'`. Authority and
- * access control stay at the relay; direct peer-to-peer rooms are trust-full for authority, so this
- * shape check is a peer's only line against a malformed neighbor.
+ * delete, a `delete` whose last segment is an array index (`'index-delete'`: a length change
+ * travels as a whole-array write), two ops racing on one path). Last, a seed mark: present, it must
+ * be `true` on exactly one root `set` that cites nothing at epoch 0, or the envelope is rejected
+ * `'seed-shape'`. Authority and access control stay at the relay; direct peer-to-peer rooms are
+ * trust-full for authority, so this shape check is a peer's only line against a malformed neighbor.
  */
 export function validateEnvelope(env: OpEnvelope): string | null {
   if (!env || typeof env !== 'object') return 'envelope';
@@ -259,6 +269,8 @@ export function validateEnvelope(env: OpEnvelope): string | null {
   for (const op of env.ops) {
     const fault = opShapeFault(op);
     if (fault) return fault;
+    if (op.kind === 'delete' && typeof op.path[op.path.length - 1] === 'number')
+      return 'index-delete';
     const epoch = (op as SyncOp).epoch;
     if (typeof epoch !== 'number' || !Number.isFinite(epoch) || epoch < 0)
       return 'epoch';
@@ -302,7 +314,8 @@ const isSeedShape = (env: OpEnvelope): boolean => {
  * Well-formedness check for a batch of authored ops, the ops one local write emits as one envelope.
  * A batch is well-formed when every op has a known kind and a path that can travel (the reasons
  * {@link validateEnvelope} gives: `'op'`, `'kind'`, `'path'`, `'path-empty'`, `'path-control'`,
- * `'path-proto'`, `'root-op'`), each path appears at most once (`'dup-path'`; a numeric segment
+ * `'path-proto'`, `'root-op'`, and `'index-delete'` for a `delete` whose last segment is an array
+ * index), each path appears at most once (`'dup-path'`; a numeric segment
  * and its string form are one path), and an op sits under another op's path only when that other
  * op comes earlier and is a `set` of a plain record (`'nested-path'`; an opaque value, an array, a
  * scalar or `null` holds no children here). Returns the first reason in that order, or `null`.
@@ -312,10 +325,12 @@ const isSeedShape = (env: OpEnvelope): boolean => {
  */
 export function validateOps(
   ops: readonly StoreOp[],
-): OpShapeFault | 'dup-path' | 'nested-path' | null {
+): OpShapeFault | 'index-delete' | 'dup-path' | 'nested-path' | null {
   for (const op of ops) {
     const fault = opShapeFault(op);
     if (fault) return fault;
+    if (op.kind === 'delete' && typeof op.path[op.path.length - 1] === 'number')
+      return 'index-delete';
   }
   const at = new Map<string, number>();
   for (let i = 0; i < ops.length; i++) {
@@ -809,6 +824,11 @@ const mergeFold = (merge: MergeFn): FoldFn => {
 const isPlainArray = (v: unknown): v is unknown[] =>
   Array.isArray(v) && !isOpaque(v);
 
+/** A canonical array index as a property key (`'length'` and `'01'` are not). */
+const INDEX_KEY = /^(?:0|[1-9]\d*)$/;
+
+const UNGRAFTED: unique symbol = Symbol('ungrafted');
+
 /**
  * Whether `side` moved a value: some slot changed to a value that structurally equals ANOTHER
  * ancestor slot, and that source slot changed too (the value left it). A copy (the source slot
@@ -1241,16 +1261,31 @@ export function createConvergingApply(opt?: {
     );
   };
 
-  /** Nearest ancestor register that contributes a value or a deletion (clears abstain). */
+  /** Nearest ancestor register that contributes a value or a deletion (clears and skipped writes abstain). */
   const nearestContributing = (path: readonly Key[]): PathReg | undefined => {
     for (let len = path.length - 1; len >= 0; len--) {
       const reg = registers.get(keyOf(path.slice(0, len)));
-      if (reg?.result && reg.result.kind !== 'clear') return reg;
+      if (reg?.result && reg.result.kind !== 'clear' && !skipped(reg))
+        return reg;
     }
     return undefined;
   };
 
+  /**
+   * Grafts one write into `tree`, under the same length rule as `applyOps`: it never creates an
+   * array, writes an index an array does not hold, writes a non-index key into an array or deletes
+   * in an array. Such a write leaves `tree` as it was, records vivified on the way included.
+   */
   const graft = (
+    tree: unknown,
+    rel: readonly Key[],
+    res: FoldResult,
+  ): unknown => {
+    const out = graftAt(tree, rel, res);
+    return out === UNGRAFTED ? tree : out;
+  };
+
+  const graftAt = (
     tree: unknown,
     rel: readonly Key[],
     res: FoldResult,
@@ -1259,6 +1294,13 @@ export function createConvergingApply(opt?: {
     const head = String(rel[0]);
 
     if (head === '__proto__') return tree;
+    if (
+      isPlainArray(tree) &&
+      (!INDEX_KEY.test(head) ||
+        !Object.hasOwn(tree, head) ||
+        (rel.length === 1 && res.kind === 'delete'))
+    )
+      return UNGRAFTED;
     const copyOf = (): Record<string, unknown> =>
       (isPlainArray(tree) ? tree.slice() : { ...tree }) as Record<
         string,
@@ -1277,55 +1319,96 @@ export function createConvergingApply(opt?: {
       return copy;
     }
     if (!Object.hasOwn(tree, head)) {
-      const vivified: Record<string, unknown> | unknown[] =
-        typeof rel[1] === 'number' ? [] : {};
+      if (typeof rel[1] === 'number') return UNGRAFTED;
+      const vivified = graftAt({}, rel.slice(1), res);
+      if (vivified === UNGRAFTED) return UNGRAFTED;
       const copy = copyOf();
-      copy[head] = graft(vivified, rel.slice(1), res);
+      copy[head] = vivified;
       return copy;
     }
-    const child = graft(tree[head], rel.slice(1), res);
+    const child = graftAt(tree[head], rel.slice(1), res);
+    if (child === UNGRAFTED) return UNGRAFTED;
     if (child === tree[head]) return tree;
     const copy = copyOf();
     copy[head] = child;
     return copy;
   };
 
-  /** Would a value at `rel` under `value` materialize, per the graft rules? */
-  const graftable = (value: unknown, rel: readonly Key[]): boolean => {
+  /** The container a value at `rel` under `value` lands in, per the graft rules, if any. */
+  const parentAt = (
+    value: unknown,
+    rel: readonly Key[],
+  ): Record<string, unknown> | undefined => {
     let cur = value;
     for (let i = 0; i < rel.length - 1; i++) {
       if (!isContainer(cur) || !Object.hasOwn(cur, String(rel[i])))
-        return false;
+        return undefined;
       cur = cur[String(rel[i])];
     }
-    return isContainer(cur);
+    return isContainer(cur) ? cur : undefined;
   };
 
   /**
-   * Whether a value at `path` materializes: every contributing ancestor register down the
-   * chain must be a `set` whose value composes containers to the next one. The drop rule is
-   * checked against the WHOLE chain, since a graft fine under its nearest ancestor can still drop
-   * at a scalar further up.
+   * Where one write lands under its holder (the nearest shown ancestor): `'drop'` hides it and
+   * everything below it, `'skip'` leaves it out as if absent. The length rule skips an index write
+   * that would change an array's length: a `set` at an index the array does not hold, or a
+   * `delete` in an array. With no holder the registers do not know what the value holds, so the
+   * write shows and whoever holds the value applies the rule (`applyOps` on a store, `graft` here);
+   * only a `delete` whose last segment is a number is skipped there too, so it never hides the
+   * writes below it.
    */
-  const shows = (path: readonly Key[]): boolean => {
+  const place = (
+    holder: PathReg | undefined,
+    path: readonly Key[],
+    res: FoldResult,
+  ): 'show' | 'drop' | 'skip' => {
+    if (!holder)
+      return res.kind === 'delete' && typeof path[path.length - 1] === 'number'
+        ? 'skip'
+        : 'show';
+    const hres = holder.result;
+    if (!hres || hres.kind !== 'set') return 'drop';
+    const rel = path.slice(holder.path.length);
+    const parent = parentAt(hres.value, rel);
+    if (!parent) return 'drop';
+    if (!isPlainArray(parent)) return 'show';
+    const key = String(rel[rel.length - 1]);
+    return res.kind === 'set' &&
+      INDEX_KEY.test(key) &&
+      Object.hasOwn(parent, key)
+      ? 'show'
+      : 'skip';
+  };
+
+  /**
+   * How a write at `path` materializes: every contributing ancestor register down the chain must
+   * be a `set` whose value composes containers to the next one. The drop rule is checked against
+   * the WHOLE chain, since a graft fine under its nearest ancestor can still drop at a scalar
+   * further up. A skipped ancestor is passed over, so it hides nothing below it.
+   */
+  const placement = (
+    path: readonly Key[],
+    res: FoldResult,
+  ): 'show' | 'drop' | 'skip' => {
     let holder: PathReg | undefined;
     for (let len = 0; len < path.length; len++) {
       const reg = registers.get(keyOf(path.slice(0, len)));
-      if (!reg?.result || reg.result.kind === 'clear') continue;
-      if (holder) {
-        const hres = holder.result;
-        if (!hres || hres.kind !== 'set') return false;
-        if (!graftable(hres.value, reg.path.slice(holder.path.length))) {
-          return false;
-        }
-      }
-      holder = reg;
+      const r = reg?.result;
+      if (!reg || !r || r.kind === 'clear') continue;
+      const p = place(holder, reg.path, r);
+      if (p === 'drop') return 'drop';
+      if (p === 'show') holder = reg;
     }
-    if (!holder) return true; // nothing above constrains → vivify semantics
-    const hres = holder.result;
-    if (!hres || hres.kind !== 'set') return false;
-    return graftable(hres.value, path.slice(holder.path.length));
+    return place(holder, path, res);
   };
+
+  const shows = (reg: PathReg): boolean =>
+    !!reg.result && placement(reg.path, reg.result) === 'show';
+
+  const skipped = (reg: PathReg): boolean =>
+    !!reg.result &&
+    reg.result.kind !== 'clear' &&
+    placement(reg.path, reg.result) === 'skip';
 
   /** Deepest-live-wins subtree value: the register's fold value with every live descendant fold grafted on. */
   const materializeAt = (base: PathReg): unknown => {
@@ -1334,7 +1417,7 @@ export function createConvergingApply(opt?: {
     for (const d of descendantsOf(keyOf(base.path))) {
       const r = d.result;
       if (!r || r.kind === 'clear') continue;
-      if (!shows(d.path)) continue; // dropped under a deleted/scalar ancestor (matches applied deltas)
+      if (!shows(d)) continue; // dropped under a deleted/scalar ancestor, or skipped (matches applied deltas)
       tree = graft(tree, d.path.slice(base.path.length), r);
     }
     return tree;
@@ -1359,19 +1442,26 @@ export function createConvergingApply(opt?: {
       const key = keyOf(reg.path);
       if (covered(key)) continue;
       const res = reg.result;
+      // a shown set that now folds to a skipped write leaves its slot to the region above
+      const vacated =
+        !!res &&
+        res.kind !== 'clear' &&
+        before?.kind === 'set' &&
+        skipped(reg) &&
+        placement(reg.path, before) === 'show';
 
-      if (!res || res.kind === 'clear') {
+      if (!res || res.kind === 'clear' || vacated) {
         // the register now abstains: re-materialize the nearest ancestor region it cleared out of
         if (!reg.path.length) continue;
         const anc = nearestContributing(reg.path);
         const ares = anc?.result;
-        if (!anc || !ares || ares.kind !== 'set' || !shows(anc.path)) continue;
+        if (!anc || !ares || ares.kind !== 'set' || !shows(anc)) continue;
         out.push({ kind: 'set', path: anc.path, next: materializeAt(anc) });
         regions.push(keyOf(anc.path));
         continue;
       }
 
-      if (!shows(reg.path)) continue; // dropped by the type-change rule or a deleted parent
+      if (!shows(reg)) continue; // dropped by the type-change rule or a deleted parent, or skipped
 
       if (res.kind === 'delete') {
         if (!reg.path.length) continue; // a root delete is meaningless
@@ -1525,7 +1615,7 @@ export function createConvergingApply(opt?: {
       for (const d of descendantsOf('')) {
         const r = d.result;
         if (!r || r.kind === 'clear') continue;
-        if (!shows(d.path)) continue; // dropped under a deleted/scalar ancestor (matches applied deltas)
+        if (!shows(d)) continue; // dropped under a deleted/scalar ancestor, or skipped (matches applied deltas)
         if (tree === undefined) tree = {}; // vivify: deeper registers materialize without a root write
         tree = graft(tree, d.path, r);
       }
@@ -2293,17 +2383,18 @@ export function opSync<T extends object>(
     hydrate: (state, pending) => {
       // absent = written before the field existed = 3; below 3 registers lack cites + epoch, above
       // they may mean something this fold cannot read: neither is guessed at
-      // 4 and 5 are the current register shape too (5 changed the room contract and 6 the
-      // handshake, not the checkpoint)
+      // 4, 5 and 6 are the current register shape too (5 changed the room contract, 6 the
+      // handshake and 7 the materialization, not the checkpoint)
       if (
         state.proto !== undefined &&
         state.proto !== 3 &&
         state.proto !== 4 &&
         state.proto !== 5 &&
+        state.proto !== 6 &&
         state.proto !== OP_PROTO_VERSION
       ) {
         throw new Error(
-          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${state.proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5 and ${OP_PROTO_VERSION} checkpoints`,
+          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${state.proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5, 6 and ${OP_PROTO_VERSION} checkpoints`,
         );
       }
       log.flush();

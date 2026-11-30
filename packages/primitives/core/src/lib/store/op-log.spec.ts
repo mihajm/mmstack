@@ -258,17 +258,18 @@ describe('opLog', () => {
       expect('b' in untracked(s)).toBe(false);
     });
 
-    it('vivifies missing containers along an op path (object for keys, array for indices)', () => {
+    it('vivifies missing records along an op path, never an array (an index write there is ignored)', () => {
       const s = TestBed.runInInjectionContext(() =>
         store<Record<string, unknown>>({}),
       );
       const log = TestBed.runInInjectionContext(() => opLog(s));
 
       log.apply([
-        { kind: 'set', path: ['deep', 'list', 0, 'title'], next: 'made it' },
+        { kind: 'set', path: ['deep', 'list', 0, 'title'], next: 'lost' },
+        { kind: 'set', path: ['deep', 'rec', 'title'], next: 'made it' },
       ]);
       expect(untracked(s)).toEqual({
-        deep: { list: [{ title: 'made it' }] },
+        deep: { rec: { title: 'made it' } },
       });
     });
 
@@ -413,13 +414,14 @@ describe('applyOps (pure application)', () => {
     expect(applyOps(root, [])).toBe(root);
   });
 
-  it('vivifies a missing object for a string key and an array for a numeric index', () => {
+  it('vivifies a missing object for a string key and ignores an op that would vivify an array for a numeric index', () => {
     expect(
       applyOps({}, [
         { kind: 'set', path: ['deep', 'list', 0, 'title'], next: 'hi' },
+        { kind: 'set', path: ['deep', 'rec', 'title'], next: 'hi' },
       ]),
     ).toEqual({
-      deep: { list: [{ title: 'hi' }] },
+      deep: { rec: { title: 'hi' } },
     });
   });
 

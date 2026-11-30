@@ -26,8 +26,10 @@ const hlcAbove = (a: Hlc, b: Hlc): boolean =>
  * in their accept/reject decisions (a parity property in the mesh client spec pins this). It
  * validates SHAPE, not authority: authority and access control stay in the relay's policy check.
  * A cite is checked for its shape, and a cite of the envelope's own origin above the envelope's
- * own stamp is rejected. Last, a seed mark: present, it must be `true` on exactly one root `set`
- * that cites nothing at epoch 0, or the envelope is rejected `'seed-shape'`.
+ * own stamp is rejected. A `delete` whose last segment is a number (an array index) is rejected
+ * `'index-delete'`: a length change travels as a whole-array write. Last, a seed mark: present,
+ * it must be `true` on exactly one root `set` that cites nothing at epoch 0, or the envelope is
+ * rejected `'seed-shape'`.
  */
 export function validateEnvelope(env: OpEnvelope): string | null {
   if (!env || typeof env !== 'object') return 'envelope';
@@ -66,6 +68,8 @@ export function validateEnvelope(env: OpEnvelope): string | null {
       if (seg === '__proto__') return 'path-proto';
     }
     if (op.path.length === 0 && op.kind !== 'set') return 'root-op';
+    if (op.kind === 'delete' && typeof op.path[op.path.length - 1] === 'number')
+      return 'index-delete';
     const epoch = (op as SyncOp).epoch;
     if (typeof epoch !== 'number' || !Number.isFinite(epoch) || epoch < 0)
       return 'epoch';

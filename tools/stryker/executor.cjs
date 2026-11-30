@@ -18,11 +18,33 @@ const { pathToFileURL } = require('node:url');
  *   incremental?: boolean;
  *   logLevel?: 'off' | 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace';
  *   listFiles?: boolean;
+ *   models?: boolean;
  * }} MutateOptions
  */
 
 const load = (/** @type {string} */ file) =>
   import(pathToFileURL(path.join(__dirname, file)).href);
+
+/**
+ * The specs of `test` and `test-model` together: both includes, and only the excludes they share.
+ * @param {import('nx/src/devkit-exports').ExecutorContext} context
+ * @param {string} project
+ */
+function modelSpecs(context, project) {
+  const targets =
+    context.projectsConfigurations.projects[project].targets ?? {};
+  const unit = targets['test']?.options ?? {};
+  const model = targets['test-model']?.options;
+  if (!model) return {};
+  /** @type {string[]} */
+  const modelExclude = model.exclude ?? [];
+  return {
+    specInclude: [...(unit.include ?? []), ...(model.include ?? [])],
+    specExclude: (unit.exclude ?? []).filter((/** @type {string} */ g) =>
+      modelExclude.includes(g),
+    ),
+  };
+}
 
 /**
  * @param {MutateOptions} options
@@ -46,6 +68,7 @@ async function runStryker(options, context, report) {
       options.runner ??
       (testExecutor === '@nx/angular:unit-test' ? 'angular' : 'vitest'),
     exclude: options.exclude ?? [],
+    ...(options.models ? modelSpecs(context, project) : {}),
   };
   const configFile = path.join(__dirname, 'stryker.config.mjs');
   const env = {
@@ -53,6 +76,7 @@ async function runStryker(options, context, report) {
     MMSTACK_STRYKER: JSON.stringify(params),
     STRYKER_TIER: tier,
     STRYKER_RUN: run,
+    MMSTACK_TEST_SET: options.models ? 'all' : 'unit',
     NX_DAEMON: 'false',
   };
 

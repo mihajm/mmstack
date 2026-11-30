@@ -9,6 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { Writable } from 'node:stream';
+import { stripVTControlCharacters } from 'node:util';
 import type { Plugin } from 'vite';
 import type { RunnerTestFile } from 'vitest';
 import { createVitest } from 'vitest/node';
@@ -201,7 +202,8 @@ async function run(dir: string, store: Store, go: Go = {}): Promise<Out> {
   const reporters = [go.cli?.reporters ?? []].flat();
   const json = reporters.includes('json') ? read('report.json') : '';
   return {
-    out,
+    // nx forces color on; the assertions read the text, as a plain run prints it
+    out: stripVTControlCharacters(out),
     code,
     loaded: read(`${name}.loads`).split('\n').filter(Boolean),
     json:

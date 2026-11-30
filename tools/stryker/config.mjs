@@ -70,6 +70,8 @@ export function runDir(run) {
  *   runner: 'angular' | 'vitest';
  *   vitestConfig?: string;
  *   exclude?: string[];
+ *   specInclude?: string[];
+ *   specExclude?: string[];
  * }} options
  * @returns {import('@stryker-mutator/api/core').PartialStrykerOptions}
  */
@@ -79,6 +81,8 @@ export function defineStrykerConfig({
   runner,
   vitestConfig,
   exclude = [],
+  specInclude,
+  specExclude,
 }) {
   const tier = /** @type {Tier} */ (process.env['STRYKER_TIER'] ?? 'all');
   if (!TIERS.includes(tier))
@@ -102,7 +106,11 @@ export function defineStrykerConfig({
             path.join(HERE, 'angular-ignorer.mjs'),
           ],
           ignorers: ['angular-static'],
-          angularVitest: { project },
+          angularVitest: {
+            project,
+            ...(specInclude ? { include: specInclude } : {}),
+            ...(specExclude ? { exclude: specExclude } : {}),
+          },
           // vitest sees the builder's bundles, never the .ts sources, so it cannot find related specs.
           // Per-test coverage narrows each mutant to the specs that reach it instead.
           vitest: { related: false },

@@ -83,6 +83,10 @@ import {
   provideTransitionScope,
   type ResourceLike,
 } from './transition-scope';
+import { vi } from 'vitest';
+
+// The generated-trace sweeps outrun the default 5s on a loaded machine.
+vi.setConfig({ testTimeout: 120_000 });
 
 // ─── vocabulary ──────────────────────────────────────────────────────────────────────────
 
@@ -111,7 +115,7 @@ const SIGS: readonly Sig[] = [...PLAIN, ...GUESSABLE];
 const ROOT = 'root';
 type Target = Sig | typeof ROOT;
 
-// store shape, readLeaf and writeLeaf transcribed from transaction-proofs.spec.ts
+// store shape, readLeaf and writeLeaf transcribed from transaction.model.spec.ts
 type Tree = { a: { p: string; q: string }; b: { r: string }; c: string };
 const LEAVES = ['a.p', 'a.q', 'b.r', 'c'] as const;
 type Leaf = (typeof LEAVES)[number];
@@ -219,7 +223,7 @@ class ClosedError extends Error {
   }
 }
 
-/** Ledger entry, transcribed from transaction-proofs.spec.ts `Entry`. */
+/** Ledger entry, transcribed from transaction.model.spec.ts `Entry`. */
 type LEntry = {
   readonly tx: Id;
   readonly gen: number;
@@ -235,7 +239,7 @@ type LEntry = {
   readonly prev: LEntry | undefined;
 };
 
-/** Guess history, transcribed from optimistic-proofs.spec.ts `GuessEntry` / `GuessState`. */
+/** Guess history, transcribed from optimistic.model.spec.ts `GuessEntry` / `GuessState`. */
 type GuessEntry = {
   readonly b: Id;
   readonly order: number;
@@ -438,7 +442,7 @@ class World {
   }
   /** readers mounted on the page or the child scope (two-scope traces) */
   readonly mounted: Reader[] = [];
-  /** visibility oracle bookkeeping, independent of the machine (optimistic-proofs `Oracle`) */
+  /** visibility oracle bookkeeping, independent of the machine (optimistic.model `Oracle`) */
   /** The live-tier oracle's guesses: `v` refined by own writes, `buried` by every other write. */
   readonly oGuesses: (GuessEntry & { n: Sig; buried: boolean })[] = [];
   readonly oOverlay: (GuessEntry & { p: Leaf })[] = [];
@@ -584,7 +588,7 @@ class World {
   display(n: Sig): Cell {
     return this.cells.get(n) as Cell;
   }
-  // optimistic-proofs `LiveMachine.sync`: a guess the cell no longer carries is buried for good
+  // optimistic.model `LiveMachine.sync`: a guess the cell no longer carries is buried for good
   sync(n: Sig): GuessState | undefined {
     const g = this.gs.get(n);
     if (g && !this.same(n, this.display(n), g.mine)) this.gs.delete(n);
@@ -609,7 +613,7 @@ class World {
     else this.cells.set(t, v as Cell);
   }
 
-  // ─── the undo ledger (transaction-proofs `Ledger`: 'generation' and 'blind' variants) ───
+  // ─── the undo ledger (transaction.model `Ledger`: 'generation' and 'blind' variants) ───
 
   record(t: Txn, target: Target, kind: LEntry['kind']): void {
     if (t.status === 'settled') return; // the write lands unrecorded
@@ -673,7 +677,7 @@ class World {
     }
   }
 
-  // ─── attribution (attribution-proofs `claimsEnv` = transition-scope claims ledger) ─────
+  // ─── attribution (attribution.model `claimsEnv` = transition-scope claims ledger) ─────
 
   claim(t: Txn): void {
     const before = t.sliceBefore as number[];
@@ -770,7 +774,7 @@ class World {
       ownO.v = v;
       ownO.refined = true;
     }
-    // machine: optimistic-proofs `LiveMachine.write` with own writes refining
+    // machine: optimistic.model `LiveMachine.write` with own writes refining
     const g =
       this.opt.guessRule === 'history' && by !== 'F' ? this.sync(n) : undefined;
     const own = g?.hist.filter((e) => e.b === by).at(-1);
@@ -809,7 +813,7 @@ class World {
     const gen = ++t.gen;
     this.oGuesses.push({ b: cur, order: t.order, gen, v, n, buried: false });
     if (this.opt.guessRule === 'entry') {
-      // a revert-always entry, written live (transaction-proofs `Ledger`, kind 'guess')
+      // a revert-always entry, written live (transaction.model `Ledger`, kind 'guess')
       for (const c of this.claimersNow()) this.record(this.txn(c), n, 'guess');
       const c = this.cell(v, 'guess', cur);
       this.cells.set(n, c);
@@ -817,7 +821,7 @@ class World {
       return;
     }
     if (this.opt.guessRule === 'snapshot') {
-      // optimistic-proofs `LiveMachine.guess` with history off
+      // optimistic.model `LiveMachine.guess` with history off
       const key = `${cur}|${n}`;
       const pre = this.snaps.get(key)?.pre ?? this.display(n);
       const mine = this.cell(v, 'guess', cur);
@@ -834,7 +838,7 @@ class World {
     g.hist.push({ b: cur, order: t.order, gen, v });
     this.apply(n, g);
   }
-  // optimistic-proofs `LiveMachine.apply`
+  // optimistic.model `LiveMachine.apply`
   private apply(n: Sig, g: GuessState): void {
     let top = g.hist[0];
     for (const e of g.hist) {
@@ -860,7 +864,7 @@ class World {
     (t.fork as { value: Tree }).value = writeLeaf(f, leaf, v);
     this.oOverlay.push({ b: cur, order: t.order, gen: ++t.gen, v, p: leaf });
   }
-  // optimistic-proofs `OverlayMachine.fork`: re-link to a moved base the way forkStore does
+  // optimistic.model `OverlayMachine.fork`: re-link to a moved base the way forkStore does
   fork(t: Txn): Tree {
     const f = t.fork as { ancestor: Tree; value: Tree };
     if (f.ancestor !== this.root) {
@@ -869,7 +873,7 @@ class World {
     }
     return f.value;
   }
-  // optimistic-proofs `OverlayMachine.facade`, fold 'all'
+  // optimistic.model `OverlayMachine.facade`, fold 'all'
   facade(p: Leaf): string {
     let v = this.root;
     for (const t of this.open().sort((a, b) => a.order - b.order))
@@ -903,7 +907,7 @@ class World {
     this.log({ k: 'settle', i });
   }
 
-  // ─── lifecycle (async-transaction-proofs `World`, slices per transaction.ts `enter`) ────
+  // ─── lifecycle (async-transaction.model `World`, slices per transaction.ts `enter`) ────
 
   openBody(id: Id, scope: 'page' | 'child' = 'page'): Txn {
     this.time++;
@@ -1094,7 +1098,7 @@ class World {
       )
         this.undo(t.log[i]);
     t.log = [];
-    // live guess layer: optimistic-proofs `LiveMachine.settle`
+    // live guess layer: optimistic.model `LiveMachine.settle`
     if (this.opt.guessRule === 'history')
       for (const n of GUESSABLE) {
         const g = this.sync(n);
@@ -1134,7 +1138,7 @@ class World {
     this.checkSettle(t, before, restore);
   }
 
-  /** T3 at every settlement (transaction-proofs `runTrace` settle checks). */
+  /** T3 at every settlement (transaction.model `runTrace` settle checks). */
   private checkSettle(
     t: Txn,
     before: Map<Sig | Leaf, { by: Id | 'F' | null; v: string; s: number }>,
@@ -1513,7 +1517,7 @@ class World {
 
   // ─── oracles ───────────────────────────────────────────────────────────────────────────
 
-  /** optimistic-proofs `Oracle.liveGuess`: the most recent open unburied guess, refined ones ranked last. */
+  /** optimistic.model `Oracle.liveGuess`: the most recent open unburied guess, refined ones ranked last. */
   liveGuess(n: Sig): string | undefined {
     let best: GuessEntry | undefined;
     for (const g of this.oGuesses) {
@@ -1529,7 +1533,7 @@ class World {
     }
     return best?.v;
   }
-  /** optimistic-proofs `Oracle.overlay`: the most recent open overlay guess on a path. */
+  /** optimistic.model `Oracle.overlay`: the most recent open overlay guess on a path. */
   overlayGuess(p: Leaf): string | undefined {
     let best: GuessEntry | undefined;
     for (const g of this.oOverlay) {
@@ -1543,7 +1547,7 @@ class World {
     }
     return best?.v;
   }
-  /** transaction-proofs `runTrace` alive rule: aborted writers and settled guesses are dead. */
+  /** transaction.model `runTrace` alive rule: aborted writers and settled guesses are dead. */
   alive(w: World['truthWrites'][number]): boolean {
     if (w.by === 'F') return true;
     const t = this.txn(w.by);
@@ -3537,7 +3541,7 @@ async function replay(
 
 describe('composition finding: two encodings of the undo rule', () => {
   it('record-once per body (the async model) undoes a commit that landed between two slices; per-slice entries keep it', () => {
-    // async-transaction-proofs `World.write` / `restore`, verbatim in miniature
+    // async-transaction.model `World.write` / `restore`, verbatim in miniature
     const once = () => {
       const value = new Map([['s', 'init']]);
       const owner = new Map<string, string | null>([['s', null]]);

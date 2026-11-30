@@ -1115,10 +1115,10 @@ describe('the real tree against the model on programs pinned for a rule', () => 
   });
 });
 
-await import('./model/hunts.spec');
-await import('./model/wrong-reports.spec');
-await import('./model/wrong-reports-2.spec');
-await import('./model/wrong-reports-3.spec');
+await import('./model/hunts.model.spec');
+await import('./model/wrong-reports.model.spec');
+await import('./model/wrong-reports-2.model.spec');
+await import('./model/wrong-reports-3.model.spec');
 
 describe(PINNED, () => {
   it('agrees on every program of the four spec files that is in the domain, alone and with the next one its test built', () => {

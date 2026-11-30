@@ -43,7 +43,7 @@
  *    commit time (what merge3 yields for an edit only the fork made; a path both edited keeps the fork's
  *    value, as merge3 does for a leaf).
  *  - the materialization rule itself (deepest-live-wins and the drop rule) is taken as given, from the
- *    engine's documentation and the tree proofs in precedence-proofs.spec.ts. C1 checks the store
+ *    engine's documentation and the tree proofs in precedence.model.spec.ts. C1 checks the store
  *    against it, never it against intent.
  *  - folds that break the lone-sibling law, dev-mode lints, several writers per origin.
  *  - nested commitScope. Bumped commits are generated; override scoping is not.

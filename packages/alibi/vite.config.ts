@@ -1,5 +1,6 @@
 /// <reference types="vitest" />
 import { defineConfig } from 'vite';
+import { configDefaults } from 'vitest/config';
 
 /**
  * Under mutation (the nx `mutate` targets set STRYKER_RUN) every mutant runs
@@ -11,6 +12,10 @@ import { defineConfig } from 'vite';
  */
 const mutation = process.env['STRYKER_RUN'] !== undefined;
 
+// `test` runs the unit set, `test-model` the model set.
+const MODEL_SPECS = ['src/**/*.model.spec.ts', 'src/**/*.model.*.spec.ts'];
+const set = process.env['MMSTACK_TEST_SET'] ?? 'unit';
+
 export default defineConfig({
   root: import.meta.dirname,
   test: {
@@ -18,12 +23,12 @@ export default defineConfig({
     environment: 'node',
     include: mutation
       ? [
-          'src/lib/model/hunts.spec.ts',
-          'src/lib/model/wrong-reports.spec.ts',
-          'src/lib/model/wrong-reports-2.spec.ts',
-          'src/lib/model/wrong-reports-3.spec.ts',
-          'src/lib/model/check.spec.ts',
-          'src/lib/model/soundness-proofs.spec.ts',
+          'src/lib/model/hunts.model.spec.ts',
+          'src/lib/model/wrong-reports.model.spec.ts',
+          'src/lib/model/wrong-reports-2.model.spec.ts',
+          'src/lib/model/wrong-reports-3.model.spec.ts',
+          'src/lib/model/check.model.spec.ts',
+          'src/lib/model/soundness.model.spec.ts',
           'src/lib/parse.spec.ts',
           'src/lib/written.spec.ts',
           'src/lib/normal.spec.ts',
@@ -33,7 +38,13 @@ export default defineConfig({
           'src/lib/summary.spec.ts',
           'src/lib/tree.spec.ts',
         ]
-      : ['src/**/*.spec.ts'],
+      : set === 'model'
+        ? MODEL_SPECS
+        : ['src/**/*.spec.ts'],
+    exclude:
+      !mutation && set === 'unit'
+        ? [...configDefaults.exclude, ...MODEL_SPECS]
+        : configDefaults.exclude,
     env: mutation ? { ALIBI_SEEDS: '80' } : {},
     reporters: ['default'],
   },

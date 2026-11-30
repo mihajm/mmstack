@@ -704,7 +704,7 @@ export function orphans(): string[] {
 /**
  * How the real tree's ids are read as the model's, for one printed program
  * under `prefix` (`p3/`): registrations and suites paired by order, the way
- * tree.parity.spec.ts pairs them, then the folder and the `.ts` taken off.
+ * tree.model.parity.spec.ts pairs them, then the folder and the `.ts` taken off.
  */
 export class Ids {
   private readonly exact = new Map<string, string>();

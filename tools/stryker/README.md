@@ -15,6 +15,7 @@ node_modules/.bin/nx run dnd:mutate --mutate=packages/dnd/src/lib/grid/controlle
 node_modules/.bin/nx run dnd:mutate --mutate=packages/dnd/src/lib/grid/controller.ts:200-400
 node_modules/.bin/nx run primitives:mutate-report --tier=logic    # one tier
 node_modules/.bin/nx run primitives:mutate --listFiles             # files and tiers, no run
+node_modules/.bin/nx run mesh:mutate-report --models               # model specs judge the mutants too
 node_modules/.bin/nx run-many -t mutate-report -p di,forms,worker  # several, one after another
 ```
 
@@ -48,6 +49,7 @@ or whatever `--run=` sets.
 | `--logLevel=trace`         | also prints each worker's Angular build output                               |
 | `--run=name`               | output directory name                                                        |
 | `--listFiles`              | print the files that would be mutated, with their tier                       |
+| `--models`                 | also run the model specs (`*.model.spec.ts`) against each mutant             |
 
 ## Tiers
 

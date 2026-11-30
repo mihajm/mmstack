@@ -162,9 +162,9 @@ describe('the recorder changes no result', () => {
         include: ALL
           ? ['src/lib/model/*.spec.ts', 'src/lib/*.spec.ts']
           : [
-              'src/lib/model/check.spec.ts',
-              'src/lib/model/wrong-reports.spec.ts',
-              'src/lib/model/soundness-proofs.spec.ts',
+              'src/lib/model/check.model.spec.ts',
+              'src/lib/model/wrong-reports.model.spec.ts',
+              'src/lib/model/soundness.model.spec.ts',
               'src/lib/sourcemap.spec.ts',
               'src/lib/summary.spec.ts',
               'src/lib/tree.spec.ts',
@@ -177,7 +177,7 @@ describe('the recorder changes no result', () => {
           'src/lib/recording.spec.ts',
           'src/lib/written.pipeline.spec.ts',
           'src/lib/record.*.spec.ts',
-          'src/lib/tree.parity.spec.ts',
+          'src/lib/tree.model.parity.spec.ts',
         ],
         limitMs: ALL ? 1_800_000 : 300_000,
         ...(ALL ? {} : { env: { ALIBI_SEEDS: '30' } }),
@@ -268,7 +268,10 @@ async function captureMatrix(): Promise<Program[]> {
     name: 'matrix-capture',
     enforce: 'pre',
     resolveId(source, importer) {
-      if (source === './real' && importer?.endsWith('real-matrix.spec.ts'))
+      if (
+        source === './real' &&
+        importer?.endsWith('real-matrix.model.spec.ts')
+      )
         return shim;
       return undefined;
     },
@@ -276,7 +279,7 @@ async function captureMatrix(): Promise<Program[]> {
   await runOnce({
     root: join(WORKTREE, 'packages/alibi'),
     cacheDir: join(SCRATCH, 'cache', 'matrix'),
-    include: ['src/lib/model/real-matrix.spec.ts'],
+    include: ['src/lib/model/real-matrix.model.spec.ts'],
     plugins: [redirect],
     testNamePattern: 'and under vitest',
     limitMs: 120_000,

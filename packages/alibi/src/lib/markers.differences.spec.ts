@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { transformWithOxc, type Plugin } from 'vite';
 import { createVitest, type JsonTestResults } from 'vitest/node';
 import { instrument } from './instrument';
@@ -47,13 +48,18 @@ function node(file: string, recorder: boolean): Outcome {
     { cwd: dir, encoding: 'utf8', timeout: 60_000 },
   );
   const error = (
-    (r.stderr ?? '')
+    stripVTControlCharacters(r.stderr ?? '')
       .split('\n')
       .find((l) => /^[A-Za-z]*(Error|Exception)\b|^Error \[/.test(l)) ?? ''
   )
     .replaceAll(`${dir}/marked/`, '<dir>/')
     .replaceAll(`${dir}/`, '<dir>/');
-  return { status: r.status, out: (r.stdout ?? '').trim(), error };
+  // nx forces color on; the assertions read the text, as a plain run prints it
+  return {
+    status: r.status,
+    out: stripVTControlCharacters(r.stdout ?? '').trim(),
+    error,
+  };
 }
 
 /** The program run plain, and marked as a source file with the recorder installed, under the same name one folder down. */

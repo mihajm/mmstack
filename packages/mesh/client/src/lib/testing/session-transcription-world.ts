@@ -66,7 +66,7 @@ import {
   type Write,
 } from './session-journal-model';
 
-// The adapter of the transcription suite (`session.transcription.spec.ts`): a world of the client model whose client
+// The adapter of the transcription suite (`session.model.transcription.spec.ts`): a world of the client model whose client
 // is the real one (`meshSession` over `createJournal` over a store that IS the world's storage, the real `opSync`
 // with the journal's floors, the boot through `session-boot.ts`). It translates between the model's encoding and the
 // real one and decides nothing: every send, verdict, record and answer is the real client's. A step it cannot

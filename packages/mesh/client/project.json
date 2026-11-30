@@ -26,6 +26,17 @@
       "executor": "@mmstack/alibi-angular:unit-test",
       "options": {
         "include": ["**/*.spec.ts", "**/*.test.ts"],
+        "exclude": [
+          "**/*.browser.spec.ts",
+          "**/*.model.spec.ts",
+          "**/*.model.*.spec.ts"
+        ]
+      }
+    },
+    "test-model": {
+      "executor": "@mmstack/alibi-angular:unit-test",
+      "options": {
+        "include": ["**/*.model.spec.ts", "**/*.model.*.spec.ts"],
         "exclude": ["**/*.browser.spec.ts"]
       }
     },

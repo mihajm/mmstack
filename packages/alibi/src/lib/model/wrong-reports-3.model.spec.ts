@@ -1152,7 +1152,7 @@ describe('parameters, patterns and package data', () => {
   });
 });
 
-describe('the reference interpreter held to node (real-js.spec.ts): what it found', () => {
+describe('the reference interpreter held to node (real-js.model.spec.ts): what it found', () => {
   const result = (items: Parameters<typeof mod>[1], name = '"t"') =>
     runFull(program([mod('a.spec', items)]))
       .get('a.spec')!
@@ -1231,7 +1231,7 @@ describe('the reference interpreter held to node (real-js.spec.ts): what it foun
   });
 });
 
-describe('the reference runner held to vitest (real-vitest.spec.ts): what it found', () => {
+describe('the reference runner held to vitest (real-vitest.model.spec.ts): what it found', () => {
   const walks = (first: string, second: string) =>
     program([
       mod('lib', [

@@ -5,7 +5,7 @@
  * constructor reads `s1` and whose template binds the instance number, a held `s0`, the live
  * `s1` and a value computed from both. A value containing `!` is poisoned: reading it throws.
  *
- * The rules are transcribed from composition-proofs.spec.ts (`World`: render, evaluate, fault,
+ * The rules are transcribed from composition.model.spec.ts (`World`: render, evaluate, fault,
  * retry, swap; the undo ledger) and the hold registry (a reader first evaluated during a hold
  * starts from the pre of the earliest entry recorded since the hold began). One deliberate
  * refinement over that model: a returned body settles at the render after it returned, as the
@@ -58,7 +58,7 @@ type Options = {
 };
 const REFERENCE: Options = { boundary: 'hide', swap: 'unheld' };
 
-/** composition-proofs `LEntry`, reduced to plain signals. */
+/** composition.model `LEntry`, reduced to plain signals. */
 type Entry = {
   readonly tx: Id;
   readonly target: Sig;
@@ -126,7 +126,7 @@ class Model {
     };
   }
 
-  // ─── the undo ledger (composition-proofs `record` / `finalize` / `undo`) ───────────────
+  // ─── the undo ledger (composition.model `record` / `finalize` / `undo`) ───────────────
   write(n: Sig, v: string): void {
     const cur = this.stack[this.stack.length - 1];
     const t = cur ? this.txns.get(cur) : undefined;
@@ -165,7 +165,7 @@ class Model {
     }
   }
 
-  // ─── bodies (composition-proofs lifecycle; a returned body settles at the next render) ──
+  // ─── bodies (composition.model lifecycle; a returned body settles at the next render) ──
   openBody(id: Id): void {
     if (!this.holding) this.since = this.seqs;
     this.txns.set(id, { id, status: 'running', log: [] });

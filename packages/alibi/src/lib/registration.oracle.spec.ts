@@ -1,4 +1,4 @@
-import { existsSync, symlinkSync } from 'node:fs';
+import { rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe as vdescribe, it as vit, test as vtest } from 'vitest';
 import { knownGlobals, type Options } from './forms';
@@ -1280,11 +1280,8 @@ function tookEffect(ways: Way[], globals: boolean): Map<string, string> {
     '{ "name": "test-kit", "version": "1.0.0", "type": "module", "main": "index.js" }\n',
   );
   put(`${dir}/node_modules/test-kit/index.js`, KIT);
-  if (!existsSync(`${dir}/node_modules/vitest`))
-    symlinkSync(
-      join(ROOT, 'node_modules/vitest'),
-      `${dir}/node_modules/vitest`,
-    );
+  rmSync(`${dir}/node_modules/vitest`, { force: true });
+  symlinkSync(join(ROOT, 'node_modules/vitest'), `${dir}/node_modules/vitest`);
   put(`${dir}/src/x.ts`, "export const v = 'real';\n");
   put(`${dir}/src/y.ts`, '(globalThis as any).__y = 1;\nexport const y = 1;\n');
   put(

@@ -33,6 +33,29 @@
           "../algebra/**/*.spec.ts",
           "../algebra/**/*.test.ts"
         ],
+        "exclude": [
+          "**/*.browser.spec.ts",
+          "../core/**/*.browser.spec.ts",
+          "**/*.model.spec.ts",
+          "**/*.model.*.spec.ts",
+          "../core/**/*.model.spec.ts",
+          "../core/**/*.model.*.spec.ts",
+          "../algebra/**/*.model.spec.ts",
+          "../algebra/**/*.model.*.spec.ts"
+        ]
+      }
+    },
+    "test-model": {
+      "executor": "@mmstack/alibi-angular:unit-test",
+      "options": {
+        "include": [
+          "**/*.model.spec.ts",
+          "**/*.model.*.spec.ts",
+          "../core/**/*.model.spec.ts",
+          "../core/**/*.model.*.spec.ts",
+          "../algebra/**/*.model.spec.ts",
+          "../algebra/**/*.model.*.spec.ts"
+        ],
         "exclude": ["**/*.browser.spec.ts", "../core/**/*.browser.spec.ts"]
       }
     },

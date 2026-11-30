@@ -52,7 +52,7 @@ uncited concurrent write survives as a sibling), and `epoch` is the op's precede
 without citations cannot be merged soundly, so envelopes from another protocol version are
 rejected outright rather than silently mixed into a room.
 
-The protocol version is `MESH_PROTO_VERSION`, now 6. A relay rejects a hello of any other version
+The protocol version is `MESH_PROTO_VERSION`, now 7. A relay rejects a hello of any other version
 with the reason `'proto'`, so upgrade this package and `@mmstack/mesh` together.
 
 `origin` and `writer` are separate on purpose. Two tabs of one signed-in user share a `writer`

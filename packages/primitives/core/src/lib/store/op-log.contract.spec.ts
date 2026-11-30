@@ -48,7 +48,7 @@ describe('applyOps: path segments are strings or non-negative integers', () => {
   });
 
   it('applies the valid ops of a batch around an invalid one', () => {
-    const out = applyOps({ a: 1 } as Record<string, unknown>, [
+    const out = applyOps({ a: 1, list: ['y'] } as Record<string, unknown>, [
       op(['b'], 2),
       op([['__proto__']], { polluted: true }),
       op(['list', 0], 'x'),
@@ -65,13 +65,10 @@ describe('applyOps: path segments are strings or non-negative integers', () => {
 });
 
 describe('applyOps and invertBatch contracts', () => {
-  it('vivifies a missing array for a deep write at a nonzero index without filling earlier slots', () => {
-    const out = applyOps({} as Record<string, unknown>, [op(['a', 1], 'x')]);
-    const a = out['a'] as unknown[];
-    expect(Array.isArray(a)).toBe(true);
-    expect(a.length).toBe(2);
-    expect(0 in a).toBe(false);
-    expect(a[1]).toBe('x');
+  it('never vivifies an array: a write through a missing index is ignored whole', () => {
+    const root = {} as Record<string, unknown>;
+    expect(applyOps(root, [op(['a', 1], 'x')])).toBe(root);
+    expect(applyOps(root, [op(['a', 0], 'x')])).toBe(root);
   });
 
   it('skips a clear when inverting, so undoing [clear p, set p] restores p', () => {

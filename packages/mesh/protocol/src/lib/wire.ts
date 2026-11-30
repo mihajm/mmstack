@@ -44,9 +44,11 @@ export type SyncOp = StoreOp & {
  * that the answering welcome echoes, a hello names the generation its sender holds, and a later hello of one
  * origin displaces its earlier connection with a `reject`. Every welcome carries the room's lineage, the
  * generation's index and replay base and whether the room is empty, and an envelope may be marked as the
- * seed that creates the room.
+ * seed that creates the room. Version 7 changes client materialization: a per-index write never
+ * changes an array's length, and a `delete` whose last segment is an array index is malformed
+ * (`'index-delete'`).
  */
-export const MESH_PROTO_VERSION = 6;
+export const MESH_PROTO_VERSION = 7;
 
 export type OpEnvelope = {
   readonly proto: number;

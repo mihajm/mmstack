@@ -1122,7 +1122,7 @@ describe('meshSession over a journal: the welcome it handles', () => {
       t: 'env',
       room: 'r',
       env: {
-        proto: 6,
+        proto: 7,
         instance: 'g1',
         origin: 'peer',
         writer: 'p',

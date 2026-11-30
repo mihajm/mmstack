@@ -139,19 +139,16 @@ describe('register materialization — an abstaining register falls back to its 
 });
 
 describe('register materialization — vivify and reads', () => {
-  it('a joiner deriving from registers alone vivifies a numeric segment as an array, like the incremental apply', () => {
+  it('a joiner deriving from registers alone treats a numeric segment like the incremental apply: neither vivifies an array', () => {
     const conv = createConvergingApply();
     const root = applyOps(
       {},
       conv.ingest(env([set(['list', 0, 'name'], 'n')], 'o', 1)),
     );
-    expect(Array.isArray((root as { list: unknown }).list)).toBe(true);
+    expect((root as { list?: unknown }).list).toBeUndefined();
     const joiner = createConvergingApply();
     joiner.load(conv.checkpoint());
     expect(joiner.materialize()).toStrictEqual(root);
-    expect(
-      Array.isArray((joiner.materialize() as { list: unknown }).list),
-    ).toBe(true);
   });
 
   it('materialize() with no root register vivifies the tree from deeper registers', () => {

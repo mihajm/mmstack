@@ -235,7 +235,16 @@ const isSafeSegment = (seg: unknown): boolean =>
     ? seg !== '__proto__'
     : Number.isInteger(seg) && (seg as number) >= 0;
 
-/** Immutably applies one op along its path, vivifying missing containers `'auto'`-style. */
+const IGNORED: unique symbol = Symbol('ignored');
+
+/** A canonical array index as a property key (`'length'` and `'01'` are not). */
+const INDEX_KEY = /^(?:0|[1-9]\d*)$/;
+
+/**
+ * Immutably applies one op along its path, vivifying missing records `'auto'`-style. An index
+ * write never changes an array's length: an op that would write an index the array does not
+ * hold, delete in an array, or create an array returns {@link IGNORED} and changes nothing.
+ */
 function applyAt(
   container: unknown,
   path: readonly Key[],
@@ -243,30 +252,33 @@ function applyAt(
   op: Exclude<StoreOp, { kind: 'clear' }>,
 ): unknown {
   const seg = path[idx];
-  const base: Record<Key, unknown> | unknown[] = isPlainArray(container)
-    ? container.slice()
-    : isRecord(container)
-      ? { ...container }
-      : typeof seg === 'number'
-        ? []
-        : {};
+  const last = idx === path.length - 1;
+  let base: Record<Key, unknown> | unknown[];
+  if (isPlainArray(container)) {
+    const key = String(seg);
+    if (
+      (last && op.kind === 'delete') ||
+      !INDEX_KEY.test(key) ||
+      !Object.hasOwn(container, key)
+    )
+      return IGNORED;
+    base = container.slice();
+  } else if (isRecord(container)) {
+    base = { ...container };
+  } else {
+    if (typeof seg === 'number') return IGNORED;
+    base = {};
+  }
 
-  if (idx === path.length - 1) {
-    if (op.kind === 'delete') {
-      // arrays never receive deletes (length changes travel as whole-array sets)
-      delete (base as Record<Key, unknown>)[seg];
-    } else {
-      (base as Record<Key, unknown>)[seg] = op.next;
-    }
+  if (last) {
+    if (op.kind === 'delete') delete (base as Record<Key, unknown>)[seg];
+    else (base as Record<Key, unknown>)[seg] = op.next;
     return base;
   }
 
-  (base as Record<Key, unknown>)[seg] = applyAt(
-    (base as Record<Key, unknown>)[seg],
-    path,
-    idx + 1,
-    op,
-  );
+  const child = applyAt((base as Record<Key, unknown>)[seg], path, idx + 1, op);
+  if (child === IGNORED) return IGNORED;
+  (base as Record<Key, unknown>)[seg] = child;
   return base;
 }
 
@@ -276,7 +288,9 @@ function applyAt(
  * same transform {@link OpLog.apply} runs, extracted so a replica can fold a received batch into
  * a value WITHOUT owning a diffing {@link opLog} — e.g. the worker-graph read-replica seam.
  * Accepts a batch or a bare op list. An op whose path holds a segment that is not a string or a
- * non-negative integer, or holds `'__proto__'`, is ignored.
+ * non-negative integer, or holds `'__proto__'`, is ignored. An op never changes an array's length:
+ * one that would write an index the array does not hold, delete in an array, or create an array
+ * through a numeric segment is ignored whole.
  */
 export function applyOps<T>(root: T, ops: OpBatch | readonly StoreOp[]): T {
   const list = Array.isArray(ops) ? ops : (ops as OpBatch).ops;
@@ -288,7 +302,8 @@ export function applyOps<T>(root: T, ops: OpBatch | readonly StoreOp[]): T {
       continue; // a root delete is meaningless — ignore (mirrors OpLog.apply)
     }
     if (!op.path.every(isSafeSegment)) continue; // never coerced into a key: the op is dropped whole
-    next = applyAt(next, op.path, 0, op);
+    const applied = applyAt(next, op.path, 0, op);
+    if (applied !== IGNORED) next = applied;
   }
   return next as T;
 }

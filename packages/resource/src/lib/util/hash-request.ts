@@ -210,6 +210,24 @@ function hashBody(body: unknown): string {
 }
 
 /**
+ * True for a body {@link hashRequest} tells apart by size and type only, never by content:
+ * `Blob`/`File`, `ArrayBuffer`, typed arrays, and a `FormData` holding any of them. Two such
+ * bodies can share a key, so a response must not be shared on it.
+ */
+export function hasOpaqueBody(body: unknown): boolean {
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true;
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    let opaque = false;
+    body.forEach((value) => {
+      if (typeof value !== 'string') opaque = true;
+    });
+    return opaque;
+  }
+  return false;
+}
+
+/**
  * Builds a stable cache/dedupe key from an HTTP request shape (accepts both
  * `HttpRequest` and `HttpResourceRequest`).
  *

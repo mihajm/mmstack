@@ -40,7 +40,7 @@ describe('dedupe-interceptor', () => {
       expect(callCount).toBe(2);
     });
 
-    it.each(['GET', 'DELETE', 'HEAD', 'OPTIONS'])(
+    it.each(['GET', 'DELETE', 'HEAD', 'OPTIONS', 'QUERY'])(
       'dedupes overlapping %s requests by default',
       (method) => {
         let callCount = 0;
@@ -55,6 +55,55 @@ describe('dedupe-interceptor', () => {
         expect(callCount).toBe(1);
       },
     );
+
+    it('keys QUERY requests by body: same body dedupes, a different body does not', () => {
+      let callCount = 0;
+      const interceptor = createDedupeRequestsInterceptor();
+      const mockNext: HttpHandlerFn = () => {
+        callCount++;
+        return new Subject<HttpEvent<unknown>>();
+      };
+      const query = (body: unknown) =>
+        new HttpRequest('QUERY' as 'POST', '/api/search', body);
+      interceptor(query({ q: 'a' }), mockNext).subscribe();
+      interceptor(query({ q: 'a' }), mockNext).subscribe();
+      expect(callCount).toBe(1);
+      interceptor(query({ q: 'b' }), mockNext).subscribe();
+      expect(callCount).toBe(2);
+    });
+
+    it('does not dedupe requests with a binary body under the default key: same size, different content', () => {
+      let callCount = 0;
+      const interceptor = createDedupeRequestsInterceptor();
+      const mockNext: HttpHandlerFn = () => {
+        callCount++;
+        return new Subject<HttpEvent<unknown>>();
+      };
+      const query = (body: unknown) =>
+        new HttpRequest('QUERY' as 'POST', '/api/search', body);
+      interceptor(query(new Uint8Array([1, 2])), mockNext).subscribe();
+      interceptor(query(new Uint8Array([3, 4])), mockNext).subscribe();
+      interceptor(query(new Blob(['ab'])), mockNext).subscribe();
+      interceptor(query(new Blob(['cd'])), mockNext).subscribe();
+      expect(callCount).toBe(4);
+    });
+
+    it('a custom key function decides for binary bodies itself', () => {
+      let callCount = 0;
+      const interceptor = createDedupeRequestsInterceptor(
+        ['QUERY'],
+        (req) => req.url,
+      );
+      const mockNext: HttpHandlerFn = () => {
+        callCount++;
+        return new Subject<HttpEvent<unknown>>();
+      };
+      const query = (body: unknown) =>
+        new HttpRequest('QUERY' as 'POST', '/api/search', body);
+      interceptor(query(new Uint8Array([1, 2])), mockNext).subscribe();
+      interceptor(query(new Uint8Array([3, 4])), mockNext).subscribe();
+      expect(callCount).toBe(1);
+    });
 
     it('should dedupe identical GET requests that are in-flight', () => {
       let callCount = 0;

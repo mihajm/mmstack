@@ -215,7 +215,7 @@ export type MutationResourceOptions<
    * Each string is a URL prefix matched against the request URL of every cached
    * entry, regardless of HTTP method: `'/api/posts'` invalidates `/api/posts` with
    * any query params, plus subpaths like `/api/posts/123` — and all `varyHeaders`
-   * variants of each — across GET/HEAD/OPTIONS/POST or whatever methods you cache.
+   * variants of each — across GET/HEAD/OPTIONS/QUERY/POST or whatever methods you cache.
    * Note that plain prefix matching also catches sibling paths sharing the prefix
    * (`/api/posts-archive`); pass `'/api/posts/'` or the exact URL to narrow.
    *

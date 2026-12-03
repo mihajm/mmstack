@@ -9,7 +9,7 @@ import {
   type HttpRequest,
 } from '@angular/common/http';
 import { type Observable } from 'rxjs';
-import { hashRequest } from './hash-request';
+import { hashRequest, hasOpaqueBody } from './hash-request';
 import { sharePending } from './share-pending';
 
 const NO_DEDUPE = new HttpContextToken<boolean>(() => false);
@@ -47,10 +47,11 @@ export function noDedupe(ctx: HttpContext = new HttpContext()) {
  * setup; where they overlap, this one degrades to a no-op passthrough.
  *
  * @param allowed - An array of HTTP methods for which deduplication should be enabled.
- *                  Defaults to `['GET', 'DELETE', 'HEAD', 'OPTIONS']`.
+ *                  Defaults to `['GET', 'DELETE', 'HEAD', 'OPTIONS', 'QUERY']`.
  * @param keyFn - Optional function to compute the dedupe key from a request.
  *                Defaults to `hashRequest`, which includes method, URL,
- *                response type, params, and body.
+ *                response type, params, and body. With the default, a request whose
+ *                body is binary is never deduped: the key covers its size, not its content.
  *
  * @returns An `HttpInterceptorFn` that implements the request deduplication logic.
  *
@@ -75,7 +76,7 @@ export function noDedupe(ctx: HttpContext = new HttpContext()) {
  * };
  */
 export function createDedupeRequestsInterceptor(
-  allowed = ['GET', 'DELETE', 'HEAD', 'OPTIONS'],
+  allowed = ['GET', 'DELETE', 'HEAD', 'OPTIONS', 'QUERY'],
   keyFn: (req: HttpRequest<unknown>) => string = hashRequest,
 ): HttpInterceptorFn {
   const inFlight = new Map<string, Observable<HttpEvent<unknown>>>();
@@ -88,6 +89,7 @@ export function createDedupeRequestsInterceptor(
   ): Observable<HttpEvent<unknown>> => {
     if (!DEDUPE_METHODS.has(req.method) || req.context.get(NO_DEDUPE))
       return next(req);
+    if (keyFn === hashRequest && hasOpaqueBody(req.body)) return next(req);
 
     return sharePending(inFlight, keyFn(req), () => next(req));
   };

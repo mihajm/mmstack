@@ -62,6 +62,11 @@ const FORWARDED_INPUTS = [
 // RouterLink inputs Link owns and writes itself in ngOnChanges (inline ?query#fragment parsing).
 const OWNED_INPUTS = ['routerLink', 'queryParams', 'fragment'] as const;
 
+// RouterLink inputs newer than the lowest Angular this package supports. Forwarding one makes
+// every mmLink throw NG0311 in dev mode on a version without it, so each waits here until the
+// peer range starts at the version named.
+const HELD_INPUTS = ['scroll' /* 22.3 */] as const;
+
 /** Reads the public input names off a compiled directive/component definition. */
 function readDirectiveInputs(type: unknown): string[] {
   const def = (type as { ɵdir?: { inputs?: Record<string, unknown> } }).ɵdir;
@@ -83,7 +88,11 @@ describe('mmLink ↔ RouterLink parity', () => {
   });
 
   it('forwards EVERY RouterLink input (catches Angular additions)', () => {
-    const forwarded = new Set<string>([...FORWARDED_INPUTS, ...OWNED_INPUTS]);
+    const forwarded = new Set<string>([
+      ...FORWARDED_INPUTS,
+      ...OWNED_INPUTS,
+      ...HELD_INPUTS,
+    ]);
     const notForwarded = routerLinkInputs.filter((i) => !forwarded.has(i));
 
     expect(

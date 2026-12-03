@@ -13,6 +13,7 @@ type Expect<T extends true> = T;
 // Snapshot of every RouterOutletContract member; a change breaks the equality below.
 type KnownContractKeys =
   | 'isActivated'
+  | 'isErrorComponentActive'
   | 'component'
   | 'activatedRouteData'
   | 'activatedRoute'

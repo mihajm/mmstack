@@ -194,8 +194,13 @@ export class Substitute {
       if (call.cancelled && !(v as unknown as Cancels).isCancelling)
         throw new Cancelled(moduleId);
       const module = spec.testModule;
-      if (module === undefined)
-        throw new Error(`the full run of ${moduleId} reported no module`);
+      if (module === undefined) {
+        // vitest from 5.1.2 reports a global setup that throws as an unhandled error, not by throwing.
+        const [cause] = r.unhandledErrors;
+        throw cause instanceof Error
+          ? cause
+          : new Error(`the full run of ${moduleId} reported no module`);
+      }
       return {
         module,
         unhandled: [...r.unhandledErrors],

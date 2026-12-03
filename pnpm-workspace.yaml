@@ -17,6 +17,15 @@ minimumReleaseAgeExclude:
   - '@schematics/angular@22.0.3'
   - '@types/node@26.0.0'
   - '@formatjs/icu-messageformat-parser@3.5.12'
+  - '@angular/common@22.3.2'
+  - '@angular/compiler@22.3.2'
+  - '@angular/compiler-cli@22.3.2'
+  - '@angular/core@22.3.2'
+  - '@angular/forms@22.3.2'
+  - '@angular/language-service@22.3.2'
+  - '@angular/platform-browser@22.3.2'
+  - '@angular/platform-server@22.3.2'
+  - '@angular/router@22.3.2'
 # no dependency may link agent skills into the workspace
 skills:
   dirs: []

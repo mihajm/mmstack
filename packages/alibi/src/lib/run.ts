@@ -1350,6 +1350,8 @@ export class ProjectState {
    */
   unpredicted(key: string, t: Tree): string[] | undefined {
     const path = plainKey(key);
+    // A CSS module's key is the hash of what the pipeline made of it, which covers every file it takes from.
+    if (!key.startsWith(READ) && this.made.get(path) !== undefined) return [];
     const env = this.project.vite.environments[environmentOf(this.project)];
     const mod = env?.moduleGraph.getModuleById(join(this.root, path));
     if (mod === undefined || mod.transformResult == null) return undefined;

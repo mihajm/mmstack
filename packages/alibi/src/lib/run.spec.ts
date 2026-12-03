@@ -1089,7 +1089,7 @@ describe('where the full run is measured', { timeout: 120_000 }, () => {
     expect(fullView(tool)).toEqual(fullView(plain));
     expect(tool.code).toBe(1);
     expect(tool.tests).toEqual({
-      'g.spec.ts (file)': { status: 'passed', messages: [] },
+      'g.spec.ts (file)': { status: 'failed', messages: [] },
     });
     expect(tool.ran).toEqual(['g writes']);
     expect(Session.of(tool.vitest).replaced).toEqual([]);

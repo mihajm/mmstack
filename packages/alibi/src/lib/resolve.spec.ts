@@ -375,6 +375,9 @@ describe('kept answers', () => {
 });
 
 const MODULES = resolve(import.meta.dirname, '../../../../node_modules');
+const VITEST = JSON.parse(
+  readFileSync(join(MODULES, 'vitest/package.json'), 'utf8'),
+).version as string;
 
 const KINDS: Record<string, string> = {
   'src/a.ts': `export const a = 'a';\n`,
@@ -702,9 +705,9 @@ describe('against the run (a project in scratch, vitest in-process)', () => {
       'src/m.spec.ts > pnoname': 'package pnoname@3.0.0',
       'src/m.spec.ts > pnotype': 'package pnotype@2.0.0 inlined',
       'src/m.spec.ts > virtual:thing': 'package virtual inlined',
-      'src/m.spec.ts > vitest': 'package vitest@5.1.0',
+      'src/m.spec.ts > vitest': `package vitest@${VITEST}`,
       'src/miss.spec.ts > ./nope': 'missing',
-      'src/miss.spec.ts > vitest': 'package vitest@5.1.0',
+      'src/miss.spec.ts > vitest': `package vitest@${VITEST}`,
     });
     expect(run.before.reached).toEqual([
       '../shared/out.ts',

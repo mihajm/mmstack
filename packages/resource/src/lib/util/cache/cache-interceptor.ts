@@ -10,7 +10,7 @@ import {
 } from '@angular/common/http';
 import { inject, PLATFORM_ID } from '@angular/core';
 import { catchError, map, type Observable, of, throwError } from 'rxjs';
-import { hashRequest } from '../hash-request';
+import { hashRequest, hasOpaqueBody } from '../hash-request';
 import { sharePending } from '../share-pending';
 import { injectQueryCache } from './cache';
 
@@ -185,8 +185,11 @@ function resolveTimings(
  * the same missing/stale entry share ONE network request. Non-cached requests are not
  * touched — pair with `createDedupeRequestsInterceptor` to coalesce those as well.
  *
+ * A request whose body is binary (`Blob`/`File`, `ArrayBuffer`, a typed array, or a `FormData`
+ * holding one) is never cached: its key covers the body's size and type, not its content.
+ *
  * @param allowedMethods - An array of HTTP methods for which caching should be enabled.
- *                        Defaults to `['GET', 'HEAD', 'OPTIONS']`.
+ *                        Defaults to `['GET', 'HEAD', 'OPTIONS', 'QUERY']`.
  *
  * @returns An `HttpInterceptorFn` that implements the caching logic.
  *
@@ -204,7 +207,7 @@ function resolveTimings(
  * };
  */
 export function createCacheInterceptor(
-  allowedMethods = ['GET', 'HEAD', 'OPTIONS'],
+  allowedMethods = ['GET', 'HEAD', 'OPTIONS', 'QUERY'],
 ): HttpInterceptorFn {
   const CACHE_METHODS = new Set<string>(allowedMethods);
 
@@ -222,6 +225,7 @@ export function createCacheInterceptor(
     const opt = getCacheContext(req.context);
 
     if (!opt.cache) return next(req);
+    if (hasOpaqueBody(req.body)) return next(req);
 
     const key = opt.key ?? hashRequest(req);
     const entry = cache.getUntracked(key);

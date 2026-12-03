@@ -533,7 +533,7 @@ export class Cache<T> {
    * regardless of HTTP method. This is the engine behind `mutationResource`'s
    * `invalidates` option: `'/api/posts'` clears `/api/posts` with any query
    * params, subpaths like `/api/posts/123`, and all `varyHeaders` variants —
-   * across GET/HEAD/OPTIONS/POST or any other cached method. Returns the number
+   * across GET/HEAD/OPTIONS/QUERY/POST or any other cached method. Returns the number
    * of entries removed.
    *
    * Unlike {@link invalidatePrefix} (which matches the raw key from its start),

@@ -19,6 +19,7 @@ import { TestBed } from '@angular/core/testing';
 import { firstValueFrom, lastValueFrom, of, throwError, toArray } from 'rxjs';
 import { type Cache, injectQueryCache, provideQueryCache } from './cache';
 import { createCacheInterceptor, setCacheContext } from './cache-interceptor';
+import { hashRequest } from '../hash-request';
 
 type Stub = {
   status?: number;
@@ -163,10 +164,69 @@ describe('createCacheInterceptor contract: persistence flag', () => {
 });
 
 describe('createCacheInterceptor contract: requests', () => {
-  it.each(['HEAD', 'OPTIONS'])('caches %s by default', async (method) => {
-    await get({}, { key: 'k', staleTime: 60_000 }, method);
-    await get({}, { key: 'k', staleTime: 60_000 }, method);
+  it.each(['HEAD', 'OPTIONS', 'QUERY'])(
+    'caches %s by default',
+    async (method) => {
+      await get({}, { key: 'k', staleTime: 60_000 }, method);
+      await get({}, { key: 'k', staleTime: 60_000 }, method);
+      expect(seen.length).toBe(1);
+    },
+  );
+
+  it('keys QUERY by body: the same body is served from cache, another body goes to the network', async () => {
+    const query = (body: unknown) =>
+      firstValueFrom(
+        client.request('QUERY', 'https://x/search', {
+          body,
+          observe: 'response',
+          context: ctx(
+            {},
+            {
+              key: hashRequest({
+                method: 'QUERY',
+                url: 'https://x/search',
+                body,
+              }),
+              staleTime: 60_000,
+            },
+          ),
+        }),
+      );
+    await query({ q: 'a' });
+    await query({ q: 'a' });
     expect(seen.length).toBe(1);
+    await query({ q: 'b' });
+    expect(seen.length).toBe(2);
+    await query('select 1');
+    await query('select 2');
+    expect(seen.length).toBe(4);
+  });
+
+  it.each([
+    ['a typed array', () => new Uint8Array([1, 2])],
+    ['an ArrayBuffer', () => new ArrayBuffer(2)],
+    ['a Blob', () => new Blob(['ab'])],
+    [
+      'a FormData holding a Blob',
+      () => {
+        const form = new FormData();
+        form.set('file', new Blob(['ab']));
+        return form;
+      },
+    ],
+  ])('never caches a request whose body is %s', async (_name, body) => {
+    const query = () =>
+      firstValueFrom(
+        client.request('QUERY', 'https://x/search', {
+          body: body(),
+          observe: 'response',
+          context: ctx({}, { key: 'k', staleTime: 60_000 }),
+        }),
+      );
+    await query();
+    await query();
+    expect(seen.length).toBe(2);
+    expect(cache.getUntracked('k')).toBeNull();
   });
 
   it('does not cache POST by default', async () => {

@@ -19,6 +19,9 @@
     "directory": "packages/form/core"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/form/core",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
     "@mmstack/primitives": "^22.13.0"
   },

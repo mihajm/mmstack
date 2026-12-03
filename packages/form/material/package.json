@@ -15,6 +15,9 @@
     "directory": "packages/form/material"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/form/material",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
     "@mmstack/form-adapters": "^22.1.0",
     "@mmstack/form-core": "^22.1.0",

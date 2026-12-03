@@ -16,6 +16,9 @@
     "directory": "packages/di"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/di",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23"
   },

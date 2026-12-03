@@ -15,6 +15,10 @@
     "url": "git+https://github.com/mihajm/mmstack.git",
     "directory": "packages/dnd"
   },
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugins": "./plugins/src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23",
     "@atlaskit/pragmatic-drag-and-drop": "^4.0.0",

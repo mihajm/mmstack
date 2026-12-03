@@ -7,10 +7,15 @@
   "tags": [],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "options": {
-        "project": "packages/form/adapters/ng-package.json"
+        "outputPath": "dist/packages/form/adapters",
+        "allowedNonPeerDependencies": [
+          "@mmstack/form-core",
+          "@mmstack/form-validation",
+          "@mmstack/primitives"
+        ]
       },
       "configurations": {
         "production": {

@@ -16,6 +16,9 @@
     "directory": "packages/telemetry/sentry"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/telemetry/sentry",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23",
     "@mmstack/telemetry-core": ">=22.3 <23"

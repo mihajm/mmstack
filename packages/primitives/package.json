@@ -15,6 +15,12 @@
     "directory": "packages/primitives"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/primitives",
+  "exports": {
+    ".": "./src/index.ts",
+    "./algebra": "./algebra/src/index.ts",
+    "./core": "./core/src/index.ts",
+    "./testing": "./testing/src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23"
   },

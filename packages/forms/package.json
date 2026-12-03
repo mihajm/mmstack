@@ -12,6 +12,9 @@
     "directory": "packages/forms"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/forms",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23",
     "@angular/forms": ">=22 <23"

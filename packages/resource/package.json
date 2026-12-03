@@ -17,6 +17,9 @@
     "directory": "packages/resource"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/resource",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/common": ">=22 <23",
     "@angular/core": ">=22 <23",

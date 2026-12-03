@@ -7,10 +7,10 @@
   "tags": [],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "options": {
-        "project": "packages/di/ng-package.json",
+        "outputPath": "dist/packages/di",
         "tsConfig": "packages/di/tsconfig.lib.json"
       },
       "configurations": {

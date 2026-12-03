@@ -15,6 +15,9 @@
     "directory": "packages/form/adapters"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/form/adapters",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
     "@mmstack/form-core": "^22.1.0",
     "@mmstack/form-validation": "^22.1.0",

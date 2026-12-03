@@ -18,6 +18,9 @@
     "directory": "packages/telemetry/otel"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/telemetry/otel",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23",
     "@mmstack/telemetry-core": ">=22.5 <23",

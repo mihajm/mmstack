@@ -7,10 +7,24 @@
   "tags": [],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "options": {
-        "project": "packages/form/material/ng-package.json"
+        "outputPath": "dist/packages/form/material",
+        "assets": [
+          {
+            "input": "packages/form/material/src/lib/styles",
+            "glob": "globals.css",
+            "output": "styles"
+          }
+        ],
+        "allowedNonPeerDependencies": [
+          "@mmstack/form-adapters",
+          "@mmstack/form-core",
+          "@mmstack/form-validation",
+          "@mmstack/resource",
+          "@mmstack/primitives"
+        ]
       },
       "configurations": {
         "production": {

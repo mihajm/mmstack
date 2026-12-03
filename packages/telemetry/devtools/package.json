@@ -15,6 +15,9 @@
     "directory": "packages/telemetry/devtools"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/telemetry/devtools",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23",
     "@mmstack/telemetry-core": ">=22.5 <23"

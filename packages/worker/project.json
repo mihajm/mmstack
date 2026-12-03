@@ -7,10 +7,10 @@
   "tags": ["scope:worker"],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "options": {
-        "project": "packages/worker/ng-package.json"
+        "outputPath": "dist/packages/worker"
       },
       "configurations": {
         "production": {
@@ -37,8 +37,12 @@
         "runnerConfig": "packages/worker/vitest-browser.config.mts"
       },
       "configurations": {
-        "webkit": { "browsers": ["webkitHeadless"] },
-        "firefox": { "browsers": ["firefoxHeadless"] }
+        "webkit": {
+          "browsers": ["webkitHeadless"]
+        },
+        "firefox": {
+          "browsers": ["firefoxHeadless"]
+        }
       }
     },
     "mutate": {

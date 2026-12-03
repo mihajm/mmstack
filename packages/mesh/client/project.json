@@ -7,10 +7,10 @@
   "tags": ["scope:mesh"],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "options": {
-        "project": "packages/mesh/client/ng-package.json"
+        "outputPath": "dist/packages/mesh/client"
       },
       "configurations": {
         "production": {
@@ -48,8 +48,12 @@
         "runnerConfig": "packages/mesh/client/vitest-browser.config.mts"
       },
       "configurations": {
-        "webkit": { "browsers": ["webkitHeadless"] },
-        "firefox": { "browsers": ["firefoxHeadless"] }
+        "webkit": {
+          "browsers": ["webkitHeadless"]
+        },
+        "firefox": {
+          "browsers": ["firefoxHeadless"]
+        }
       }
     },
     "mutate": {

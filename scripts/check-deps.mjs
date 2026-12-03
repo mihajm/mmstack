@@ -24,16 +24,15 @@ const files = walk(join(root, 'packages'));
 const manifests = files.filter((p) => p.endsWith(`${sep}package.json`));
 const packageRoots = manifests.map(dirname);
 
-/** Entry files: one per ng-package.json (primary + secondary), else the tsdown `entry` list. */
-function entryPoints(pkgRoot, owns) {
-  const ngPackages = files.filter(
-    (p) => p.endsWith(`${sep}ng-package.json`) && owns(p),
+/** Entry files: the TypeScript files the manifest's `exports` names (primary + secondary), else the tsdown `entry` list. */
+function entryPoints(pkgRoot) {
+  const { exports } = JSON.parse(
+    readFileSync(join(pkgRoot, 'package.json'), 'utf8'),
   );
-  if (ngPackages.length)
-    return ngPackages.map((p) => {
-      const lib = JSON.parse(readFileSync(p, 'utf8')).lib ?? {};
-      return join(dirname(p), lib.entryFile ?? 'src/public-api.ts');
-    });
+  const sources = Object.values(
+    typeof exports === 'object' && exports !== null ? exports : {},
+  ).filter((v) => typeof v === 'string' && /(?<!\.d)\.m?ts$/.test(v));
+  if (sources.length) return sources.map((v) => join(pkgRoot, v));
   const tsdown = join(pkgRoot, 'tsdown.config.ts');
   if (existsSync(tsdown)) {
     const entry = readFileSync(tsdown, 'utf8').match(/entry:\s*\[([^\]]*)\]/);
@@ -83,7 +82,7 @@ for (const manifestPath of manifests) {
 
   const used = new Map();
   const seen = new Set();
-  const queue = entryPoints(pkgRoot, owns);
+  const queue = entryPoints(pkgRoot);
   for (const entry of queue)
     if (!existsSync(entry))
       fail(name, `entry point ${relative(root, entry)} does not exist`);

@@ -17,6 +17,9 @@
     "directory": "packages/telemetry/posthog"
   },
   "homepage": "https://github.com/mihajm/mmstack/blob/master/packages/telemetry/posthog",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "peerDependencies": {
     "@angular/core": ">=22 <23",
     "@mmstack/telemetry-core": ">=22.5 <23"

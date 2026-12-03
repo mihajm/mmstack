@@ -14,11 +14,11 @@
   "tags": [],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "defaultConfiguration": "production",
       "options": {
-        "project": "packages/forms/ng-package.json",
+        "outputPath": "dist/packages/forms",
         "tsConfig": "packages/forms/tsconfig.lib.json"
       },
       "configurations": {

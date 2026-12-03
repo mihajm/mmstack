@@ -14,10 +14,10 @@
   "tags": [],
   "targets": {
     "build": {
-      "executor": "@nx/angular:package",
-      "outputs": ["{workspaceRoot}/dist/{projectRoot}"],
+      "executor": "@angular/build:library",
+      "outputs": ["{options.outputPath}"],
       "options": {
-        "project": "packages/dnd/ng-package.json"
+        "outputPath": "dist/packages/dnd"
       },
       "configurations": {
         "production": {
@@ -43,8 +43,12 @@
         "browsers": ["chromiumHeadless"]
       },
       "configurations": {
-        "webkit": { "browsers": ["webkitHeadless"] },
-        "firefox": { "browsers": ["firefoxHeadless"] }
+        "webkit": {
+          "browsers": ["webkitHeadless"]
+        },
+        "firefox": {
+          "browsers": ["firefoxHeadless"]
+        }
       }
     },
     "mutate": {

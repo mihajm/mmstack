@@ -26,6 +26,13 @@ minimumReleaseAgeExclude:
   - '@angular/platform-browser@22.3.2'
   - '@angular/platform-server@22.3.2'
   - '@angular/router@22.3.2'
+  - '@nx/oxlint@24.1.0'
+  - '@nx/eslint-plugin@24.1.0'
+# @angular/build 22.3.0's wasm parser binding pins an emnapi alpha that its own wasm runtime
+# (1.2.7) no longer accepts as a peer. Remove when @angular/build ships a binding that agrees.
+overrides:
+  '@oxc-parser/binding-wasm32-wasi>@emnapi/core': 2.0.0-beta.3
+  '@oxc-parser/binding-wasm32-wasi>@emnapi/runtime': 2.0.0-beta.3
 # no dependency may link agent skills into the workspace
 skills:
   dirs: []

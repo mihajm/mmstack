@@ -128,7 +128,9 @@ const asError = (e: unknown): Error =>
  *    an iframe's, cannot be found, so a retry of it always rebuilds. Init hooks (`ngOnInit` and
  *    friends) that already ran, or started and threw, are not run again. A block (`@if`, `@for`,
  *    `@switch`) whose new branch threw while being built has already taken its new condition,
- *    so after a retry that branch stays empty until the condition changes again.
+ *    so after a retry that branch stays empty until the condition changes again. A `@defer`
+ *    block whose loaded content threw while being built stays empty after a retry too, and a
+ *    rebuild renders it.
  *  - **Rebuild**: `retry({ rebuild: true })` destroys the faulted content view and builds it anew
  *    from the template, as `@boundary` does, so the state and the instances are new. Use the
  *    default retry for transient faults (a failed load, a value fixed since). Use a rebuild when
@@ -144,10 +146,11 @@ const asError = (e: unknown): Error =>
  *    fallback that throws is caught by the next boundary out.
  *
  * Not caught: errors in event listeners, root effects, `afterRender` callbacks, promises and
- * `@defer` loads. A view effect that threw does not run again on retry until one of its
+ * failed `@defer` loads. A view effect that threw does not run again on retry until one of its
  * dependencies changes. On Angular before 22.2.4, a view effect that runs while its view is only
  * traversed (not refreshed) throws past this boundary, to the nearest ancestor boundary whose
- * view is refreshing in that pass.
+ * view is refreshing in that pass. On Angular before 22.3.2, a throw while a `@defer` block
+ * builds its loaded content is not caught either.
  *
  * Inside `*mmTransition`, put the boundary in the branch template: a faulting incoming branch shows
  * its fallback and still commits.

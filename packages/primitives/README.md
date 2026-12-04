@@ -531,7 +531,7 @@ providers: [provideTransitionScope({ precedence: 'error-first' })];
 
 `$reset()` re-renders at once, before the reload lands, and a reloading resource still holds the value that threw. Guard the block on `orders.isLoading()` (or render only once it is not loading), or the re-render throws on the stale data again.
 
-`@boundary` does not catch everything. Errors in event listeners, root effects, `afterRender` callbacks, promises and `@defer` loads go to the `ErrorHandler`, as does a view effect that runs while its view is only traversed. Projected content belongs to the template that declares it, so a `@boundary` around `<ng-content>` does not cover it.
+`@boundary` does not catch everything. Errors in event listeners, root effects, `afterRender` callbacks, promises and failed `@defer` loads go to the `ErrorHandler`, as does a view effect that runs while its view is only traversed. Before Angular 22.3.2, so does a throw while a `@defer` block builds its loaded content. Projected content belongs to the template that declares it, so a `@boundary` around `<ng-content>` does not cover it.
 
 > **Where the resource must live.** Registration resolves the scope _up_ the injector tree, and `<mm-suspense>` provides its scope to its **content children**, so a resource is captured only when it is created _inside_ the boundary (for example in a component projected between the tags). A query declared on the component that _renders_ `<mm-suspense>` sits above it and is not seen.
 
@@ -605,7 +605,7 @@ A mutation registered with `register: 'indicator'` is a member of its boundary t
 
 **Nesting.** The nearest boundary catches: an inner `@boundary` or `*mmErrored` wins, and a fallback that throws goes to the next boundary out. Inside `*mmTransition`, put the boundary in the branch template. A faulting incoming branch shows its fallback inside the branch and still commits.
 
-**Limits.** Init hooks (`ngOnInit` and friends) that already ran, or started and threw, do not run again on retry. A block (`@if`, `@for`, `@switch`) whose new branch threw while being built has already taken its new condition, so after a retry that branch stays empty until the condition changes again. Errors in event listeners, root effects, `afterRender` callbacks, promises and `@defer` loads are not caught, and a view effect that runs while its view is only traversed (not refreshed) throws past this boundary to the nearest boundary further up whose view is refreshing. Compare with Solid 2.0's `<Errored>`, whose reset re-runs the readers that threw rather than rebuilding the tree; that is the rule `retry()` follows.
+**Limits.** Init hooks (`ngOnInit` and friends) that already ran, or started and threw, do not run again on retry. A block (`@if`, `@for`, `@switch`) whose new branch threw while being built has already taken its new condition, so after a retry that branch stays empty until the condition changes again. A `@defer` block whose loaded content threw while being built stays empty after a retry too, and a rebuild renders it; before Angular 22.3.2 that throw is not caught at all. Errors in event listeners, root effects, `afterRender` callbacks, promises and failed `@defer` loads are not caught, and a view effect that runs while its view is only traversed (not refreshed) throws past this boundary to the nearest boundary further up whose view is refreshing. Compare with Solid 2.0's `<Errored>`, whose reset re-runs the readers that threw rather than rebuilding the tree; that is the rule `retry()` follows.
 
 ### Hold-and-swap — `*mmTransition`
 
@@ -1373,6 +1373,8 @@ For teams building dynamic expression interpreters or AST compilers that evaluat
 ```typescript
 import { strictBinary, ARRAY_METHOD_SHIMS } from '@mmstack/primitives/algebra';
 ```
+
+The logical operators pass an absorbing left side or test through unchanged: `coalesce(failed, () => fallback)` is `failed`, and `and`, `or` and `conditional` behave the same way. An `error` is a failure carried as a value, so `??` and `||` do not catch it, just as they do not catch a throw in plain JavaScript. The recovery forms are `ifError(value, fallback)` and `ifLoading(value, fallback)`; an interpreter that wants its users to supply a default on failure exposes those.
 
 Standard application development does not need this subpath.
 

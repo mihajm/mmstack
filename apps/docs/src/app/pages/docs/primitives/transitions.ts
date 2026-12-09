@@ -471,6 +471,76 @@ import { DocSection } from '../../../layout/doc-section';
         </p>
       </docs-section>
 
+      <docs-section title="Undoing one step" id="transaction-journal">
+        <p>
+          A transaction is undone as a whole. Some flows need less than that: a
+          wizard that takes back its last step, a retry that undoes one attempt
+          and keeps the rest, a multi-step action that rolls back in order.
+          <code>createTransactionJournal()</code> is an undo log for those.
+          Every write is its own entry, and you can read the entries, undo one
+          of them, or move a finished inner transaction into an outer one.
+        </p>
+        <docs-code [code]="journalEx" lang="ts" />
+        <p>
+          <code>begin(tag?)</code> opens a journaled transaction.
+          <code>set</code> and <code>update</code> write live and append an
+          entry: the value before (<code>pre</code>), the value written
+          (<code>mine</code>), a <code>seq</code> from one clock shared by every
+          transaction of the journal, and your tag.
+          <code>restore()</code> undoes every entry, newest first, and closes.
+          <code>clear()</code> keeps every write and closes.
+        </p>
+        <p>
+          <code>undo(entry)</code> tells you what it did, because the signal may
+          have moved on since the entry was written.
+          <code>'restored'</code> means it wrote <code>pre</code> back.
+          <code>'transferred'</code> means the next entry on that signal took
+          over <code>pre</code> and nothing was written.
+          <code>'kept'</code> means a later writer explains the current value,
+          so it was left alone. A user who typed into a field after your step
+          wrote it keeps what they typed.
+        </p>
+        <p>
+          For the journal to see writes made outside its transactions, create
+          the signal through <code>journal.track(sig)</code> and hand out what
+          it returns. A write through the tracked signal leaves a link in that
+          signal's chain. Any other write is invisible, and the journal learns
+          of it only by comparing the value when it undoes.
+          <code>isHeld(sig)</code> is true while a signal has an open entry and
+          <code>committedValue(sig)</code> is the value it had before the first
+          of them.
+        </p>
+        <p>
+          <code>inner.fold(outer)</code> moves the inner transaction's entries
+          into the outer one, which makes the inner one a savepoint: restore it
+          to drop one attempt, fold it to keep the attempt as part of the larger
+          unit.
+        </p>
+        <docs-code [code]="journalFoldEx" lang="ts" />
+        <p>
+          A store built on a tracked signal is one target together with its
+          members. Each member keeps its own chain, so undoing a write to one
+          member is not stopped by a write to another. A write of a whole record
+          counts as a write to each part it changes, and
+          <code>entry.undone</code> lists the answer for each part. An object a
+          write created is taken back whole, or kept whole when someone wrote
+          inside it since. A plain array is one value.
+        </p>
+        <docs-code [code]="journalStoreEx" lang="ts" />
+        <p>
+          A journaled write belongs to the journal. An enclosing
+          <code>startTransaction</code> or <code>createTransaction()</code>
+          does not record it, and a transaction that wrote the same signal
+          earlier leaves the journaled value alone when it aborts. In a store
+          that abort merges by value at each path, so there it does take back a
+          journaled write that is equal to its own. Like a transaction, the
+          journal restores values and not invariants across signals. It lives in
+          memory and ends with its transactions: the durable
+          <code>createJournal</code> is a different primitive that shares only
+          the word.
+        </p>
+      </docs-section>
+
       <docs-section title="Effects that wait" id="held-effect">
         <p>
           A held display doesn't stop effects. They see every write as it lands,
@@ -795,6 +865,42 @@ class Report {
     }
   }, 300);
 });`;
+
+  protected readonly journalEx = `const journal = createTransactionJournal();
+const count = journal.track(signal(0));
+
+const tx = journal.begin();
+tx.set(count, 1, 'first');
+tx.set(count, 2, 'second');
+
+const [, second] = tx.entries();
+tx.undo(second); // 'restored': count is 1 again
+tx.clear(); // keep what is left and close`;
+
+  protected readonly journalFoldEx = `const total = journal.track(signal(0));
+
+const order = journal.begin('order');
+order.set(total, 10);
+
+const first = journal.begin('attempt 1');
+first.set(total, 15);
+first.restore(); // the attempt failed: total is 10 again
+
+const second = journal.begin('attempt 2');
+second.set(total, 20);
+second.fold(order); // keep it as part of the order
+
+order.restore(); // the whole order goes back: total is 0`;
+
+  protected readonly journalStoreEx = `const address = toStore(
+  journal.track(signal({ city: 'Ljubljana', zip: '1000' })),
+);
+
+const tx = journal.begin();
+tx.set(address.city, 'Maribor');
+address.zip.set('2000'); // a field edit outside the transaction
+
+tx.undo(tx.entries()[0]); // 'restored': city is 'Ljubljana', zip stays '2000'`;
 
   protected readonly asyncTxEx = `readonly name = transactional(signal('Atlas'));
 readonly revision = transactional(signal(1));

@@ -909,3 +909,139 @@ describe('createTransactionJournal: a store and its members are one root', () =>
     expect(untracked(st)).toEqual({ a: 2, b: 0 });
   });
 });
+
+describe('createTransactionJournal: a journaled write under a plain transaction', () => {
+  const kinds = {
+    'a tracked signal written with tx.set': () => {
+      const journal = createTransactionJournal();
+      const target = journal.track(signal<unknown>(0));
+      return { journal, target, read: () => untracked(target), merged: false };
+    },
+    'a tracked transactional signal': () => {
+      const journal = createTransactionJournal();
+      const target = journal.track(transactional(signal<unknown>(0)));
+      return { journal, target, read: () => untracked(target), merged: false };
+    },
+    'an untracked signal': () => {
+      const journal = createTransactionJournal();
+      const target = signal<unknown>(0);
+      return { journal, target, read: () => untracked(target), merged: false };
+    },
+    'a member of a store on a tracked signal': () => {
+      const journal = createTransactionJournal();
+      const store = toStore(
+        journal.track(signal({ v: 0 as unknown, w: 0 })),
+        createStoreContext(),
+      );
+      return {
+        journal,
+        target: store.v as WritableSignal<unknown>,
+        read: () => untracked(store.v),
+        merged: true,
+      };
+    },
+  };
+
+  for (const [name, make] of Object.entries(kinds)) {
+    it(`${name}: the journal writes inside the slice that wrote first, and the abort leaves the journal’s value`, () => {
+      const { journal, target, read } = make();
+      const tx = journal.begin();
+      const plain = createTransaction();
+      plain.enter(() => {
+        plain.set(target, 5);
+        const recorded = plain.entries().length;
+        tx.set(target, 1);
+        expect(plain.entries().length).toBe(recorded);
+      });
+      plain.restore();
+      expect(read()).toBe(1);
+    });
+
+    // a store's abort merges by value at each path and knows no owner: an equal value goes back with it
+    const equalValue = (merged: boolean) => (merged ? 0 : 5);
+
+    it(`${name}: the journal writes the value the plain transaction left, and the abort ${name.includes('store') ? 'takes it back (a store merges by value)' : 'still leaves it'}`, () => {
+      const { journal, target, read, merged } = make();
+      const tx = journal.begin();
+      const plain = createTransaction();
+      plain.set(target, 5);
+      tx.set(target, 5);
+      plain.restore();
+      expect(read()).toBe(equalValue(merged));
+    });
+
+    it(`${name}: the plain transaction writes after the journal, and its abort lands the journal’s value`, () => {
+      const { journal, target, read } = make();
+      const tx = journal.begin();
+      const plain = createTransaction();
+      plain.enter(() => {
+        plain.set(target, 5);
+        tx.set(target, 1);
+        plain.set(target, 8);
+      });
+      plain.restore();
+      expect(read()).toBe(1);
+    });
+
+    it(`${name}: an undo that writes back is not recorded by the plain transaction${name.includes('store') ? '; its equal value goes back with the abort (a store merges by value)' : ' and ends its claim'}`, () => {
+      const { journal, target, read, merged } = make();
+      const tx = journal.begin();
+      const plain = createTransaction();
+      plain.set(target, 5);
+      tx.set(target, 1);
+      const recorded = plain.entries().length;
+      plain.enter(() => {
+        expect(tx.undo(tx.entries()[0])).toBe('restored');
+      });
+      expect(plain.entries().length).toBe(recorded);
+      expect(read()).toBe(5);
+      plain.restore();
+      expect(read()).toBe(equalValue(merged));
+    });
+
+    it(`${name}: a write the journal is told of is not recorded by the plain transaction and ends its claim`, () => {
+      const { journal, target, read } = make();
+      const plain = createTransaction();
+      plain.enter(() => {
+        plain.set(target, 5);
+        const recorded = plain.entries().length;
+        journal.write(target, 1);
+        expect(plain.entries().length).toBe(recorded);
+      });
+      plain.restore();
+      expect(read()).toBe(1);
+    });
+  }
+
+  it('a store member: the plain transaction’s other member still reverts beside the journal’s', () => {
+    const journal = createTransactionJournal();
+    const store = toStore(
+      journal.track(signal({ v: 0, w: 0 })),
+      createStoreContext(),
+    );
+    const tx = journal.begin();
+    const plain = createTransaction();
+    plain.enter(() => {
+      plain.set(store.w, 5);
+      tx.set(store.v, 1);
+    });
+    plain.restore();
+    expect(untracked(store)).toEqual({ v: 1, w: 0 });
+  });
+
+  it('a transaction entered inside the journal’s own write records as usual', () => {
+    const journal = createTransactionJournal();
+    const other = transactional(signal(0));
+    const inner = createTransaction();
+    const target = signal(0, {
+      equal: (a, b) => {
+        if (!inner.closed) inner.enter(() => other.set(7));
+        return a === b;
+      },
+    });
+    journal.begin().set(target, 1);
+    expect(inner.entries().length).toBe(1);
+    inner.restore();
+    expect(untracked(other)).toBe(0);
+  });
+});

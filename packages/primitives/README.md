@@ -911,7 +911,7 @@ tx.undo(tx.entries()[0]); // 'restored': city is 'Ljubljana', zip stays '2000'
 
 A write to a record in a store is a write to each part it changes, and an undo answers for each part: `entry.undone` lists them, and `undo` returns the strongest answer. An object a write created is taken back whole, or kept whole when someone wrote inside it since. A plain array is one value, so a write to `rows[2].name` is a write of `rows`. A signal that is not the root of a store is one value, whatever it holds. Visitor writes in a row leave one link. A journaled write belongs to the journal: an enclosing `createTransaction` or `startTransaction` does not record it.
 
-Undo restores values, not invariants across signals. A plain `createTransaction()` that writes a journaled signal is invisible to the journal and keeps its own undo, so give each write one owner. This is not the durable `createJournal` of the persistence section: a transaction journal lives in memory and ends with its transactions.
+Undo restores values, not invariants across signals. A plain `createTransaction()` that writes a journaled signal is invisible to the journal and keeps its own undo, so give each write one owner. A journaled write ends the claim of a plain transaction that wrote the same signal before it, so that transaction's abort leaves the journaled value; in a store the abort merges by value at each path, so there it takes back a journaled write that is equal to its own. This is not the durable `createJournal` of the persistence section: a transaction journal lives in memory and ends with its transactions.
 
 ### `holdUntilReady`
 

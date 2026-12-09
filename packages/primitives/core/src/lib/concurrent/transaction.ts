@@ -191,6 +191,18 @@ function handBack(e: Entry): void {
   else owners.delete(e.target);
 }
 
+/**
+ * @internal A writer no transaction records writes `sig` next: the entry that owns `sig` is fixed
+ * at the value it has now, and `sig` is left without an owner. Every transaction that wrote it
+ * before then yields to that write when it aborts.
+ */
+export function supersedeOwner(sig: WritableSignal<unknown>): void {
+  const cur = owners.get(sig);
+  if (!cur) return;
+  finalize(cur);
+  owners.delete(sig);
+}
+
 /** One atomic compare-and-restore. */
 function undo(e: Entry): void {
   const cur = untracked(e.target);

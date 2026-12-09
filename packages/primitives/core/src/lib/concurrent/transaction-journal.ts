@@ -1,7 +1,8 @@
 import { untracked, type WritableSignal } from '@angular/core';
 import { isMutable } from '../mutable';
+import { isStore } from '../store/internals';
 import { isRecord } from '../store/predicates';
-import { swapRecorder } from './active-transaction';
+import { recordWrite, writeOutsideTransactions } from './active-transaction';
 import {
   declareTracked,
   isWalked,
@@ -10,6 +11,7 @@ import {
   declareJournalProbe,
 } from './journal-seam';
 import { snapshot } from './snapshot';
+import { supersedeOwner } from './transaction';
 import { writeFace } from './write-face';
 
 /**
@@ -378,6 +380,21 @@ export function createTransactionJournal(
   >();
   const key = (t: WritableSignal<unknown>) => rawOf.get(t) ?? t;
   const face = (raw: WritableSignal<unknown>) => trackedOf.get(raw) ?? raw;
+  /**
+   * The journal's own write. No transaction records it, and a transaction that wrote the same
+   * signal before yields to it: `Transaction.set` would have recorded `written`, its root or the
+   * root's tracked form, and a signal that records its own writes names what it records.
+   */
+  const ownWrite = <R>(
+    written: WritableSignal<unknown>,
+    raw: WritableSignal<unknown>,
+    fn: () => R,
+  ): R =>
+    writeOutsideTransactions(supersedeOwner, () => {
+      for (const sig of new Set([written, raw, face(raw)]))
+        if (!isStore(sig)) recordWrite(sig);
+      return fn();
+    });
   let last = 0;
   let patched = 0;
   let adoptedFields = 0;
@@ -762,7 +779,7 @@ export function createTransactionJournal(
       e.lines = [];
       if (wrote) {
         try {
-          e.root.set(value);
+          ownWrite(e.root, e.root, () => e.root.set(value));
         } catch (err) {
           errors.push(err);
           // nothing was written back
@@ -817,13 +834,13 @@ export function createTransactionJournal(
               : current;
         let value: T;
         guard.writing = true;
-        // the journal's own write: no ambient transaction records it
-        const prev = swapRecorder(null);
         try {
-          value = next(current);
-          source.set(value);
+          value = ownWrite(source as WritableSignal<unknown>, raw, () => {
+            const v = next(current);
+            source.set(v);
+            return v;
+          });
         } finally {
-          swapRecorder(prev);
           guard.writing = false;
         }
         // a plain root keeps what was written, as a signal's equality may have kept the old value
@@ -1012,7 +1029,7 @@ export function createTransactionJournal(
       const address = addressOf(target as WritableSignal<unknown>);
       const raw = address.root;
       const before = roots.has(raw) ? readBefore(raw) : undefined;
-      address.source.set(value);
+      ownWrite(address.source, raw, () => address.source.set(value));
       if (roots.has(raw))
         land(raw, address.path, before, untracked(raw), { kind: 'known' });
     },

@@ -21,6 +21,28 @@ export function swapRecorder(next: Recorder | null): Recorder | null {
   return prev;
 }
 
+let announce: ((sig: WritableSignal<unknown>) => void) | null = null;
+
+/**
+ * @internal Run `fn` as a writer no transaction records. No transaction is active inside it, and
+ * each signal a transaction would have recorded for a write made here is passed to `seen` instead.
+ * A transaction entered inside `fn` records as usual.
+ */
+export function writeOutsideTransactions<R>(
+  seen: (sig: WritableSignal<unknown>) => void,
+  fn: () => R,
+): R {
+  const recorder = swapRecorder(null);
+  const outer = announce;
+  announce = seen;
+  try {
+    return fn();
+  } finally {
+    announce = outer;
+    swapRecorder(recorder);
+  }
+}
+
 const declared = new WeakMap<WritableSignal<unknown>, RecordOptions>();
 const silent = new WeakSet<object>();
 const wrapped = new WeakMap<object, WritableSignal<unknown>>();
@@ -65,8 +87,9 @@ export function isRecordedElsewhere(sig: object): boolean {
 
 /** @internal Record `sig` into the active transaction, if any, before writing it. */
 export function recordWrite(sig: WritableSignal<unknown>): void {
-  if (!active || silent.has(sig)) return;
-  active.record(sig, declared.get(sig));
+  if (silent.has(sig)) return;
+  if (active) active.record(sig, declared.get(sig));
+  else announce?.(sig);
 }
 
 /**

@@ -75,6 +75,7 @@
       "options": {
         "exclude": [
           "packages/primitives/core/src/lib/semantics/testing/**",
+          "packages/primitives/core/src/lib/concurrent/testing/**",
           "packages/primitives/testing/src/**"
         ]
       }
@@ -84,6 +85,7 @@
       "options": {
         "exclude": [
           "packages/primitives/core/src/lib/semantics/testing/**",
+          "packages/primitives/core/src/lib/concurrent/testing/**",
           "packages/primitives/testing/src/**"
         ]
       }

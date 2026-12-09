@@ -1,5 +1,11 @@
-import { inject, InjectionToken, type Signal } from '@angular/core';
-import { type SignalStore } from './types';
+import {
+  inject,
+  InjectionToken,
+  type Signal,
+  type WritableSignal,
+} from '@angular/core';
+import { type TrackHook } from '../concurrent/journal-seam';
+import { type Key, type SignalStore } from './types';
 
 export const IS_STORE = Symbol('@mmstack/primitives::store/IS_STORE');
 export const SCOPE_PARENT = Symbol('@mmstack/primitives::store/SCOPE_PARENT');
@@ -9,6 +15,16 @@ export const STORE_SHARED_GLOBALS = Symbol(
 export const STORE_SHARED_OPTIONS = Symbol(
   '@mmstack/primitives::store/STORE_SHARED_OPTIONS',
 );
+
+/** @internal Option a child store node is built with: where it sits, and its root's journal hook. */
+export const STORE_NODE = Symbol('@mmstack/primitives::store/STORE_NODE');
+
+/** @internal The value of {@link STORE_NODE}. */
+export type StoreNode = {
+  root: WritableSignal<unknown>;
+  path: readonly Key[];
+  hook: TrackHook | undefined;
+};
 
 /**
  * @internal Brand carrying a store's writability ('mutable' | 'writable' | 'readonly'), stamped

@@ -126,7 +126,7 @@ Top-level array support isn't exposed yet — use `indexArray` / `mapArray` for 
 
 **Unions are fully supported by default.** A node may flip between array ↔ record ↔ primitive ↔ `null` freely: routing (`keys`/iteration/prototype) follows the live kind, and a child signal you grabbed **before** a flip stays correct after it — reads resolve against the new shape (`undefined` through a `null` parent, no throw) and writes copy by the container's live shape, so writing through a pre-flip child never turns an array into a plain object.
 
-> Reserved keys: `set`, `update`, `mutate`, `inline`, `asReadonly` and `asReadonlyStore` resolve to the signal's own methods, so record keys with those names aren't reachable as child stores — read them off the value (`s().set`) instead. `then` is an ordinary data key, and a store node is a function-valued proxy, so a node can look like a thenable: `await`, `Promise.resolve` or an async return would call its `then` child and never settle. Pass a store through a promise boxed, for example `return { store }`. In dev mode an awaited store rejects at once with an error that says to box it; in production it stays pending.
+> Reserved keys: `set`, `update`, `mutate`, `inline`, `asReadonly` and `asReadonlyStore` resolve to the signal's own methods, so record keys with those names aren't reachable as child stores — read them off the value (`s().set`) instead. `then` is an ordinary data key, and a store node is a function-valued proxy, so a node can look like a thenable: `await`, `Promise.resolve` or an async return would call its `then` child and never settle. Pass a store through a promise boxed, for example `return { store }`. In dev mode an awaited store rejects at once with an error that says to box it; in production it stays pending. `__proto__` is not a key a store can address: `s['__proto__']` reads `undefined`, and a write to it or beneath it is dropped (dev mode logs an error).
 
 ### `extendStore` (scoped overlay)
 
@@ -841,6 +841,48 @@ startTransaction(async (tx) => {
 When the base moves while a fork is open, paths the fork did not change follow the base at once, and a path it did change keeps the guess until the fork is discarded. An array is one value, so a guessed list hides a refetch of that list until then; pass `optimisticStore(base, { reconcile })` (an array-by-id merge, say) to merge it in. A guess equal to the value it covers is no change. With several transactions open, the view folds their forks over the base in the order they opened, a later one winning a path both changed. `view.fork()` opens a fork you discard yourself.
 
 A request built from a guessed value fires like any other request; if that is not wanted, have the request function return `undefined` while the input is provisional. `mutationResource({ optimistic })` in `@mmstack/resource` opens one of these transactions per mutation and settles it on the result. Compare with Solid 2.0's optimistic writes, whose revert-by-construction rule the live tier follows.
+
+### `createTransactionJournal`
+
+An undo log for flows that take back single steps. `createTransaction()` is undone as a whole. A transaction journal keeps every write as its own entry, so you can read the entries, undo one of them, or move a finished inner transaction into an outer one.
+
+```typescript
+const journal = createTransactionJournal();
+const count = journal.track(signal(0));
+
+const tx = journal.begin();
+tx.set(count, 1, 'first');
+tx.set(count, 2, 'second');
+
+const [, second] = tx.entries();
+tx.undo(second); // 'restored': count is 1 again
+tx.clear(); // keep what is left and close
+```
+
+- `begin(tag?)` opens a journaled transaction. `set` and `update` write live and append an entry: the value before (`pre`), the value written (`mine`), a `seq` from one clock shared by every transaction of the journal, and your tag.
+- `undo(entry)` says what it did. `'restored'`: it wrote `pre` back. `'transferred'`: the next entry on that signal took over `pre`, nothing was written. `'kept'`: a later writer explains the value, nothing was written.
+- `restore()` undoes every entry, newest first, and closes. `clear()` keeps every write and closes. `inner.fold(outer)` moves the inner entries into the outer transaction, which makes the inner one a savepoint.
+- `track(sig)` returns the form of the signal the journal sees. A write through it outside any transaction leaves a link in the signal's chain. Any other write is invisible: the journal learns of it only by comparing the value when it undoes.
+- `isHeld(sig)` is true while a signal has an open entry, `committedValue(sig)` is the value it had before the first of them, and the `onRelease` option is called when the last one leaves.
+
+Pass `seq` to share the clock with your own events and `equals` to decide when a signal still holds an entry's value (the default is `Object.is`).
+
+A store built on a tracked signal is one target with its members. Each member keeps its own chain, so undoing a write to one member is not stopped by a write to another.
+
+```typescript
+const journal = createTransactionJournal();
+const address = toStore(journal.track(signal({ city: 'Ljubljana', zip: '1000' })));
+
+const tx = journal.begin();
+tx.set(address.city, 'Maribor');
+address.zip.set('2000'); // a field edit outside the transaction
+
+tx.undo(tx.entries()[0]); // 'restored': city is 'Ljubljana', zip stays '2000'
+```
+
+A write to a record in a store is a write to each part it changes, and an undo answers for each part: `entry.undone` lists them, and `undo` returns the strongest answer. An object a write created is taken back whole, or kept whole when someone wrote inside it since. A plain array is one value, so a write to `rows[2].name` is a write of `rows`. A signal that is not the root of a store is one value, whatever it holds. Visitor writes in a row leave one link. A journaled write belongs to the journal: an enclosing `createTransaction` or `startTransaction` does not record it.
+
+Undo restores values, not invariants across signals. A plain `createTransaction()` that writes a journaled signal is invisible to the journal and keeps its own undo, so give each write one owner. This is not the durable `createJournal` of the persistence section: a transaction journal lives in memory and ends with its transactions.
 
 ### `holdUntilReady`
 

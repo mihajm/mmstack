@@ -69,9 +69,28 @@ export function createFallbackOnChange(
   vivifyFn: VivifyFn<any>,
   isMutableSource: boolean,
 ): (newValue: any) => void {
+  // `__proto__` is no store key: a write there would swap a prototype, so it is dropped
+  if (prop === '__proto__')
+    return () => {
+      if (isDevMode())
+        console.error(
+          '[store] "__proto__" is not a key a store can write; the write was dropped',
+        );
+    };
+
   const write = (newValue: any) => (v: any) => {
     const container = vivifyFn(v, prop);
     if (container === null || container === undefined) return container;
+    const plain: boolean = Array.isArray(container) || isRecord(container);
+    // a write of the value the member already reads changes nothing: the container stays the
+    // object it was, so no parent is copied and nothing notifies (an absent key reads `undefined`)
+    if (
+      !isMutableSource &&
+      plain &&
+      container === v &&
+      Object.is(Object.hasOwn(v, prop) ? v[prop] : undefined, newValue)
+    )
+      return container;
     const next = isMutableSource
       ? container
       : Array.isArray(container)

@@ -14,6 +14,7 @@ export {
 export * from './pausable';
 export * from './start-transition';
 export * from './transaction';
+export * from './transaction-journal';
 export * from './transition-scope';
 export * from './census';
 export * from './census-registry';

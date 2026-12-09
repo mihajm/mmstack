@@ -21,6 +21,12 @@
  * the ideal, except where the restored value is itself a dead write (the resurrection LIMIT, pinned
  * below). Killed alternatives run under the same generators and are shown to violate a property.
  *
+ * A writer the transactions do not record can ANNOUNCE its write (a transaction journal's own write
+ * does): the entry that owns the target is fixed at the value before that write and the target is
+ * left without an owner. Every transaction that wrote the target earlier then yields to it at abort,
+ * whatever the values, also when the write lands inside that transaction's own open slice. A write
+ * that is not announced is seen only by its value (the LIMIT at the end of this file).
+ *
  * Stated limit: abort preserves later writers' VALUES, not cross-path invariants (merge3 records no
  * reads). Read-set validation (STM-style) is the alternative, not built.
  *
@@ -32,6 +38,7 @@ import { merge3 } from '../store/fork-store';
 import {
   activeTransaction,
   createTransaction,
+  supersedeOwner,
   type RecordOptions,
   type Transaction,
 } from './transaction';
@@ -86,6 +93,8 @@ export interface Engine {
   record(tx: number, target: Target, kind: Kind): void;
   commit(tx: number, hook?: (step: number) => void): void;
   abort(tx: number, hook?: (step: number) => void): void;
+  /** A writer no transaction records announces that it writes `target` next. */
+  supersede(target: Target): void;
 }
 
 type Entry = {
@@ -106,7 +115,9 @@ export type Variant =
   | 'reuse' // a guess entry reused for a later authoritative write
   | 'blind-root' // store root restored by set(pre) instead of merge3
   | 'no-owner' // value compare without the ownership half
-  | 'no-compare'; // ownership without the value half
+  | 'no-compare' // ownership without the value half
+  | 'unannounced' // an announced write treated as a plain one: seen by its value only
+  | 'announce-keeps-owner'; // an announced write fixes the open entry but leaves it the owner
 
 export class Ledger implements Engine {
   readonly cells = new Map<Target, unknown>();
@@ -147,6 +158,14 @@ export class Ledger implements Engine {
       this.depth.set(tx, d);
       if (d === 0) for (const e of this.logs.get(tx) ?? []) this.finalize(e);
     }
+  }
+
+  supersede(target: Target) {
+    if (this.variant === 'unannounced') return;
+    const cur = this.owner.get(target);
+    if (!cur) return;
+    this.finalize(cur);
+    if (this.variant !== 'announce-keeps-owner') this.owner.delete(target);
   }
 
   private finalize(e: Entry) {
@@ -273,7 +292,9 @@ export type WriteOp =
       readonly kind: Kind;
     }
   | { readonly t: 'leaf'; readonly leaf: Leaf; readonly kind: Kind }
-  | { readonly t: 'replaceA'; readonly kind: Kind };
+  | { readonly t: 'replaceA'; readonly kind: Kind }
+  /** An announced write by a writer outside the transactions, made inside the slice. */
+  | { readonly t: 'announced'; readonly key: (typeof SIGNALS)[number] | Leaf };
 
 export type Step =
   | { readonly e: 'open'; readonly tx: number }
@@ -290,7 +311,12 @@ export type Step =
   | { readonly e: 'commit'; readonly tx: number }
   | { readonly e: 'abort'; readonly tx: number };
 
-export type GenOptions = { readonly guesses: boolean; readonly length: number };
+export type GenOptions = {
+  readonly guesses: boolean;
+  readonly length: number;
+  /** Also generate announced writes inside slices. Off draws nothing, so older seeds keep their traces. */
+  readonly announced?: boolean;
+};
 
 export function genTrace(seed: number, opt: GenOptions): Step[] {
   const r = mulberry32(seed);
@@ -298,6 +324,11 @@ export function genTrace(seed: number, opt: GenOptions): Step[] {
   const kind = (): Kind =>
     opt.guesses && r() < 0.3 ? 'guess' : 'authoritative';
   const op = (): WriteOp => {
+    if (opt.announced && r() < 0.25)
+      return {
+        t: 'announced',
+        key: r() < 0.5 ? pick(SIGNALS) : pick(LEAVES),
+      };
     const x = r();
     if (x < 0.45) return { t: 'sig', target: pick(SIGNALS), kind: kind() };
     if (x < 0.9) return { t: 'leaf', leaf: pick(LEAVES), kind: kind() };
@@ -355,6 +386,8 @@ export type Report = {
   /** Aborts that changed at least one key, and aborts that yielded at least one key to a later writer. */
   effectiveAborts: number;
   yields: number;
+  /** Announced writes made inside a slice. */
+  announced: number;
 };
 
 export function runTrace(
@@ -370,6 +403,7 @@ export function runTrace(
     resurrections: 0,
     effectiveAborts: 0,
     yields: 0,
+    announced: 0,
   };
   let n = 0;
 
@@ -401,6 +435,12 @@ export function runTrace(
       engine.set(ROOT, writeLeaf(engine.get(ROOT) as Tree, key as Leaf, value));
   };
   const runOp = (tx: number, op: WriteOp) => {
+    if (op.t === 'announced') {
+      const isSignal = (SIGNALS as readonly string[]).includes(op.key);
+      engine.supersede(isSignal ? (op.key as Target) : ROOT);
+      report.announced++;
+      return doWrite('F', op.key, 'authoritative');
+    }
     if (op.t === 'sig') {
       engine.record(tx, op.target, op.kind);
       doWrite(tx, op.target, op.kind);
@@ -493,6 +533,7 @@ const sweep = (make: () => Ledger, opt: GenOptions, guessRevert = true) => {
     resurrections: 0,
     effectiveAborts: 0,
     yields: 0,
+    announced: 0,
     failingSeeds: 0,
   };
   for (let seed = 1; seed <= SEEDS; seed++) {
@@ -505,6 +546,7 @@ const sweep = (make: () => Ledger, opt: GenOptions, guessRevert = true) => {
     total.resurrections += r.resurrections;
     total.effectiveAborts += r.effectiveAborts;
     total.yields += r.yields;
+    total.announced += r.announced;
   }
   return total;
 };
@@ -536,6 +578,38 @@ describe('transaction overlap model: properties', () => {
       length: 24,
     });
     expect(t.resurrections).toBeGreaterThan(0);
+  });
+});
+
+describe('transaction overlap model: an announced write inside a slice', () => {
+  for (const guesses of [false, true])
+    it(`abort never destroys an announced write and still removes the writer's own (guesses ${guesses})`, () => {
+      const t = sweep(() => new Ledger('generation'), {
+        guesses,
+        length: 24,
+        announced: true,
+      });
+      expect(t.violations).toEqual([]);
+      expect(t.announced).toBeGreaterThan(SEEDS);
+      expect(t.effectiveAborts).toBeGreaterThan(SEEDS);
+    });
+
+  it('unannounced: the open entry takes the write as its own and abort destroys it', () => {
+    const t = sweep(() => new Ledger('unannounced'), {
+      guesses: false,
+      length: 24,
+      announced: true,
+    });
+    expect(t.failingSeeds).toBeGreaterThan(0);
+  });
+
+  it('announce-keeps-owner: unique values hide it, the equal-value pin below separates it', () => {
+    const t = sweep(() => new Ledger('announce-keeps-owner'), {
+      guesses: false,
+      length: 24,
+      announced: true,
+    });
+    expect(t.failingSeeds).toBe(0);
   });
 });
 
@@ -637,6 +711,95 @@ export function definePins(
       e.commit(2);
       e.abort(1);
       expect(e.get('x0')).toBe(v === 'no-owner' ? 0 : 1);
+    }
+  });
+
+  it('an announced write inside the writer’s own slice is not the writer’s: abort leaves it', () => {
+    for (const v of ['generation', 'unannounced'] as const) {
+      const e = make(v);
+      e.set('x0', 0);
+      e.open(1);
+      e.slice(1, () => {
+        e.record(1, 'x0', 'authoritative');
+        e.set('x0', 5);
+        e.supersede('x0');
+        e.set('x0', 1);
+      });
+      e.abort(1);
+      expect(e.get('x0')).toBe(v === 'unannounced' ? 0 : 1);
+    }
+  });
+
+  it('an announced write of the value the writer left is kept (fixing the entry alone restores over it)', () => {
+    for (const v of ['generation', 'announce-keeps-owner'] as const) {
+      const e = make(v);
+      const h = pinHarness(e);
+      e.set('x0', 0);
+      e.open(1);
+      h.w(1, 'x0', 5);
+      e.supersede('x0');
+      e.set('x0', 5);
+      e.abort(1);
+      expect(e.get('x0')).toBe(v === 'announce-keeps-owner' ? 0 : 5);
+    }
+  });
+
+  it('an announced write ends every earlier claim: two writers abort in either order and it stays', () => {
+    for (const order of [
+      [1, 2],
+      [2, 1],
+    ]) {
+      const e = make();
+      const h = pinHarness(e);
+      e.set('x0', 0);
+      e.open(1);
+      h.w(1, 'x0', 1);
+      e.open(2);
+      h.w(2, 'x0', 2);
+      e.supersede('x0');
+      e.set('x0', 9);
+      for (const tx of order) e.abort(tx);
+      expect(e.get('x0')).toBe(9);
+    }
+  });
+
+  it('a writer that writes again after an announced write owns that write: abort lands the announced value', () => {
+    const e = make();
+    const h = pinHarness(e);
+    e.set('x0', 0);
+    e.open(1);
+    e.slice(1, () => {
+      e.record(1, 'x0', 'authoritative');
+      e.set('x0', 5);
+      e.supersede('x0');
+      e.set('x0', 7);
+      e.record(1, 'x0', 'authoritative');
+      e.set('x0', 8);
+    });
+    e.abort(1);
+    expect(e.get('x0')).toBe(7);
+    expect(h.tree()).toEqual(initialTree());
+  });
+
+  it('store root: an announced leaf write inside the slice stays, the writer’s leaves on both sides of it revert', () => {
+    for (const v of ['generation', 'unannounced'] as const) {
+      const e = make(v);
+      const h = pinHarness(e);
+      e.open(1);
+      e.slice(1, () => {
+        e.record(1, ROOT, 'authoritative');
+        e.set(ROOT, writeLeaf(h.tree(), 'a.p', 'A'));
+        e.supersede(ROOT);
+        e.set(ROOT, writeLeaf(h.tree(), 'c', 'J'));
+        e.record(1, ROOT, 'authoritative');
+        e.set(ROOT, writeLeaf(h.tree(), 'b.r', 'A'));
+      });
+      e.abort(1);
+      expect(readLeaf(h.tree(), 'a.p')).toBe('init:a.p');
+      expect(readLeaf(h.tree(), 'b.r')).toBe('init:b.r');
+      expect(readLeaf(h.tree(), 'c')).toBe(
+        v === 'unannounced' ? 'init:c' : 'J',
+      );
     }
   });
 
@@ -875,6 +1038,9 @@ class RealEngine implements Engine {
         target === ROOT ? (merge3 as RecordOptions['reconcile']) : undefined,
     });
   }
+  supersede(target: Target) {
+    supersedeOwner(this.sigs.get(target) as WritableSignal<unknown>);
+  }
   commit(tx: number) {
     this.tx(tx).clear();
   }
@@ -922,6 +1088,10 @@ class Lockstep implements Engine {
     this.model.record(tx, target, kind);
     this.real.record(tx, target, kind);
   }
+  supersede(target: Target) {
+    this.model.supersede(target);
+    this.real.supersede(target);
+  }
   commit(tx: number) {
     this.model.commit(tx);
     this.real.commit(tx);
@@ -940,17 +1110,24 @@ describe('real createTransaction: generated traces, lockstep with the model', ()
     'matches the model at every read and satisfies the properties (guesses recorded, not reverted at commit)',
     () => {
       let effective = 0;
+      let announced = 0;
       for (let seed = 1; seed <= 1500; seed++) {
         const engine = new Lockstep();
         const r = runTrace(
           engine,
-          genTrace(seed, { guesses: true, length: 24 }),
+          genTrace(seed, {
+            guesses: true,
+            length: 24,
+            announced: seed % 2 === 0,
+          }),
           false,
         );
         expect([seed, r.violations]).toEqual([seed, []]);
         effective += r.effectiveAborts;
+        announced += r.announced;
       }
       expect(effective).toBeGreaterThan(1500);
+      expect(announced).toBeGreaterThan(750);
     },
     LOCKSTEP_TIMEOUT_MS,
   );

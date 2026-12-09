@@ -8,10 +8,10 @@ import {
   STORE_SHARED_GLOBALS,
   STORE_SHARED_OPTIONS,
 } from './internals';
-import { isMutable } from '../mutable';
+import { isMutable, mutable } from '../mutable';
 import { isLeaf } from './leaf';
 import { isOpaque, OPAQUE, opaque, setOpaqueSymbol } from './opaque';
-import { extendStore, mutableStore, store } from './store';
+import { extendStore, mutableStore, store, toStore } from './store';
 
 describe('store', () => {
   let injector: Injector;
@@ -812,6 +812,109 @@ describe('store', () => {
       expect(runs).toBe(1);
       expect(s.a()).toEqual([1, 20, 3]);
     });
+  });
+});
+
+describe('store: a member write of the value it already reads', () => {
+  let injector: Injector;
+  beforeEach(() => {
+    injector = TestBed.inject(Injector);
+  });
+
+  it('changes nothing: the root stays the object it was and no reader of it runs', () => {
+    const first = { a: 1, b: { c: 2 }, rows: ['r0', 'r1'] };
+    const src = signal(first);
+    const s = toStore(src, { injector }) as any;
+    let runs = 0;
+    const seen = computed(() => (runs++, src()));
+    seen();
+    s.a.set(1);
+    s.b.c.set(2);
+    s.rows[1].set('r1');
+    seen();
+    expect(src()).toBe(first);
+    expect(runs).toBe(1);
+    s.b.c.set(3);
+    seen();
+    expect(src()).toEqual({ a: 1, b: { c: 3 }, rows: ['r0', 'r1'] });
+    expect(src().rows).toBe(first.rows);
+    expect(runs).toBe(2);
+  });
+
+  it('a write under a missing or null container is dropped whole: nothing above it is copied or created', () => {
+    const first = { n: null, rows: [{ name: 'a' }] } as {
+      n: { x: string } | null;
+      k?: { i: number };
+      rows: { name: string }[];
+    };
+    const src = signal(first);
+    const s = toStore(src, { injector }) as any;
+    s.n.x.set('v');
+    s.k.i.set(1);
+    s.rows[5].name.set('x');
+    expect(src()).toBe(first);
+    expect(Object.keys(src())).toEqual(['n', 'rows']);
+    expect(src().rows.length).toBe(1);
+  });
+
+  it('undefined written to a missing key makes no key; the record written with it does', () => {
+    const src = signal<{ a: number; x?: undefined }>({ a: 0 });
+    const s = toStore(src, { injector }) as any;
+    s.x.set(undefined);
+    expect(Object.hasOwn(src(), 'x')).toBe(false);
+    s.set({ a: 0, x: undefined });
+    expect(Object.hasOwn(src(), 'x')).toBe(true);
+  });
+
+  it('a mutable store still notifies for an in-place write of the same object', () => {
+    const s = mutableStore({ b: { c: 1 } }, { injector });
+    let runs = 0;
+    const seen = computed(() => (runs++, s.b()));
+    seen();
+    s.b.mutate((b) => {
+      b.c = 2;
+      return b;
+    });
+    seen();
+    expect(runs).toBe(2);
+    expect(s.b.c()).toBe(2);
+  });
+
+  it('a write to a key named __proto__ is dropped: no own key, no prototype swap, no notify', () => {
+    const first: Record<string, unknown> = { a: 0 };
+    const src = signal(first);
+    const s = toStore(src, { injector }) as any;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    s['__proto__'].set({ x: 1 });
+    s['__proto__'].x.set(1);
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+    expect(src()).toBe(first);
+    expect(Object.hasOwn(src(), '__proto__')).toBe(false);
+    expect(Object.getPrototypeOf(src())).toBe(Object.prototype);
+    expect(({} as { x?: number }).x).toBeUndefined();
+  });
+
+  it('a member named __proto__ reads nothing, also where the data holds it as an own key', () => {
+    const src = signal(JSON.parse('{"__proto__":{"x":0},"a":0}'));
+    const s = toStore(src, { injector }) as any;
+    expect(s['__proto__']()).toBeUndefined();
+    const bare = toStore(signal<Record<string, unknown>>({ a: 0 }), {
+      injector,
+    }) as any;
+    expect(bare['__proto__']()).toBeUndefined();
+  });
+
+  it('a mutable store never writes through __proto__ into Object.prototype', () => {
+    const src = mutable<Record<string, unknown>>({ a: 0 });
+    const s = toStore(src, { injector }) as any;
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    s['__proto__'].polluted.set(true);
+    s['__proto__'].set({ polluted: true });
+    error.mockRestore();
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+    expect(Object.getPrototypeOf(src())).toBe(Object.prototype);
+    expect(Object.hasOwn(src(), '__proto__')).toBe(false);
   });
 });
 

@@ -15,6 +15,13 @@ import {
   isRecordedElsewhere,
   recordWrite,
 } from '../concurrent/active-transaction';
+import {
+  declareWalked,
+  STORE_ADDRESS,
+  trackHookOf,
+  type StoreAddress,
+} from '../concurrent/journal-seam';
+import { type FaceWrite } from '../concurrent/write-face';
 import type { RecordOptions } from '../concurrent/transaction';
 import { derived } from '../derived';
 import { isMutable, mutable, type MutableSignal } from '../mutable';
@@ -28,11 +35,13 @@ import {
   SCOPE_PARENT,
   SIGNAL_FN_PROP,
   STORE_KIND,
+  STORE_NODE,
   STORE_SHARED_GLOBALS,
   STORE_SHARED_OPTIONS,
   type ProxyCache,
   type ProxyCleanupRegistry,
   type StoreKind,
+  type StoreNode,
 } from './internals';
 import { merge3 } from './fork-store';
 import { markAsLeaf } from './leaf';
@@ -84,9 +93,14 @@ export type toStoreOptions = {
     cache: ProxyCache;
     registry: ProxyCleanupRegistry;
   };
+  /** @internal Where a child node sits; set by its parent only. */
+  [STORE_NODE]?: StoreNode;
 };
 
 export type StoreOptions<T> = CreateSignalOptions<T> & toStoreOptions;
+
+/** @internal The options a store hands on to its children; never a node's own place. */
+type SharedStoreOptions = Required<Omit<toStoreOptions, typeof STORE_NODE>>;
 
 /**
  * @internal Reads (or lazily builds + caches) the child node proxy for `prop` on `target`,
@@ -164,8 +178,9 @@ function buildChildNode(
   target: WritableSignal<any> | MutableSignal<any>,
   prop: Key,
   isMutableSource: boolean,
-  options: Required<toStoreOptions>,
-  childOptions: Required<toStoreOptions>,
+  options: SharedStoreOptions,
+  childOptions: SharedStoreOptions,
+  node: StoreNode,
 ): Signal<any> {
   let vivifyFn = options.vivify === false ? createVivify(false) : undefined;
   const resolveVivifyFn = (sample: unknown) =>
@@ -176,13 +191,14 @@ function buildChildNode(
   const computation = derived(target, {
     from: (v: any) => {
       resolveVivifyFn(v);
-      return v?.[prop];
+      // `__proto__` is no store key: it reads nothing, never the prototype
+      return prop === '__proto__' ? undefined : v?.[prop];
     },
     onChange: createFallbackOnChange(target, prop, lazyVivify, isMutableSource),
     equal: isMutableSource ? mutableChildEqual : undefined,
   });
 
-  const proxy = toStore(computation, childOptions);
+  const proxy = toStore(computation, { ...childOptions, [STORE_NODE]: node });
 
   markAsLeaf(
     proxy,
@@ -250,30 +266,63 @@ export function toStore<T extends AnyRecord>(
       });
 
   const isWritableSource = isWritableSignal(source);
-  const isMutableSource = isWritableSource && isMutable(writableSource);
+
+  const given = rest[STORE_NODE];
+  const hook = given
+    ? given.hook
+    : isWritableSource
+      ? trackHookOf(source)
+      : undefined;
+  // a root tracked by a journal is written on its raw signal: the hook runs once, at the node written
+  const backing = (
+    !given && hook ? hook.raw : writableSource
+  ) as typeof writableSource;
+  const node: StoreNode = given ?? {
+    root: backing as WritableSignal<unknown>,
+    path: [],
+    hook,
+  };
+
+  const isMutableSource = isWritableSource && isMutable(backing);
+  if (!given && isWritableSource && !isMutableSource) declareWalked(backing);
 
   // The root records itself into an active transaction: child writes reach it through their
   // `derived` chain, and copy-on-write makes the pre-write root a plain reference, so abort
   // undoes this transaction's paths with a 3-way merge and keeps paths a later writer changed.
   // A mutable root is snapshotted instead (in-place writes defeat the merge).
-  const recordsRoot = isWritableSource && !isRecordedElsewhere(writableSource);
+  const recordsRoot = isWritableSource && !isRecordedElsewhere(backing);
   if (recordsRoot && !isMutableSource)
-    declareRecordOptions(writableSource as WritableSignal<unknown>, {
+    declareRecordOptions(backing as WritableSignal<unknown>, {
       reconcile: merge3 as RecordOptions['reconcile'],
     });
-  const rootWrites = new Map<PropertyKey, unknown>();
-  const recordingWrite = (prop: PropertyKey, fn: (...args: any[]) => any) => {
-    let w = rootWrites.get(prop);
-    if (!w)
-      rootWrites.set(
-        prop,
-        (w = (...args: any[]) => {
-          recordWrite(writableSource as WritableSignal<unknown>);
+  const writes = new Map<PropertyKey, unknown>();
+  const writeMethod = (prop: PropertyKey, fn: (...args: any[]) => any) => {
+    let w = writes.get(prop);
+    if (w) return w;
+    const inner = recordsRoot
+      ? (...args: any[]) => {
+          recordWrite(backing as WritableSignal<unknown>);
           return fn(...args);
-        }),
-      );
+        }
+      : fn;
+    const at = node.hook;
+    w = at
+      ? (...args: any[]) => {
+          at.before(node.path, prop as FaceWrite);
+          let landed = false;
+          try {
+            const out = inner(...args);
+            landed = true;
+            return out;
+          } finally {
+            at.after(landed);
+          }
+        }
+      : inner;
+    writes.set(prop, w);
     return w;
   };
+  let address: StoreAddress | undefined;
 
   const kind = computed<'array' | 'record' | 'primitive'>(() => {
     const v = source();
@@ -282,7 +331,7 @@ export function toStore<T extends AnyRecord>(
     return 'primitive';
   });
 
-  const STORE_OPTIONS: Required<toStoreOptions> = {
+  const STORE_OPTIONS: SharedStoreOptions = {
     // may be undefined in worker/DI-less mode; unused downstream once globals are resolved
     // (children thread the resolved globals via STORE_SHARED_OPTIONS, derived needs no injector)
     injector: injector as Injector,
@@ -296,7 +345,7 @@ export function toStore<T extends AnyRecord>(
   };
 
   // an explicit shape or factory is for this node's own container; deeper levels infer by key
-  const CHILD_OPTIONS: Required<toStoreOptions> =
+  const CHILD_OPTIONS: SharedStoreOptions =
     vivify === false || vivify === 'auto'
       ? STORE_OPTIONS
       : { ...STORE_OPTIONS, vivify: 'auto' };
@@ -309,7 +358,10 @@ export function toStore<T extends AnyRecord>(
       return Array.isArray(v) ? v.length : 0;
     }));
 
-  const s = new Proxy(writableSource, {
+  // a store on a tracked form and one on its raw signal never share children
+  const cacheKey: object = !given && hook ? source : backing;
+
+  const s = new Proxy(backing, {
     apply: callNode,
     has(target: any, prop) {
       if (prop === 'asReadonlyStore') return true;
@@ -368,6 +420,12 @@ export function toStore<T extends AnyRecord>(
               ? 'writable'
               : 'readonly';
         if (prop === STORE_SHARED_OPTIONS) return STORE_OPTIONS;
+        if (prop === STORE_ADDRESS)
+          return (address ??= {
+            root: node.root,
+            path: node.path,
+            source: backing as WritableSignal<unknown>,
+          });
       }
 
       if (prop === 'asReadonlyStore')
@@ -384,14 +442,14 @@ export function toStore<T extends AnyRecord>(
         };
 
       if (
-        recordsRoot &&
+        (recordsRoot || node.hook) &&
         (prop === 'set' ||
           prop === 'update' ||
           prop === 'mutate' ||
           prop === 'inline') &&
         typeof target[prop] === 'function'
       )
-        return recordingWrite(prop, target[prop]);
+        return writeMethod(prop, target[prop]);
 
       if (
         (typeof prop === 'symbol' && prop !== Symbol.iterator) ||
@@ -401,7 +459,7 @@ export function toStore<T extends AnyRecord>(
 
       const child = (key: Key) =>
         getCachedChild(
-          target,
+          cacheKey,
           prop,
           () =>
             buildChildNode(
@@ -410,6 +468,11 @@ export function toStore<T extends AnyRecord>(
               isMutableSource,
               STORE_OPTIONS,
               CHILD_OPTIONS,
+              {
+                root: node.root,
+                path: [...node.path, key],
+                hook: node.hook,
+              },
             ),
           STORE_OPTIONS[STORE_SHARED_GLOBALS].cache,
           STORE_OPTIONS[STORE_SHARED_GLOBALS].registry,
@@ -458,7 +521,7 @@ function scopedStore(
   parent: SignalStore<AnyRecord>,
   seed: AnyRecord | Signal<AnyRecord>,
   kind: ScopeKind,
-  options: Required<toStoreOptions>,
+  options: SharedStoreOptions,
 ): SignalStore<AnyRecord> {
   const local = isSignal(seed)
     ? toStore(seed as Signal<AnyRecord>, options)
@@ -562,7 +625,7 @@ function storeKind(s: any): StoreKind {
 
 export type ExtendStoreOptions = Omit<
   toStoreOptions,
-  'vivify' | 'noUnionLeaves' | typeof STORE_SHARED_GLOBALS
+  'vivify' | 'noUnionLeaves' | typeof STORE_SHARED_GLOBALS | typeof STORE_NODE
 >;
 
 export function extendStore<T extends AnyRecord, L extends AnyRecord>(
@@ -600,7 +663,7 @@ export function extendStore(
   source: AnyRecord | Signal<AnyRecord>,
   options?: ExtendStoreOptions,
 ): SignalStore<AnyRecord> {
-  const opt: Required<toStoreOptions> = {
+  const opt: SharedStoreOptions = {
     ...(store as any)[STORE_SHARED_OPTIONS],
     ...options,
   };

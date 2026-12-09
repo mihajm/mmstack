@@ -20,6 +20,7 @@ import {
 } from './active-transaction';
 import { isStore } from '../store/internals';
 import { recordHoldEntry } from './hold-seed';
+import { snapshot } from './snapshot';
 import { bindAbort } from './transaction-driver';
 import { LAY_GUESS, OPEN_OVERLAY } from './optimistic-seam';
 import type { Guessable } from './optimistic';
@@ -176,18 +177,8 @@ export function onTransactionClose(txn: Transaction, fn: () => void): void {
 /** The entry that last recorded each signal: the writer that owns its current value. */
 const owners = new WeakMap<WritableSignal<unknown>, Entry>();
 
-/** A deep copy of a mutable signal's value, so its in-place writes cannot reach the rollback point. */
-function snapshot(value: unknown): unknown {
-  try {
-    return structuredClone(value);
-  } catch (e) {
-    if ((e as { name?: unknown } | null)?.name !== 'DataCloneError') throw e;
-    throw new Error(
-      'transaction: a mutable signal holding a value that cannot be cloned cannot be recorded for rollback; hold plain data or write it through a plain signal',
-      { cause: e },
-    );
-  }
-}
+const UNCLONEABLE =
+  'transaction: a mutable signal holding a value that cannot be cloned cannot be recorded for rollback; hold plain data or write it through a plain signal';
 
 function finalize(e: Entry): void {
   if (!e.open) return;
@@ -274,7 +265,7 @@ export function createTransaction(): Transaction {
         kind,
         generation: ++generation,
         reconcile: opt?.reconcile,
-        pre: isMutable(sig) ? snapshot(pre) : pre,
+        pre: isMutable(sig) ? snapshot(pre, UNCLONEABLE) : pre,
         mine: undefined,
         open: true,
         prev: cur,

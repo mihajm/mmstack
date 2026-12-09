@@ -1,6 +1,7 @@
-import { computed, type WritableSignal } from '@angular/core';
-import { isMutable, type MutableSignal } from '../mutable';
+import { type WritableSignal } from '@angular/core';
+import { type MutableSignal } from '../mutable';
 import type { RecordOptions } from './transaction';
+import { writeFace } from './write-face';
 
 type Recorder = {
   record(sig: WritableSignal<unknown>, opt?: RecordOptions): void;
@@ -80,30 +81,7 @@ export function transactional<T>(
   sig: WritableSignal<T> | MutableSignal<T>,
 ): WritableSignal<T> | MutableSignal<T> {
   const target = sig as WritableSignal<unknown>;
-  // an in-place write keeps the reference, so a mutable source must always notify through
-  const out = computed(
-    () => sig(),
-    isMutable(sig) ? { equal: () => false } : undefined,
-  ) as unknown as MutableSignal<T>;
-  out.asReadonly = () => sig.asReadonly();
-  out.set = (v) => {
-    recordWrite(target);
-    sig.set(v);
-  };
-  out.update = (fn) => {
-    recordWrite(target);
-    sig.update(fn);
-  };
-  if (isMutable(sig)) {
-    out.mutate = (fn) => {
-      recordWrite(target);
-      sig.mutate(fn);
-    };
-    out.inline = (fn) => {
-      recordWrite(target);
-      sig.inline(fn);
-    };
-  }
+  const out = writeFace(sig, { before: () => recordWrite(target) });
   recordsElsewhere(out);
   wrapped.set(out, target);
   return out;

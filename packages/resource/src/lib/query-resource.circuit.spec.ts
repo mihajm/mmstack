@@ -17,7 +17,7 @@ import {
   provideMockResourceSensors,
 } from './util';
 
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
 async function settle(rounds = 4) {
   for (let i = 0; i < rounds; i++) {
@@ -50,6 +50,9 @@ function setup(extra: unknown[] = []) {
 }
 
 describe('queryResource circuit breaker', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
   it('reports circuit-open, then sends a trial after the timeout and recovers', async () => {
     const server = setup();
     const res = TestBed.runInInjectionContext(() =>

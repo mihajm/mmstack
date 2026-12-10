@@ -658,27 +658,39 @@ describe('createTransactionJournal: cost per entry and entry identity', () => {
     return performance.now() - t0;
   };
 
-  it('restore of 50k entries on one target takes under 100 ms', () => {
-    const journal = createTransactionJournal();
-    const x = journal.track(signal(0));
-    const txn = journal.begin();
-    for (let i = 1; i <= N; i++) txn.set(x, i);
-    expect(timed(() => txn.restore())).toBeLessThan(100);
-    expect(untracked(x)).toBe(0);
-    expect(journal.isHeld(x)).toBe(false);
+  const linearIn = (cost: (n: number) => number) => {
+    cost(N / 10); // warm-up
+    const small = Math.min(cost(N / 10), cost(N / 10));
+    const large = Math.min(cost(N), cost(N));
+    // ten times the entries: linear costs ~10×, quadratic ~100×
+    expect(large).toBeLessThan(20 * Math.max(small, 0.1));
+  };
+
+  it('restore of 50k entries on one target costs linear time', () => {
+    linearIn((n) => {
+      const journal = createTransactionJournal();
+      const x = journal.track(signal(0));
+      const txn = journal.begin();
+      for (let i = 1; i <= n; i++) txn.set(x, i);
+      const t = timed(() => txn.restore());
+      expect(untracked(x)).toBe(0);
+      expect(journal.isHeld(x)).toBe(false);
+      return t;
+    });
   });
 
-  it('undoing 50k entries one by one, oldest first, takes under 100 ms', () => {
-    const journal = createTransactionJournal();
-    const x = journal.track(signal(0));
-    const txn = journal.begin();
-    for (let i = 1; i <= N; i++) txn.set(x, i);
-    const all = txn.entries();
-    expect(timed(() => all.forEach((entry) => txn.undo(entry)))).toBeLessThan(
-      100,
-    );
-    expect(untracked(x)).toBe(0);
-    expect(txn.entries()).toEqual([]);
+  it('undoing 50k entries one by one, oldest first, costs linear time', () => {
+    linearIn((n) => {
+      const journal = createTransactionJournal();
+      const x = journal.track(signal(0));
+      const txn = journal.begin();
+      for (let i = 1; i <= n; i++) txn.set(x, i);
+      const all = txn.entries();
+      const t = timed(() => all.forEach((entry) => txn.undo(entry)));
+      expect(untracked(x)).toBe(0);
+      expect(txn.entries()).toEqual([]);
+      return t;
+    });
   });
 
   it('an undo does not rescan visitor links: anchor, N visitors, 2,000 append/undo cycles — the cost is flat in N', () => {

@@ -1,0 +1,4 @@
+import { counted } from './mid';
+
+// Never names makeCount: it receives the type only by inference.
+export const doubled = counted * 2;

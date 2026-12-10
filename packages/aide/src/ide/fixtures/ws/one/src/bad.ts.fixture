@@ -1,0 +1,2 @@
+// The error that exists from the start.
+export const broken: number = 'not a number';

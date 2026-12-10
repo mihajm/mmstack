@@ -1,0 +1,3 @@
+export const reply = (): string => 'yes';
+
+export const replyTwice = (): string => reply() + reply();

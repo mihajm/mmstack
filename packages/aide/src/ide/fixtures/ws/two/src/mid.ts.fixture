@@ -1,0 +1,4 @@
+import { makeCount } from '@fx/one';
+
+// The type of `counted` is inferred from makeCount.
+export const counted = makeCount(1);

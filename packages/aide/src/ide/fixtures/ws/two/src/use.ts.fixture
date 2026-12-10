@@ -1,0 +1,4 @@
+import { makeCount, reply } from '@fx/one';
+
+export const total: number = makeCount(2);
+export const word: string = reply();

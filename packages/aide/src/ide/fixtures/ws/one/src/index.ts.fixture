@@ -1,0 +1,4 @@
+// The barrel of project one.
+export { makeCount } from './count';
+export { reply } from './answer';
+export * from './bad';

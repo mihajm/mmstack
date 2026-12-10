@@ -1,0 +1,3 @@
+import { reply as respond } from '@fx/one';
+
+export const said = respond();

@@ -1,0 +1,1 @@
+export const makeCount = (n: number): number => n + 1;

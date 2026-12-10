@@ -1,0 +1,18 @@
+{
+  "session_id": "__SESSION__",
+  "transcript_path": "/home/user/.claude/projects/x/transcript.jsonl",
+  "cwd": "__WS__",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "__WS__/one/src/count.ts",
+    "old_string": "): number => n + 1",
+    "new_string": "): string => `${n}`",
+    "replace_all": false
+  },
+  "tool_response": { "filePath": "__WS__/one/src/count.ts", "success": true },
+  "tool_use_id": "toolu_01ABC123",
+  "agent_id": "agent-1",
+  "agent_type": "Explore"
+}

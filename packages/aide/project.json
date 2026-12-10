@@ -1,0 +1,42 @@
+{
+  "name": "aide",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "packages/aide/src",
+  "projectType": "library",
+  "tags": ["scope:aide"],
+  "targets": {
+    "build": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": [
+        "{projectRoot}/src/**/*.ts",
+        "!{projectRoot}/src/**/*.spec.ts",
+        "!{projectRoot}/src/**/fixtures/**",
+        "{projectRoot}/tsdown.config.ts",
+        "{projectRoot}/tsconfig.json",
+        "{projectRoot}/tsconfig.lib.json",
+        "{projectRoot}/package.json",
+        { "externalDependencies": ["tsdown"] }
+      ],
+      "outputs": ["{workspaceRoot}/dist/packages/aide"],
+      "options": {
+        "command": "tsdown",
+        "cwd": "packages/aide"
+      }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "node_modules/.bin/tsc -p tsconfig.json",
+        "cwd": "packages/aide"
+      }
+    },
+    "test": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "vitest run",
+        "cwd": "packages/aide"
+      }
+    }
+  }
+}

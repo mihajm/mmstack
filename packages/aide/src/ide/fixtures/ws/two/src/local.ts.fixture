@@ -1,0 +1,4 @@
+// An unrelated declaration with the same name as project one's export.
+const reply = 42;
+
+export const localReply = reply + 1;

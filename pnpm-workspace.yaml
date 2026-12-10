@@ -1,3 +1,7 @@
+# Only packages that need their own dependency versions are workspace members. aide runs on its own
+# TypeScript 7 while the root stays on the version Angular supports.
+packages:
+  - packages/aide
 allowBuilds:
   '@parcel/watcher': true
   '@swc/core': true

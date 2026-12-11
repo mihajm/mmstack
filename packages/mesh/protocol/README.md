@@ -70,7 +70,7 @@ const relay = createRelay({
   policyVersion: 1,
   policy: myOpPolicy, // optional, see below
   limits: { maxOpsPerEnvelope: 1024, maxEnvelopesPerSecond: 50 },
-  journalLimit: 1000, // envelopes kept for delta catch-up; trimming the tail is when settled evidence is collected
+  journalLimit: 1000, // envelopes kept for delta catch-up
 });
 ```
 
@@ -361,7 +361,7 @@ const relay = createRelay({
 
 Return nothing and the relay releases the envelope at once — the memory-adapter behaviour, and
 the default. Return a **promise** and the relay holds everything that carries that envelope (its
-echo, the settled notice emitted with it, the `'duplicate'` answer to a resend of it, and any
+echo, the `'duplicate'` answer to a resend of it, and any
 welcome answered while it is in flight) until the promise resolves. Presence, signal, direct, membership and ejection are not document state and always
 pass immediately.
 
@@ -433,14 +433,17 @@ the room is taken as not empty.
 Persist `state.ranges` and `state.settled` with the checkpoint and hand them back. The ranges are
 the room's admission evidence — which versions of each origin it holds — and are what lets it
 answer a resend as the acknowledgement it is instead of sequencing the write twice. The settled
-vector is, per origin, the stamp of the last version in its first contiguous run of admitted
-versions: nothing new from that origin can arrive at or below it, so superseded siblings and
-citation watermarks down there are garbage, and the relay collects them when its delta tail
-trims. The run starts wherever the origin entered the generation — at 1 for a fresh origin, higher
-for one that lived through a cut, and at 2 for a room's creator when its first envelope was the
-migration that cut. That is sound because a version below one already admitted is refused as out
-of order, never admitted later; an admission rule that filled holes would have to anchor the run
-at the first version the origin could have written instead. The rule removes only what no
+vector is, per origin, the stamp of its highest admitted version in this generation. A version
+below the highest is refused as out of order, and so is one stamped at or below the origin's last
+admitted stamp, so nothing new from that origin can arrive at or below its settled stamp.
+Superseded siblings and citation watermarks down there are garbage, and the relay collects them
+at the write that superseded them, on the registers that write touched; the length of the delta
+tail plays no part. After a cut an origin starts from the generation's `preCutMax`, the highest
+stamp the room held from it, so a value that came in with the seed goes with the write that
+supersedes it even if its origin never writes again. Registers that enter without the evidence
+that judged them (a supplied seed, a checkpoint restored without its generation record) set that
+starting stamp from everything they carry, watermarks included, and get one full pass; a
+checkpoint restored with its record gets one full pass too. The rule removes only what no
 future write can observe — tombstones and epoch baselines are never collected — so a room that
 collected differently across a restart is indistinguishable to every client; what recovery must
 carry exactly is the evidence: registers with their baselines, ranges, settled vector, and the

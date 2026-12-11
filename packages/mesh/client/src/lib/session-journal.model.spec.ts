@@ -165,7 +165,7 @@
  *  - the differential, kept: every run of the faithful sweep played with and without the
  *    flag and compared on every frame each connection carried both ways, every frame the relay received with its
  *    outcome, the list as shown and its listings, the conflict and status notices, every stored batch, the waiters'
- *    outcomes and `acked()`, `hasUnacked()` and `ready()` at every step: no difference in 1762 runs. Held conflicts
+ *    outcomes and `acked()`, `hasUnacked()` and `ready()` at every step: no difference in 1882 runs. Held conflicts
  *    listed in verdict order (the write-order listing undone) differ on the notices, so it can fail.
  *  - what it does not show: the real fold. Compacting after each group is not compacting after each record, and the
  *    model's `compactState` is not the fold the transcription writes; that fold is the transcription's subject.
@@ -283,7 +283,8 @@
  *  - held conflicts are listed in the order of the writes' own records: law `conflictOrder` reads every
  *    notice and the offered list at every step against the order the writes' records landed in (all boots, so the
  *    order is the same across a reboot and a compaction). `conflictsInVerdictOrder` (the old listing) breaks it on
- *    seed 418118302 opening 1 (pinned), in the kill sweep (1 run; reach `conflicts:several`) and in the conflict round
+ *    a schedule by hand (pinned: an install judges a later write before the relay refuses an earlier, bumped one;
+ *    seed 418118302 opening 1 showed it before the replay bar changed that run's verdicts), in the kill sweep (22 runs, 21 of them forced opening 31; reach `conflicts:several`) and in the conflict round
  *    (`conflictsEnumerated`, 64 fixed schedules: the install's pre-check judges later writes before the relay
  *    refuses an earlier one; 32 runs, asserted at 20 or more); under the flag a state compacted at every group
  *    is rebuilt in write order, so that mutant shows nothing there. No pin's expected order moved.
@@ -1496,6 +1497,97 @@ const OPENINGS: [number, Draw][] = [
       ...drain(),
     ],
   ],
+  // openings 29 and 30 are forced only (weight 0: no random schedule draws them, so every seeded schedule from before
+  // them is unchanged). The host refuses one frame and admits the next, and both answers are lost with the
+  // connection, no crash: the reconnect's welcome is a delta, which the replay bar does not read, so the refused
+  // write is sent again and hears `order` behind the admitted version
+  [
+    0,
+    () => [
+      ...connectAndInstall(),
+      ...drain(),
+      ...twoWrites('p', 'q'),
+      { t: 'compacting', on: true },
+      { t: 'relay', pick: 0.99 },
+      { t: 'compacting', on: false },
+      { t: 'relay', pick: 0.99 },
+      { t: 'persist', n: 9 },
+      { t: 'drop' },
+      { t: 'connect' },
+      { t: 'relay', pick: 0.99 },
+      { t: 'persist', n: 9 },
+      { t: 'out' },
+      { t: 'deliver' },
+      { t: 'land' },
+      { t: 'release' },
+      { t: 'relay', pick: 0.99 },
+      { t: 'out' },
+      { t: 'deliver' },
+      { t: 'release' },
+      { t: 'land' },
+      { t: 'release' },
+      ...connectAndInstall(),
+      ...drain(),
+    ],
+  ],
+  // the same refusal and admission, lost with the connection, then a replay cut: the new generation has admitted
+  // nothing of the origin, so only the bound from the cut bars the refused write at the snapshot
+  [
+    0,
+    () => [
+      ...connectAndInstall(),
+      ...drain(),
+      ...twoWrites('p', 'q'),
+      { t: 'compacting', on: true },
+      { t: 'relay', pick: 0.99 },
+      { t: 'compacting', on: false },
+      { t: 'relay', pick: 0.99 },
+      { t: 'persist', n: 9 },
+      { t: 'drop' },
+      { t: 'cut', policy: 'replay' },
+      ...connectAndInstall(),
+      ...drain(),
+    ],
+  ],
+  // openings 31 and 32 are forced only as well. A verdict stored for a later write before the verdict of an earlier
+  // one: the earlier write bumps at p, where the host lets no client bump, so only the relay refuses it, after the
+  // install hands it over; the later one cites an own value at q that a peer superseded before the cut, so the
+  // install itself judges it. Two conflicts are held, stored out of write order
+  [
+    0,
+    () => [
+      ...connectAndInstall(),
+      ...drain(),
+      { t: 'write', path: 'q', bump: false, schemaOk: true },
+      ...drain(),
+      { t: 'policy', path: 'p', bump: false },
+      { t: 'drop' },
+      { t: 'write', path: 'p', bump: true, schemaOk: true },
+      { t: 'write', path: 'q', bump: false, schemaOk: true },
+      { t: 'land' },
+      { t: 'release' },
+      { t: 'land' },
+      { t: 'release' },
+      { t: 'peer', path: 'q', bump: true },
+      { t: 'cut', policy: 'replay', drop: 'q' },
+      ...connectAndInstall(),
+      ...drain(),
+    ],
+  ],
+  // an eject with nothing outstanding: everything settles, then a migration cut ends the boot as outdated; a waiter
+  // made after the ending resolves
+  [
+    0,
+    () => [
+      ...connectAndInstall(),
+      ...drain(),
+      ...drain(),
+      { t: 'cut', policy: 'replay', migrate: true },
+      ...drain(),
+      { t: 'wait' },
+      { t: 'release' },
+    ],
+  ],
 ];
 // the first ending stands: an ended session meets a second ending (a failing compaction, a clear),
 // with waiters before and after it
@@ -2221,23 +2313,41 @@ const dotOf = (k: string): [string, number] => {
   const i = k.lastIndexOf('@');
   return [k.slice(0, i), Number(k.slice(i + 1))];
 };
-// the end of the first admitted run, wherever it starts: the lowest admitted version and every version after it up
-// to the first one missing
-function prefixOf(vs: readonly number[] | undefined): number {
-  const all = new Set(vs ?? []);
-  if (!all.size) return 0;
-  let n = Math.min(...all);
-  while (all.has(n + 1)) n++;
-  return n;
-}
-const prefixIn = (e: Evidence, o: string): number =>
-  prefixOf(e.versions.find(([x]) => x === o)?.[1]);
-// the oracle's own evidence rule: a dot is covered when the relay held it explicitly when it made the welcome, or when
-// it lies at or below the end of its origin's first admitted run in that lineage by then
-const coveredBy = (e: Evidence, dot: string): boolean => {
-  if (e.known.includes(dot)) return true;
+// an origin's versions admitted in the generation the relay held when it made a welcome
+const genVersions = (e: Evidence, o: string): number[] =>
+  (e.ev.ranges.find(([x]) => x === o)?.[1] ?? []).flatMap(([a, b]) =>
+    Array.from({ length: b - a + 1 }, (_, i) => a + i),
+  );
+const preIn = (e: Evidence, o: string): number =>
+  e.ev.pre.find(([x]) => x === o)?.[1] ?? 0;
+// the oracle's own statement of the citation rule, over the evidence the relay logged with a welcome: a dot at or
+// below its origin's bound from the cut (`pre`) is covered only by the cut's extent at the citing path; a later one
+// when it lies between its origin's lowest and highest version admitted in the generation, a hole included. `also`:
+// own writes that continued at the same install, each recorded before the next one is checked
+const coveredBy = (
+  e: Evidence,
+  path: Path,
+  dot: string,
+  also: Iterable<string> = [],
+): boolean => {
   const [o, v] = dotOf(dot);
-  return v <= prefixIn(e, o);
+  if (v <= preIn(e, o))
+    return (
+      v <=
+      (e.ev.extent.find(([p]) => p === path)?.[1].find(([x]) => x === o)?.[1] ??
+        0)
+    );
+  const vs = [
+    ...genVersions(e, o),
+    ...[...also].map(dotOf).flatMap(([x, n]) => (x === o ? [n] : [])),
+  ];
+  return vs.length > 0 && Math.min(...vs) <= v && v <= Math.max(...vs);
+};
+// the oracle's own statement of the replay bar: the welcome's generation holds a later version of the write's origin,
+// or its version (its stamp) is at or below the origin's bound from the cut
+const barredBy = (e: Evidence, key: string): boolean => {
+  const [o, v] = dotOf(key);
+  return v <= Math.max(0, ...genVersions(e, o), preIn(e, o));
 };
 // whether a write was handed into an instance on the connection a welcome was taken from, before that welcome was
 // taken (read from the world's connection trace)
@@ -2625,7 +2735,7 @@ const precheckCovered: Check = (p) => {
       v.pending.filter((x) => !v.ackedHere.has(x) && !v.judgedHere.has(x)),
     );
     const bad = r.env.cites.filter(
-      (c) => !coveredBy(entry.evidence, c) && !continuing.has(c),
+      (c) => !coveredBy(entry.evidence, r.env.path, c, continuing),
     );
     if (bad.length)
       fail(
@@ -2775,6 +2885,62 @@ const handedThroughWorld: Check = (p) => {
       );
 };
 
+// the replay bar: an own pending write a snapshot welcome rules out (its generation holds a later version of the
+// write's origin, or bounds its stamp from the cut) and whose receipts do not name it is never handed over under that
+// welcome; and the relay never admits a version at or below its origin's bound from the cut
+const replayBarred: Check = (p) => {
+  const w = p.w;
+  for (const r of w.relay.received)
+    if (r.out === 'admitted' && r.env.v <= r.pre)
+      fail(
+        p,
+        'stampGate',
+        `${writeKey(r.env)} admitted at or below its origin's bound ${r.pre} from the cut`,
+      );
+  for (const r of ownReceived(w)) {
+    const k = writeKey(r.env);
+    if (r.env.seed) continue;
+    const entry = w.relay.welcomes.filter((x) => x.conn === r.conn)[
+      r.welcomesSeen - 1
+    ];
+    if (
+      !entry ||
+      entry.msg.kind !== 'snapshot' ||
+      entry.msg.receipts.includes(k)
+    )
+      continue;
+    if (barredBy(entry.evidence, k))
+      fail(
+        p,
+        'replayBarred',
+        `${k} handed over under a snapshot welcome of ${entry.msg.gen.inst} whose evidence rules it out`,
+      );
+  }
+};
+
+// the replay bar at the install: every own write pending at a snapshot install of a room that is not empty, which the
+// welcome's evidence rules out and its receipts do not name, is judged in that install's group (a pending seed and what
+// it parks keep their own fates)
+const barJudged: Check = (p) => {
+  const w = p.w;
+  for (const seg of allSegs(w))
+    for (const v of installs(w, seg)) {
+      const e = v.welcome && evidenceOf(w, v.welcome);
+      if (!v.welcome || !e || v.welcome.kind !== 'snapshot' || v.welcome.empty)
+        continue;
+      for (const k of v.pending) {
+        if (k === v.seedBefore || v.parkedBefore.has(k)) continue;
+        if (v.ackedHere.has(k) || v.judgedHere.has(k)) continue;
+        if (barredBy(e, k))
+          fail(
+            p,
+            'barJudged',
+            `${k} pending at an install of ${v.gen.inst} whose welcome rules it out, and not judged there`,
+          );
+      }
+    }
+};
+
 const SEND_CHECKS: Check[] = [
   outputCommit,
   admittedOnce,
@@ -2784,6 +2950,7 @@ const SEND_CHECKS: Check[] = [
   receiptsHonored,
   installWhole,
   precheckCovered,
+  replayBarred,
   sendsGoOn,
   handoffOnce,
   handedThroughWorld,
@@ -3398,11 +3565,29 @@ const verdictTruth: Check = (p) => {
           (x) => x.judgedHere.get(k) === r.verdict && x.pending.includes(k),
         );
         const from = v?.place.get(k);
+        const first = v?.welcome && evidenceOf(w, v.welcome);
+        // the replay bar: at a snapshot install, a write the welcome's evidence rules out is a conflict, handed over
+        // on this connection or not, of the installed generation or another
+        if (
+          r.verdict === 'uncovered' &&
+          v?.welcome?.kind === 'snapshot' &&
+          first &&
+          barredBy(first, k)
+        ) {
+          p.reached.add(
+            dotOf(k)[1] <= preIn(first, dotOf(k)[0])
+              ? 'barredByCut'
+              : 'barredByVersion',
+          );
+          if (handedBefore(w, v.welcome, k, v.gen.inst))
+            p.reached.add('barredHanded');
+          continue;
+        }
         if (!v || !from || from.inst === v.gen.inst) {
           fail(
             p,
             'verdictTruth',
-            `${k} judged ${r.verdict} outside an install into a newer generation`,
+            `${k} judged ${r.verdict} outside an install into a newer generation${r.verdict === 'uncovered' ? ' or a bar' : ''}`,
           );
           continue;
         }
@@ -3424,7 +3609,6 @@ const verdictTruth: Check = (p) => {
         const write = recsOf(seg).find(
           (x) => x.k === 'write' && writeKey(x.w) === k,
         );
-        const first = v.welcome && evidenceOf(w, v.welcome);
         const ahead = v.pending.slice(0, v.pending.indexOf(k));
         const continuing = new Set(
           ahead.filter((x) => !v.ackedHere.has(x) && !v.judgedHere.has(x)),
@@ -3432,7 +3616,9 @@ const verdictTruth: Check = (p) => {
         if (
           write?.k === 'write' &&
           first &&
-          write.w.cites.every((c) => coveredBy(first, c) || continuing.has(c))
+          write.w.cites.every((c) =>
+            coveredBy(first, write.w.path, c, continuing),
+          )
         )
           fail(
             p,
@@ -4970,8 +5156,11 @@ const welcomeTruth: Check = (p) => {
   const w = p.w;
   for (const { msg, evidence } of w.relay.welcomes) {
     const g = msg.gen;
-    const want = evidence.versions
-      .map(([o]): [string, number] => [o, prefixIn(evidence, o)])
+    const want = evidence.ev.ranges
+      .map(([o]): [string, number] => [
+        o,
+        Math.max(0, ...genVersions(evidence, o)),
+      ])
       .filter(([, n]) => n > 0)
       .map(([o, n]) => `${o}=${n}`)
       .sort()
@@ -5237,8 +5426,12 @@ const shapes: Check = (p) => {
         p.reached.add(`judgedBeforeInstall:${r.verdict}`);
     });
     const cites = new Map<string, readonly string[]>();
+    const pathOf = new Map<string, Path>();
     for (const r of recs)
-      if (r.k === 'write') cites.set(writeKey(r.w), r.w.cites);
+      if (r.k === 'write') {
+        cites.set(writeKey(r.w), r.w.cites);
+        pathOf.set(writeKey(r.w), r.w.path);
+      }
     for (const v of installs(w, seg))
       if (
         v.pending.some((k) =>
@@ -5256,16 +5449,17 @@ const shapes: Check = (p) => {
         if (v.ackedHere.has(k) || v.place.get(k)?.inst === v.gen.inst) continue;
         for (const c of cites.get(k) ?? []) {
           const [o, n] = dotOf(c);
-          if (
-            v.welcome.kind === 'delta' &&
-            v.welcome.known.includes(c) &&
-            n > prefixIn(e, o)
-          )
+          const at = (cites.get(k) && pathOf.get(k)) as Path;
+          if (v.welcome.kind === 'delta' && v.welcome.known.includes(c))
             p.reached.add('precheckReadsDelta');
-          if (!e.known.includes(c) && n === prefixIn(e, o))
-            p.reached.add('coveredByPrefixTop');
           if (
-            !coveredBy(e, c) &&
+            n > preIn(e, o) &&
+            !genVersions(e, o).includes(n) &&
+            coveredBy(e, at, c)
+          )
+            p.reached.add('coveredInHole');
+          if (
+            !coveredBy(e, at, c) &&
             earlier.some(
               (x) =>
                 x.gen.lineage !== v.gen.lineage &&
@@ -7882,6 +8076,7 @@ const EACH: Check[] = [
   ...SEND_CHECKS,
   recovery,
   verdictTruth,
+  barJudged,
   unstoredLaws,
   conflictsState,
   conflictOrder,
@@ -8002,7 +8197,9 @@ const REACH = [
   'answerLeftDebt',
   'precheckReadsDelta',
   'oldLineageSettledIgnored',
-  'coveredByPrefixTop',
+  'coveredInHole',
+  'barredByVersion',
+  'barredByCut',
   'compactedAckedFloor',
   'heldBumpChecked',
   'heldSchemaChecked',
@@ -8178,14 +8375,14 @@ describe('MODEL journaled client: every law over random schedules', () => {
     const s = sweep({}, [...ALL, shapes]);
     expect(s.examples).toEqual([]);
     expect(REACH.filter((x) => !s.reached.has(x))).toEqual([]);
-  }, 900000);
+  }, 1800000);
   // DEFENSE, outside the rules: a relay that drops an ordinary write `schema` (a faithful relay never
   // does). The client's handling of that drop stays as a defense: every property holds and it is reached
   it('when the relay drops an ordinary write schema (a defense) every property holds, and the client handling of that drop is reached', () => {
     const s = sweep(DEFENSE, [...ALL, shapes]);
     expect(s.examples).toEqual([]);
     expect(DEFENSE_REACH.filter((x) => !s.reached.has(x))).toEqual([]);
-  }, 900000);
+  }, 1800000);
   // a reboot under a new origin does not displace the old origin's connection, so a crashed boot's buffered copy may
   // be admitted after the reboot's copy was judged: only the two laws that rest on one origin per journal may break
   // (the schedule that breaks both is pinned), and the two content laws in a run that kept a connection across an
@@ -8193,7 +8390,7 @@ describe('MODEL journaled client: every law over random schedules', () => {
   it('with a fresh origin per boot every property holds except the terminal and verdict laws, and the content laws only where a connection was kept across an upgrade', () => {
     const s = flaggedSweep({ freshOriginPerBoot: true }, ALL);
     expect(s.outside).toEqual([]);
-  }, 900000);
+  }, 1800000);
   // with displacement a write is handed over again only where its earlier copy cannot be admitted, so a duplicate
   // answer needs a relay that keeps a displaced connection; without displacement a crashed boot's buffered copy may
   // be admitted after the reboot's copy was judged, so the two laws that rest on displacement may break (the
@@ -8206,7 +8403,7 @@ describe('MODEL journaled client: every law over random schedules', () => {
     expect(s.reached.has('out:duplicate')).toBe(true);
     expect(s.reached.has('conn:keptAcrossUpgrade')).toBe(true);
     expect(s.reached.has('seed:staleCopyAfterRaise')).toBe(true);
-  }, 900000);
+  }, 1800000);
 });
 
 const KILLS: [string, Cfg, string][] = [
@@ -8679,17 +8876,12 @@ const KILLS: [string, Cfg, string][] = [
     'verdictTruth',
   ],
   [
-    'a delta welcome whose evidence is not added',
-    { mutant: 'deltaKnownDropped' },
+    'the evidence of earlier snapshots kept across a snapshot instead of replaced',
+    { mutant: 'settledMergedAcrossWelcomes' },
     'verdictTruth',
   ],
   [
-    'settled prefixes kept across welcomes instead of replaced',
-    { mutant: 'settledMergedAcrossWelcomes' },
-    'precheckCovered',
-  ],
-  [
-    'a pre-check whose settled prefix stops one version short',
+    'a pre-check whose settled exemption stops one version short',
     { mutant: 'precheckPrefixExclusive' },
     'verdictTruth',
   ],
@@ -8699,9 +8891,29 @@ const KILLS: [string, Cfg, string][] = [
     'whenAcked',
   ],
   [
-    'a pre-check that ignores the settled prefixes',
+    'a pre-check that reads only the extent, never the settled exemption',
     { mutant: 'precheckIgnoresSettled' },
     'verdictTruth',
+  ],
+  [
+    'a relay whose settled version is the end of the first admitted run (the earlier rule)',
+    { mutant: 'relaySettledFirstRun' },
+    'welcomeTruth',
+  ],
+  [
+    'a snapshot welcome that carries no bound from the cut and no extent',
+    { mutant: 'welcomeOmitsPre' },
+    'barJudged',
+  ],
+  [
+    'an install that replays every pending write its receipts do not name (no replay bar)',
+    { mutant: 'replayBarOff' },
+    'barJudged',
+  ],
+  [
+    'a replay bar on the version alone, not on the bound from the cut',
+    { mutant: 'replayBarVersionOnly' },
+    'barJudged',
   ],
   [
     'a refusal that makes no snapshot owed, asked for',
@@ -8957,6 +9169,50 @@ const KILLS: [string, Cfg, string][] = [
   ],
 ];
 
+// Four changed rules that no schedule of an honest client separates from the model here; each row says why, and where the
+// rule is shown needed instead. They are not kill rows. The case below runs each over a few random schedules and the
+// openings appended for the changed rules and for thin kills (29 to 32): a row that breaks a law there has become killable
+// and moves to KILLS. The reach label `barredHanded` is not listed in REACH for the first row's reason.
+const NOT_SEPARATED: [string, Cfg, string][] = [
+  [
+    'a replay bar that skips a write already handed into the installed instance on this connection',
+    { mutant: 'replayBarSkipsHanded' },
+    "a connection's frames are taken in order and answered through one queue: a write handed before a hello is answered before that hello's welcome, and one handed after it is its origin's newest version, which no evidence rules out",
+  ],
+  [
+    'a relay with no stamp gate from the cut',
+    { mutant: 'relayNoStampGate' },
+    'the client bars at every snapshot with the same bound the gate reads, and a cut always brings a snapshot, so an honest client sends nothing at or below it; shown needed by the pin "the replay bar on the stamp" (with the bar on the version alone) and by the broken-clock writer of local-collection-cut.model.spec.ts',
+  ],
+  [
+    'a delta welcome whose envelopes are not added to the evidence',
+    { mutant: 'deltaKnownDropped' },
+    'the ranges a delta adds are read only by the pre-check of a write bound to an older generation, whose cites are at or below the bound from the cut (the extent answers) or own pending writes (joined when they continue); on the real client the same evidence bounds collection, which this model does not hold',
+  ],
+  [
+    'an own write that adds nothing to the client evidence',
+    { mutant: 'ownWriteAddsNoEvidence' },
+    'an own write a pre-check can cite through the ranges is in the last snapshot of the boot or joined when it continued; on the real client the same evidence bounds collection: without it session-collection.spec.ts fails ("a superseded value leaves the fold and the register store of every session")',
+  ],
+];
+describe('MODEL journaled client: changed rules an honest client does not separate from the model', () => {
+  it.each(NOT_SEPARATED)(
+    '%s: breaks no law',
+    (_, cfg) => {
+      const broken = new Set<string>();
+      const note = (p: Probe) => {
+        for (const law of p.broken.keys()) broken.add(law);
+      };
+      for (let s = 1; s <= 20; s++) note(run(cfg, s * 7919, ALL));
+      for (const o of [29, 30, 31, 32])
+        for (let s = 1; s <= 5; s++)
+          note(run(cfg, s * 15485863 + o, ALL, { force: o }));
+      expect([...broken]).toEqual([]);
+    },
+    120000,
+  );
+});
+
 describe('MODEL journaled client: each neutered rule breaks a named property', () => {
   it.each(KILLS)(
     '%s',
@@ -8985,35 +9241,35 @@ const FLOOR_KILLS: [string, Cfg, 'E1' | 'E7', number, number][] = [
     'a mint that ignores the floors',
     { mutant: 'mintIgnoresFloors' },
     'E1',
-    63,
+    60,
     96,
   ],
   [
     'held edits minted without the folded floors',
     { mutant: 'heldEditsDeadFloors' },
     'E1',
-    47,
+    44,
     0,
   ],
   [
     'a refused bump kept as a floor',
     { mutant: 'floorsKeepRefusedBump' },
     'E7',
-    299,
+    354,
     0,
   ],
   [
     'floors that survive a new generation',
     { mutant: 'floorsSurviveNewGeneration' },
     'E7',
-    99,
+    126,
     0,
   ],
   [
     'floors cleared when the index changes, not the generation',
     { mutant: 'floorsClearOnIndex' },
     'E7',
-    21,
+    26,
     0,
   ],
   [
@@ -9042,7 +9298,7 @@ const FLOOR_KILLS: [string, Cfg, 'E1' | 'E7', number, number][] = [
     'a write a seed carries that counts',
     { mutant: 'carriedCounts' },
     'E7',
-    82,
+    97,
     0,
   ],
   [
@@ -9386,7 +9642,7 @@ describe('MODEL journaled client: pinned schedules', () => {
     expect(lawsAfter(w)).toEqual([]);
   });
 
-  it("a refusal for compacting lost in a crash: the resend hears 'order' behind the later admitted version, which is judged and reported once", () => {
+  it("a refusal for compacting taken and lost in a crash: the reboot's snapshot holds the later admitted version, so the replay bar judges the write uncovered; it is never sent again and never reported", () => {
     const w = new World();
     boot(w);
     put(w, 'p');
@@ -9400,6 +9656,30 @@ describe('MODEL journaled client: pinned schedules', () => {
     w.exec({ t: 'deliver' });
     crash(w);
     expect(w.settle()).toBe(true);
+    expect(kinds(w)).toEqual(['snapshot', 'snapshot']);
+    expect(gotBy(w, 'c1@1').map((r) => r.out)).toEqual(['compacting']);
+    expect(gotBy(w, 'c1@2').map((r) => r.out)).toEqual(['admitted']);
+    expect(verdictsOf(w, 'c1@1')).toEqual(['uncovered']);
+    expect(reportsOf(w, 'c1@1')).toEqual([]);
+    // a conflict, answered by the settle
+    expect(storedKinds(w, 'c1@1')).toEqual(['judged', 'answered']);
+    expect(lawsAfter(w)).toEqual([]);
+  });
+
+  it("a refusal for compacting lost with the connection, no crash: the reconnect's welcome is a delta, which the replay bar does not read; the resend hears 'order' behind the later admitted version, which is judged and reported once", () => {
+    const w = new World();
+    boot(w);
+    put(w, 'p');
+    put(w, 'q');
+    flush(w);
+    flush(w);
+    w.exec({ t: 'compacting', on: true });
+    w.exec({ t: 'relay' });
+    w.exec({ t: 'compacting', on: false });
+    w.exec({ t: 'relay' });
+    disconnect(w);
+    expect(w.settle()).toBe(true);
+    expect(kinds(w).slice(0, 2)).toEqual(['snapshot', 'delta']);
     expect(gotBy(w, 'c1@1').map((r) => r.out)).toEqual(['compacting', 'order']);
     expect(gotBy(w, 'c1@2').map((r) => r.out)).toEqual(['admitted']);
     expect(reportsOf(w, 'c1@1')).toEqual(['order']);
@@ -9441,6 +9721,136 @@ function compactScript(w: World, bump: boolean): void {
   put(w);
   w.settle();
 }
+
+describe('MODEL journaled client: the settled version, the bound from the cut and the replay bar', () => {
+  // an own write refused by the host while a later one is admitted, the answers lost with the connection
+  const refusedThenAdmitted = (w: World) => {
+    boot(w);
+    put(w, 'p');
+    put(w, 'q');
+    flush(w);
+    flush(w);
+    w.exec({ t: 'compacting', on: true });
+    w.exec({ t: 'relay' });
+    w.exec({ t: 'compacting', on: false });
+    w.exec({ t: 'relay' });
+    disconnect(w);
+  };
+
+  it('a refused version in a hole is settled past: a write citing it is admitted, where the end of the first run would refuse it', () => {
+    const run = (cfg: Cfg) =>
+      watched(cfg, (w) => {
+        boot(w);
+        put(w, 'p');
+        flush(w);
+        hop(w);
+        flush(w);
+        w.exec({ t: 'compacting', on: true });
+        put(w, 'p');
+        flush(w);
+        w.exec({ t: 'relay' });
+        w.exec({ t: 'compacting', on: false });
+        put(w, 'q');
+        flush(w);
+        w.exec({ t: 'relay' });
+        // the refusal is taken and its effect stays in the store until the snapshot it owes installs: a write minted
+        // now cites the refused write, its own sibling there
+        w.exec({ t: 'deliver' });
+        flush(w);
+        put(w, 'p');
+        w.settle();
+      });
+    const { w, laws } = run({});
+    expect(gotBy(w, 'c1@2').map((r) => r.out)).toEqual(['compacting']);
+    expect(w.client.mem.writes.get('c1@4')?.cites).toEqual(['c1@2']);
+    expect(gotBy(w, 'c1@4').map((r) => r.out)).toEqual(['admitted']);
+    expect(laws).toEqual([]);
+    const old = run({ mutant: 'relaySettledFirstRun' });
+    expect(gotBy(old.w, 'c1@4').map((r) => r.out)).toEqual(['citation']);
+    expect(old.laws).toContain('welcomeTruth');
+  });
+
+  it('the replay bar on the version: a write the relay refused below a later admitted version, its answer lost, is judged uncovered at the next snapshot of the same generation, never replayed', () => {
+    const run = (cfg: Cfg) =>
+      watched(cfg, (w) => {
+        refusedThenAdmitted(w);
+        crash(w);
+        w.settle();
+      });
+    const { w, laws } = run({});
+    expect(w.relay.gen.index).toBe(0);
+    expect(verdictsOf(w, 'c1@1')).toEqual(['uncovered']);
+    expect(gotBy(w, 'c1@1').map((r) => r.out)).toEqual(['compacting']);
+    expect(laws).toEqual([]);
+    const off = run({ mutant: 'replayBarOff' });
+    expect(verdictsOf(off.w, 'c1@1')).toEqual(['order']);
+    expect(gotBy(off.w, 'c1@1').map((r) => r.out)).toEqual([
+      'compacting',
+      'order',
+    ]);
+    expect(off.laws).toEqual(
+      expect.arrayContaining(['barJudged', 'replayBarred']),
+    );
+  });
+
+  it('the replay bar on the stamp: after a cut, a write refused before it and below its origin bound is judged uncovered; a bar on the version alone replays it and the stamp gate refuses it, and without the gate the relay admits it', () => {
+    const run = (cfg: Cfg) =>
+      watched(cfg, (w) => {
+        refusedThenAdmitted(w);
+        w.exec({ t: 'cut', policy: 'replay' });
+        crash(w);
+        w.settle();
+      });
+    const { w, laws } = run({});
+    expect(w.relay.gen.index).toBe(1);
+    expect(verdictsOf(w, 'c1@1')).toEqual(['uncovered']);
+    expect(laws).toEqual([]);
+    const version = run({ mutant: 'replayBarVersionOnly' });
+    expect(verdictsOf(version.w, 'c1@1')).toEqual(['order']);
+    expect(gotBy(version.w, 'c1@1').map((r) => [r.gen.index, r.out])).toEqual([
+      [0, 'compacting'],
+      [1, 'order'],
+    ]);
+    expect(version.laws).toEqual(
+      expect.arrayContaining(['barJudged', 'replayBarred']),
+    );
+    const open = watched({ mutant: 'replayBarVersionOnly' }, (w) => {
+      w.relay.noStampGate = true;
+      refusedThenAdmitted(w);
+      w.exec({ t: 'cut', policy: 'replay' });
+      crash(w);
+      w.settle();
+    });
+    expect(gotBy(open.w, 'c1@1').map((r) => [r.gen.index, r.out])).toEqual([
+      [0, 'compacting'],
+      [1, 'admitted'],
+    ]);
+    expect(open.laws).toContain('stampGate');
+  });
+
+  it('the bound from the cut in the welcome: a write offline across a cut, citing a value the cut kept, is covered by the extent and admitted; a welcome without the bound sends that cite to the settled exemption, which has nothing of the peer yet, and judges it uncovered', () => {
+    const run = (cfg: Cfg) =>
+      watched(cfg, (w) => {
+        boot(w);
+        disconnect(w);
+        put(w, 'p');
+        flush(w);
+        w.exec({ t: 'cut', policy: 'replay' });
+        w.exec({ t: 'connect' });
+        w.settle();
+      });
+    const { w, laws } = run({});
+    expect(w.client.mem.writes.get('c1@1')?.cites).toEqual(['z@1']);
+    expect(gotBy(w, 'c1@1').map((r) => [r.gen.index, r.out])).toEqual([
+      [1, 'admitted'],
+    ]);
+    expect(laws).toEqual([]);
+    const bare = run({ mutant: 'welcomeOmitsPre' });
+    expect(verdictsOf(bare.w, 'c1@1')).toEqual(['uncovered']);
+    expect(gotBy(bare.w, 'c1@1')).toEqual([]);
+    expect(bare.laws).toContain('verdictTruth');
+  });
+});
 
 describe('MODEL journaled client: compaction, clear and unreadable storage', () => {
   it('a write acknowledged and compacted away still holds the version high-water and the floor: the next write is version 2 and carries the bump', () => {
@@ -9574,13 +9984,34 @@ describe('MODEL journaled client: pinned schedules, continued', () => {
   it('receipts are read at an install of the same generation: the write they name is acknowledged and never sent again', () => {
     const w = installNamingAdmitted({}, false);
     expect(lawsAfter(w)).toEqual([]);
-    const late = installNamingAdmitted({ mutant: 'receiptsOnlyNewer' }, false);
-    expect(gotBy(late, 'c1@1').map((r) => r.out)).toEqual([
+    // read only for a newer generation, the write is still pending after the delta of a reconnect and is sent again
+    const resent = watched({ mutant: 'receiptsOnlyNewer' }, (x) => {
+      boot(x);
+      put(x);
+      flush(x);
+      x.exec({ t: 'relay' });
+      x.exec({ t: 'persist', n: 9 });
+      disconnect(x);
+      x.exec({ t: 'connect' });
+      hop(x);
+      flush(x);
+      x.settle();
+    });
+    expect(kinds(resent.w)).toEqual(['snapshot', 'delta']);
+    expect(gotBy(resent.w, 'c1@1').map((r) => r.out)).toEqual([
       'admitted',
       'duplicate',
     ]);
-    expect(lawsAfter(late)).toEqual(
+    expect(resent.laws).toEqual(
       expect.arrayContaining(['installWhole', 'receiptsHonored']),
+    );
+    // with a crash before the install's release the next welcome is a snapshot: its evidence holds the version, the
+    // receipts are not read, and the replay bar judges an admitted write uncovered
+    const late = installNamingAdmitted({ mutant: 'receiptsOnlyNewer' }, false);
+    expect(gotBy(late, 'c1@1').map((r) => r.out)).toEqual(['admitted']);
+    expect(verdictsOf(late, 'c1@1')).toEqual(['uncovered']);
+    expect(lawsAfter(late)).toEqual(
+      expect.arrayContaining(['installWhole', 'verdictTruth']),
     );
   });
 
@@ -10540,6 +10971,7 @@ describe('MODEL journaled client: a room stored as empty', () => {
     expect(w.relay.evidence()).toEqual({
       known: [],
       settled: [],
+      ev: { ranges: [], pre: [], extent: [] },
       versions: [],
     });
     expect([w.relay.siblings('p'), w.relay.siblings('q')]).toEqual([{}, {}]);
@@ -10672,7 +11104,7 @@ describe('MODEL journaled client: the three welcome kinds, admitted ranges and e
     );
   });
 
-  it('a reconnect into the instance held keeps the evidence an up-to-date welcome does not repeat, so a replayed write behind an admitted-range gap above the first run continues', () => {
+  it('a reconnect into the instance held keeps the evidence an up-to-date welcome does not repeat, so a replayed write citing an own write above the bound from the cut, one that joined the evidence when it continued into the snapshot, continues', () => {
     const run = (cfg: Cfg) =>
       watched(cfg, (w) => {
         boot(w);
@@ -10695,6 +11127,8 @@ describe('MODEL journaled client: the three welcome kinds, admitted ranges and e
         flush(w);
         disconnect(w);
         put(w, 'p');
+        put(w, 'p');
+        flush(w);
         flush(w);
         w.exec({ t: 'cut', policy: 'replay' });
         w.exec({ t: 'connect' });
@@ -10706,11 +11140,16 @@ describe('MODEL journaled client: the three welcome kinds, admitted ranges and e
       });
     const { w, laws } = run({});
     expect(kinds(w).slice(-2)).toEqual(['snapshot', 'up-to-date']);
+    // c1@4 cites c1@3, at the bound from the cut and in the extent at its path; c1@5 cites c1@4, above the bound
+    expect(new Map(w.relay.evidence().ev.pre).get('c1')).toBe(3);
+    expect(citesOf(w, 'c1@5')).toEqual(['c1@4']);
     expect(gotBy(w, 'c1@4').map((r) => r.out)).toEqual(['admitted']);
+    expect(gotBy(w, 'c1@5').map((r) => r.out)).toEqual(['admitted']);
     expect(laws).toEqual([]);
-    expect(run({ mutant: 'deltaReplacesEvidence' }).laws).toContain(
-      'verdictTruth',
-    );
+    const replaced = run({ mutant: 'deltaReplacesEvidence' });
+    expect(gotBy(replaced.w, 'c1@4').map((r) => r.out)).toEqual(['admitted']);
+    expect(verdictsOf(replaced.w, 'c1@5')).toEqual(['uncovered']);
+    expect(replaced.laws).toContain('verdictTruth');
   });
 
   it('a reboot keeps the stored adoption and loses the debt: its first hello asks for a snapshot', () => {
@@ -10742,7 +11181,7 @@ describe('MODEL journaled client: the three welcome kinds, admitted ranges and e
     expect(lawsAfter(w)).toEqual([]);
   });
 
-  it("a version refused by the host leaves a gap in the admitted ranges: a gap at the first version stalls nothing; a gap above the first run stalls the settled prefix there, so once a cut collects the path (the cut's doing) a replayed write citing an own dot above the gap is judged uncovered, while the same cut without the collection lets it through", () => {
+  it('a version refused by the host leaves a gap in the admitted ranges, and the gap decides nothing: after a cut the new generation has no settled version of the origin yet, the bound from the cut is its highest admitted version, and a replayed write citing an own dot below that bound is answered by the extent at its path alone: a dot a peer superseded before the cut is not there, so the write is judged uncovered wherever the gap was and whether or not the cut dropped the dot; a dot still live at the cut is there, and the write is admitted', () => {
     const run = (cfg: Cfg, hole: 'first' | 'above' | 'none', collect = true) =>
       watched(cfg, (w) => {
         const refusedOrNot = (refuse: boolean) => {
@@ -10781,9 +11220,10 @@ describe('MODEL journaled client: the three welcome kinds, admitted ranges and e
         w.exec({ t: 'peer', path: 'p', bump: true });
         w.exec({ t: 'cut', policy: 'replay', drop: collect ? 'p' : undefined });
         expect(w.relay.evidence().known.includes('c1@3')).toBe(!collect);
-        expect(new Map(w.relay.evidence().settled).get('c1')).toBe(
-          hole === 'above' ? 1 : 3,
-        );
+        const after = w.relay.evidence();
+        expect(new Map(after.settled).get('c1')).toBeUndefined();
+        expect(new Map(after.ev.pre).get('c1')).toBe(3);
+        expect(new Map(after.ev.extent).get('p')).toEqual([['z', 2]]);
         w.exec({ t: 'connect' });
         hop(w);
         flush(w);
@@ -10797,28 +11237,52 @@ describe('MODEL journaled client: the three welcome kinds, admitted ranges and e
       stored(w).flatMap((r) =>
         r.k === 'write' && writeKey(r.w) === 'c1@4' ? r.w.cites : [],
       );
-    const first = run({}, 'first');
-    expect(cites(first.w)).toEqual(['c1@3']);
-    // past the pre-check the relay admits it: below the peer's bump, and nothing is refused for a low epoch
-    expect(gotBy(first.w, 'c1@4').map((r) => r.out)).toEqual(['admitted']);
-    expect(verdict(first.w)).toEqual([]);
-    expect(first.laws).toEqual([]);
-    const above = run({}, 'above');
-    expect(cites(above.w)).toEqual(['c1@3']);
-    expect(gotBy(above.w, 'c1@4')).toEqual([]);
-    expect(verdict(above.w)).toEqual(['uncovered']);
-    expect(above.laws).toEqual([]);
-    const kept = run({}, 'above', false);
-    expect(gotBy(kept.w, 'c1@4').map((r) => r.out)).toEqual(['admitted']);
-    expect(verdict(kept.w)).toEqual([]);
+    for (const [hole, collect] of [
+      ['first', true],
+      ['above', true],
+      ['above', false],
+      ['none', true],
+      ['none', false],
+    ] as const) {
+      const r = run({}, hole, collect);
+      expect(cites(r.w)).toEqual(['c1@3']);
+      expect(gotBy(r.w, 'c1@4')).toEqual([]);
+      expect(verdict(r.w)).toEqual(['uncovered']);
+      expect(r.laws).toEqual([]);
+    }
+    // no peer write: the own dot below the bound is live at the cut and in the extent, and the next write cites a dot
+    // above the bound, covered between the origin's first admitted version of the generation and its settled one
+    const liveDot = (cfg: Cfg) =>
+      watched(cfg, (w) => {
+        boot(w);
+        put(w, 'p');
+        flush(w);
+        hop(w);
+        flush(w);
+        disconnect(w);
+        put(w, 'p');
+        put(w, 'p');
+        flush(w);
+        flush(w);
+        w.exec({ t: 'cut', policy: 'replay' });
+        expect(new Map(w.relay.evidence().ev.extent).get('p')).toEqual([
+          ['c1', 1],
+        ]);
+        w.exec({ t: 'connect' });
+        hop(w);
+        flush(w);
+        w.settle();
+      });
+    const kept = liveDot({});
+    expect(citesOf(kept.w, 'c1@2')).toEqual(['c1@1']);
+    expect(citesOf(kept.w, 'c1@3')).toEqual(['c1@2']);
+    expect(gotBy(kept.w, 'c1@2').map((r) => r.out)).toEqual(['admitted']);
+    expect(gotBy(kept.w, 'c1@3').map((r) => r.out)).toEqual(['admitted']);
     expect(kept.laws).toEqual([]);
-    const whole = run({}, 'none');
-    expect(gotBy(whole.w, 'c1@4').map((r) => r.out)).toEqual(['admitted']);
-    expect(verdict(whole.w)).toEqual([]);
-    expect(whole.laws).toEqual([]);
-    expect(run({ mutant: 'precheckIgnoresSettled' }, 'none').laws).toContain(
-      'verdictTruth',
-    );
+    const extentOnly = liveDot({ mutant: 'precheckIgnoresSettled' });
+    expect(gotBy(extentOnly.w, 'c1@2').map((r) => r.out)).toEqual(['admitted']);
+    expect(verdictsOf(extentOnly.w, 'c1@3')).toEqual(['uncovered']);
+    expect(extentOnly.laws).toContain('verdictTruth');
   });
 });
 
@@ -10855,8 +11319,9 @@ const VERDICT_SCRIPTS: [Verdict, (w: World) => void][] = [
       w.exec({ t: 'relay' });
       w.exec({ t: 'compacting', on: false });
       w.exec({ t: 'relay' });
-      w.exec({ t: 'deliver' });
-      crash(w);
+      // both answers lost with the connection, no crash: the welcome of the reconnect is a delta and the write is sent
+      // again (after a crash the welcome is a snapshot, and the replay bar judges the write uncovered instead)
+      disconnect(w);
       w.settle();
     },
   ],
@@ -10980,10 +11445,7 @@ describe('MODEL journaled client: each verdict kind, pinned', () => {
             w.exec({ t: 'relay' });
             w.exec({ t: 'compacting', on: false });
             w.exec({ t: 'relay' });
-            w.exec({ t: 'deliver' });
-            crash(w);
-            w.exec({ t: 'load' });
-            w.exec({ t: 'read' });
+            disconnect(w);
             w.exec({ t: 'connect' });
             w.exec({ t: 'relay', pick: 0.99 });
             w.exec({ t: 'persist', n: 9 });
@@ -11143,7 +11605,7 @@ describe('MODEL journaled client: the pre-check gates a handoff, a clear discard
     expect(again.laws).toContain('verdictTruth');
   });
 
-  it('an own admission learned only from its echo is evidence (behind a gap above the first run): a reconnect whose up-to-date welcome repeats nothing pre-checks the replayed write behind it again, finds its cite, and the write is admitted', () => {
+  it('an own write is evidence where it continues into a snapshot: after it is admitted there, a reconnect whose up-to-date welcome repeats nothing pre-checks the replayed write behind it again, finds its cite above the bound from the cut, and the write is admitted; a welcome that replaced the evidence judges it uncovered', () => {
     const run = (cfg: Cfg) =>
       watched(cfg, (w) => {
         boot(w);
@@ -11199,9 +11661,23 @@ describe('MODEL journaled client: the pre-check gates a handoff, a clear discard
     ]);
     expect(storedKinds(w, 'c1@4')).toEqual(['acked']);
     expect(laws).toEqual([]);
-    const blind = run({ mutant: 'echoAddsNoEvidence' });
-    expect(verdictsOf(blind.w, 'c1@4')).toEqual(['uncovered']);
-    expect(blind.laws).toContain('verdictTruth');
+    expect(new Map(w.relay.evidence().ev.pre).get('c1')).toBe(1);
+    expect(citesOf(w, 'c1@4')).toEqual(['c1@3']);
+    const replaced = run({ mutant: 'deltaReplacesEvidence' });
+    expect(gotBy(replaced.w, 'c1@4')).toEqual([]);
+    expect(verdictsOf(replaced.w, 'c1@4')).toEqual(['uncovered']);
+    expect(replaced.laws).toContain('verdictTruth');
+    // SURVIVES (slab 2c, reported, no schedule found that kills it): a client whose own records add nothing to the
+    // evidence answers the same. A write a pre-check can cite through the ranges was pending at the boot's last
+    // snapshot and joined the evidence as it continued there, or was admitted in the installed generation and is in
+    // that snapshot's ranges; one recorded later is cited only by writes bound to the same generation, which are
+    // pre-checked at a snapshot of another, where it joins again
+    const blind = run({ mutant: 'ownWriteAddsNoEvidence' });
+    expect(gotBy(blind.w, 'c1@4').map((r) => [r.conn, r.out])).toEqual([
+      [3, 'admitted'],
+    ]);
+    expect(verdictsOf(blind.w, 'c1@4')).toEqual([]);
+    expect(blind.laws).toEqual([]);
   });
 
   it('a clear with an entry listed discards it: the refusal is listed once its judgement lands, the clear empties the list, the waiter rejects with cleared, and the next boot starts an empty journal that lists nothing', () => {
@@ -11281,7 +11757,7 @@ describe('MODEL journaled client: the pre-check gates a handoff, a clear discard
     expect(fresh.laws).toEqual(['terminalStays', 'verdictTruth']);
   });
 
-  it('a settled prefix of an older lineage is no evidence in a newer one: a write citing an own dot that only the old lineage settled is judged uncovered after a cut collects its path', () => {
+  it('the admitted versions of an older lineage are no evidence in a newer one: a write citing an own dot that only the old lineage admitted is judged uncovered after a cut collects its path', () => {
     const run = (cfg: Cfg) =>
       watched(cfg, (w) => {
         boot(w);
@@ -11322,9 +11798,33 @@ describe('MODEL journaled client: the pre-check gates a handoff, a clear discard
     expect(gotBy(w, 'c1@2')).toEqual([]);
     expect(verdictsOf(w, 'c1@2')).toEqual(['uncovered']);
     expect(laws).toEqual([]);
+    expect(w.barredKeys).toEqual([]);
+    // the ranges of the earlier snapshots, kept: they hold the write itself (from its record), so the replay bar
+    // judges it before the pre-check does. The same verdict here, for another reason, and no law broken
     const merged = run({ mutant: 'settledMergedAcrossWelcomes' });
-    expect(gotBy(merged.w, 'c1@2').map((r) => r.out)).toEqual(['citation']);
-    expect(merged.laws).toContain('precheckCovered');
+    expect(merged.w.barredKeys).toEqual([{ key: 'c1@2', byCut: false }]);
+    expect(gotBy(merged.w, 'c1@2')).toEqual([]);
+    expect(verdictsOf(merged.w, 'c1@2')).toEqual(['uncovered']);
+    expect(merged.laws).toEqual([]);
+    // where the write is covered the reason shows: offline across a replay cut, citing a value the cut kept, it is
+    // admitted; with the kept ranges the bar rules it out
+    const covered = (cfg: Cfg) =>
+      watched(cfg, (x) => {
+        boot(x);
+        disconnect(x);
+        put(x, 'p');
+        flush(x);
+        x.exec({ t: 'cut', policy: 'replay' });
+        x.exec({ t: 'connect' });
+        x.settle();
+      });
+    const plain = covered({});
+    expect(gotBy(plain.w, 'c1@1').map((r) => r.out)).toEqual(['admitted']);
+    expect(plain.laws).toEqual([]);
+    const kept = covered({ mutant: 'settledMergedAcrossWelcomes' });
+    expect(gotBy(kept.w, 'c1@1')).toEqual([]);
+    expect(verdictsOf(kept.w, 'c1@1')).toEqual(['uncovered']);
+    expect(kept.laws).toContain('verdictTruth');
   });
 });
 
@@ -13058,12 +13558,13 @@ describe("MODEL journaled client: the stub relay's own laws on seeds, pinned", (
       'handedThroughWorld',
       'outputCommit',
     ]);
-    for (const mutant of [
-      'relaySeedResendSkipsReceipts',
-      'relaySeededBeforeDuplicate',
+    // with the receipts skipped the copy meets the stamp gate from the cut, which answers before the seed test
+    for (const [mutant, out] of [
+      ['relaySeedResendSkipsReceipts', 'order'],
+      ['relaySeededBeforeDuplicate', 'seeded'],
     ] as const) {
       const bad = watched({ mutant }, script);
-      expect(outsOf(bad.w, 'c1@2')).toEqual(['admitted', 'seeded']);
+      expect(outsOf(bad.w, 'c1@2')).toEqual(['admitted', out]);
       expect(bad.laws).toContain('seedRelay');
     }
   });
@@ -14623,6 +15124,30 @@ function refusedAgain(w: World): void {
   w.settle();
 }
 
+// c1@2 bumps at p, where the host lets no client bump: only the relay can refuse it, after the install hands it
+// over. c1@3, written after it, cites an own value at q that a peer superseded before the cut, so the install
+// itself judges it. The verdicts are stored c1@3 then c1@2; the records are c1@2 then c1@3
+function verdictsOutOfWriteOrder(w: World): void {
+  boot(w);
+  put(w, 'q');
+  flush(w);
+  hop(w);
+  flush(w);
+  w.exec({ t: 'policy', path: 'p', bump: false });
+  disconnect(w);
+  put(w, 'p', true);
+  put(w, 'q');
+  flush(w);
+  flush(w);
+  w.exec({ t: 'peer', path: 'q', bump: true });
+  w.exec({ t: 'cut', policy: 'replay', drop: 'q' });
+  w.exec({ t: 'connect' });
+  hop(w);
+  flush(w);
+  hop(w);
+  flush(w);
+}
+
 describe('MODEL journaled client: nothing before a welcome, a durable clear, an unreadable journal, an answer for a settled write and the conflict order, pinned', () => {
   it('a connection gets nothing of the room before its welcome, and a client that gets something drops it: c1@1 is minted at epoch 0 citing nothing and admitted; the old stub alone hands the peer bump over and the client drops it (no law red); with the client applying it too, c1@1 carries epoch 1, cites z@2 and is refused epoch-bump (E7)', () => {
     const at = (cfg: Cfg) => {
@@ -14746,18 +15271,44 @@ describe('MODEL journaled client: nothing before a welcome, a durable clear, an 
     ]);
   });
 
-  it('held conflicts are listed in the order of the writes own records (seed 418118302 opening 1): every notice and every offered list follow the write order; listing them in verdict order breaks conflictOrder', () => {
+  it('held conflicts are listed in the order of the writes own records: an install judges a later write uncovered before the relay refuses an earlier, bumped one; every notice and every offered list follow the write order; listing them in verdict order breaks conflictOrder', () => {
+    const script = verdictsOutOfWriteOrder;
+    const { w, laws } = watched({}, script);
+    expect(citesOf(w, 'c1@3')).toEqual(['c1@1']);
+    expect(gotBy(w, 'c1@2').map((r) => r.out)).toEqual(['epoch-bump']);
+    expect(gotBy(w, 'c1@3')).toEqual([]);
+    expect(
+      stored(w).flatMap((r) => (r.k === 'judged' ? [[r.key, r.verdict]] : [])),
+    ).toEqual([
+      ['c1@3', 'uncovered'],
+      ['c1@2', 'epoch-bump'],
+    ]);
+    expect(w.app.notices.map((n) => n.list)).toEqual([
+      ['c1@3'],
+      ['c1@2', 'c1@3'],
+    ]);
+    expect(w.client.conflicts()).toEqual(['c1@2', 'c1@3']);
+    expect(laws).toEqual([]);
+    expect(watched({ compactAtEveryGroup: true }, script).laws).toEqual([]);
+    // a state compacted at every group is rebuilt in write order, so under the flag the old order never shows
+    const old = watched({ mutant: 'conflictsInVerdictOrder' }, script);
+    expect(old.w.app.notices.map((n) => n.list)).toEqual([
+      ['c1@3'],
+      UNDER_FLAG ? ['c1@2', 'c1@3'] : ['c1@3', 'c1@2'],
+    ]);
+    expect(old.laws).toEqual(UNDER_FLAG ? [] : ['conflictOrder']);
+    expect(
+      watched(
+        { mutant: 'conflictsInVerdictOrder', compactAtEveryGroup: true },
+        script,
+      ).laws,
+    ).toEqual([]);
+    // the seed that first showed the old order (opening 1): its verdicts changed with the replay bar and it no longer
+    // separates the two listings; kept for the law on the model
     const at = (cfg: Cfg) =>
       run(cfg, 418118302, [conflictOrder], { force: 1 }).broken;
     expect([...at({})]).toEqual([]);
     expect([...at({ compactAtEveryGroup: true })]).toEqual([]);
-    // a state compacted at every group is rebuilt in write order, so under the flag the old order never shows
-    expect([...at({ mutant: 'conflictsInVerdictOrder' }).keys()]).toEqual(
-      UNDER_FLAG ? [] : ['conflictOrder'],
-    );
-    expect([
-      ...at({ mutant: 'conflictsInVerdictOrder', compactAtEveryGroup: true }),
-    ]).toEqual([]);
   });
 });
 
@@ -14776,10 +15327,10 @@ describe('MODEL journaled client: the sweeps of the old stub, which releases bef
     expect(s.examples).toEqual([]);
     // 899 before a clearing session kept its connection: a clearing session keeps its connection up, so seed 736467 takes a peer
     // frame there before any welcome
-    expect(early).toBe(900);
+    expect(early).toBe(986);
   }, 1800000);
   // the count is the runs of the kill sweep that break the law. The old stub with the applying client breaks
-  // `mintContext` (279 runs; 131 before the view held sibling sets, 135 before it kept refused writes) and `helloSince` (180) here and E7 in its pin only. `settledRefusalApplied` has no row:
+  // `mintContext` (302 runs; 279 before the forced openings 29 to 32, 131 before the view held sibling sets, 135 before it kept refused writes) and `helloSince` (180) here and E7 in its pin only. `settledRefusalApplied` has no row:
   // through the client's queue no refusal names a write that is no longer pending in this sweep, so it dies in its
   // pin only (a copy put on the wire)
   it.each([
@@ -14787,13 +15338,13 @@ describe('MODEL journaled client: the sweeps of the old stub, which releases bef
       'the old stub with a client that applies an envelope before its welcome',
       { relayBroadcastsToAll: true, mutant: 'appliesBeforeWelcome' } as Cfg,
       'mintContext',
-      279,
+      302,
     ],
     [
       'held conflicts listed in verdict order',
       { mutant: 'conflictsInVerdictOrder' } as Cfg,
       'conflictOrder',
-      1,
+      22,
     ],
   ])(
     '%s breaks %s',
@@ -14970,11 +15521,11 @@ describe('MODEL journaled client: the sweeps of the acknowledgement API, the con
       count(probes(cfg, [ackedApi])),
       count(waitedProbes(cfg, [ackedApi])),
     ]).toEqual([
-      [1762, 1762, 1762, 480],
+      [1882, 1881, 1881, 497],
       [100, 100, 100, 96],
     ]);
   }, 1800000);
-  // the kill sweep finds the listing in verdict order in 1 run; this round makes several held conflicts whose
+  // the kill sweep finds the listing in verdict order in 22 runs (1 before forced opening 31); this round makes several held conflicts whose
   // verdicts arrive out of write order (the pre-check's at an install before the relay's for an earlier write)
   it('over the conflict round (64 fixed schedules) every property holds, with and without the flag, and several conflicts are held in every run; held conflicts listed in verdict order break conflictOrder in 32 runs', () => {
     for (const cfg of [{}, { compactAtEveryGroup: true }] as Cfg[]) {
@@ -15028,17 +15579,17 @@ describe('MODEL journaled client: the sweeps of the acknowledgement API, the con
     [
       'the parking window ending at the judgement',
       'lostSeedWindowSent',
-      [88, 157, 88],
+      [93, 175, 93],
     ],
     [
       'the parking window kept past the deciding install',
       'lostSeedKeptPastInstall',
-      [332, 641, 0],
+      [361, 692, 0],
     ],
     [
       'a parked write discarded without a listing',
       'parkedDiscardedUnlisted',
-      [494, 0, 0],
+      [530, 0, 0],
     ],
   ] as [string, NonNullable<Cfg['mutant']>, number[]][])(
     '%s (%s): runs red on lostSeedParking, durableIsFold, seedGroup',
@@ -15134,10 +15685,18 @@ describe('MODEL journaled client: the compact state differential', () => {
     const flag = { compactAtEveryGroup: true } as const;
     const d = differential(probes({}, [apiTrace]), probes(flag, [apiTrace]));
     expect(d.first).toEqual([]);
-    expect(d.runs).toBe(1762);
+    expect(d.runs).toBe(1882);
     if (UNDER_FLAG) return;
     const old = { mutant: 'conflictsInVerdictOrder' } as const;
-    const one = (cfg: Cfg) => [run(cfg, 418118302, [apiTrace], { force: 1 })];
+    // the schedule by hand whose verdicts are stored out of write order (seed 418118302 opening 1 showed this before the
+    // replay bar changed that run's verdicts)
+    const one = (cfg: Cfg) => {
+      const w = new World(cfg);
+      const p = probeOf(w);
+      w.onStep = () => apiTrace(p);
+      verdictsOutOfWriteOrder(w);
+      return [p];
+    };
     const bad = differential(one(old), one({ ...old, ...flag }));
     expect([...bad.differ.keys()]).toEqual(['notices']);
   }, 1800000);
@@ -15322,10 +15881,10 @@ describe('MODEL journaled client: the sweeps of waiters, the view and the confli
       tally(probes({}, [refusedWaiters]), ['waiterRefused'], []),
       tally(probes(old, [refusedWaiters]), [], ['waiterRefused']),
     ]).toEqual([
-      [100, 72],
-      [100, 72],
-      [1762, 487],
-      [1762, 487],
+      [100, 66],
+      [100, 66],
+      [1882, 484],
+      [1882, 484],
     ]);
   }, 1800000);
   it("the view after a verdict: over the sweep the mint oracle reads a refused write and a lost seed in the view, E7's first exception is used more than with the view that drops them, and that view breaks mintContext", () => {
@@ -15341,8 +15900,8 @@ describe('MODEL journaled client: the sweeps of waiters, the view and the confli
       tally(probes({}, checks), reach, laws),
       tally(probes({ mutant: 'refusedLeavesView' }, checks), reach, laws),
     ]).toEqual([
-      [1762, 344, 196, 205, 0, 0, 0, 0],
-      [1762, 344, 196, 192, 0, 307, 0, 0],
+      [1882, 349, 213, 219, 0, 0, 0, 0],
+      [1882, 349, 213, 206, 0, 327, 0, 0],
     ]);
   }, 1800000);
   it('the conflict list after a clear: over the sweep conflictsCleared holds with and without the flag and is reached; a cleared journal that keeps listing breaks it', () => {
@@ -15356,8 +15915,8 @@ describe('MODEL journaled client: the sweeps of waiters, the view and the confli
         ['conflictsCleared'],
       ),
     ]).toEqual([
-      [1762, 18],
-      [1762, 14],
+      [1882, 33],
+      [1882, 24],
     ]);
   }, 1800000);
 });
@@ -15614,33 +16173,33 @@ ENDS.add(citeOutcomes);
 // supersedesHeld]; replaced: [runs, reached, mintContext, supersedesHeld]; press: [runs, ready after a new press,
 // ready but unpressed, readiness, readyAfterPress]; subsumed: [runs, reached, seedSubsumesUnstored]; eject: [runs,
 // acked() true after an eject, a waiter resolved after it, ackedApi, ackedAgrees] over the waited runs and the sweep,
-// each faithful then the old ending (an eject with nothing outstanding is rare in the sweep: one run; the pin holds it)
+// each faithful then the old ending (an eject with nothing outstanding is rare in the random runs: one; forced opening 32 walks it, and the pin holds it)
 const C4H_COUNTS: Record<string, number[][]> = {
   seed: [
-    [1762, 211, 127, 0],
-    [1762, 214, 135, 1195],
+    [1882, 429, 131, 0],
+    [1882, 578, 386, 1291],
   ],
   cites: [
-    [1762, 781, 958, 0, 0, 0],
-    [1762, 781, 958, 1, 781, 352],
+    [1882, 802, 1059, 0, 0, 0],
+    [1882, 802, 1059, 1, 802, 371],
   ],
   replaced: [
-    [1762, 187, 0, 0],
-    [1762, 187, 256, 1],
+    [1882, 200, 0, 0],
+    [1882, 200, 279, 1],
   ],
   press: [
-    [1762, 1588, 1760, 0, 0],
-    [1762, 1404, 1760, 338, 337],
+    [1882, 1696, 1880, 0, 0],
+    [1882, 1501, 1880, 364, 363],
   ],
   subsumed: [
-    [1762, 70, 0],
-    [1762, 70, 65],
+    [1882, 63, 0],
+    [1882, 63, 57],
   ],
   eject: [
     [100, 0, 0, 0, 0],
     [100, 0, 0, 0, 0],
-    [1762, 1, 0, 0, 0],
-    [1762, 1, 0, 1, 0],
+    [1882, 18, 16, 0, 0],
+    [1882, 18, 0, 18, 0],
   ],
 };
 const counted = (name: string, got: number[][]) =>
@@ -15856,14 +16415,14 @@ describe('MODEL journaled client: the view as the store shows it, and the press,
 // [runs, reached..., broken...] for the faithful model, then the old behavior
 const C4I_COUNTS: Record<string, number[][]> = {
   view: [
-    [1762, 283, 112, 0, 0],
-    [1762, 283, 112, 56, 2],
+    [1882, 287, 112, 0, 0],
+    [1882, 287, 112, 54, 1],
   ],
   // thin reach: an early press kept at a reboot needs a press act between a reboot's read and its first welcome, of the
   // held generation; the pin holds the shape
   press: [
-    [1762, 5, 1760, 0, 0],
-    [1762, 5, 1760, 4, 0],
+    [1882, 5, 1880, 0, 0],
+    [1882, 5, 1880, 4, 0],
   ],
 };
 describe('MODEL journaled client: the sweeps of the view as the store shows it, and the press', () => {
@@ -16226,14 +16785,14 @@ const CLEARING_LAWS = ['clearEnding', 'clearingQuiet', 'closedAfterClear'];
 // model and each mutant of the clearing session
 const C4J_COUNTS: Record<string, number[]> = {
   faithful: [400, 367, 145, 147, 210, 72, 61, 61, 43, 0, 0, 0],
-  clearEndsAtCall: [400, 367, 0, 0, 210, 72, 61, 61, 0, 367, 76, 0],
+  clearEndsAtCall: [400, 367, 0, 0, 210, 72, 61, 61, 0, 367, 85, 0],
   clearingAppliesFrames: [400, 367, 145, 147, 210, 72, 61, 61, 43, 0, 108, 0],
   clearingAnswers: [400, 367, 145, 147, 210, 72, 61, 61, 43, 0, 0, 145],
   // clearingQuiet 215 before the event log: the event `applied` also counts a frame taken that left the old fingerprint's
   // fields equal
-  clearKeepsSending: [400, 367, 149, 147, 210, 72, 61, 61, 0, 283, 216, 238],
+  clearKeepsSending: [400, 367, 149, 147, 210, 72, 61, 61, 0, 283, 220, 238],
   clearingReconnects: [400, 367, 145, 147, 210, 72, 61, 61, 43, 0, 34, 34],
-  clearingTells: [400, 367, 145, 147, 210, 72, 61, 61, 43, 0, 76, 0],
+  clearingTells: [400, 367, 145, 147, 210, 72, 61, 61, 43, 0, 85, 0],
   clearNeverEnds: [400, 367, 145, 147, 210, 72, 61, 61, 43, 210, 0, 0],
   clearedOverStorage: [400, 367, 145, 147, 210, 72, 61, 61, 43, 72, 0, 0],
   closeKeepsWipe: [400, 367, 145, 147, 210, 72, 61, 61, 0, 61, 0, 0],

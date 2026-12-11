@@ -1217,7 +1217,12 @@ describe('relay: restoring a checkpoint without valid generation fields', () => 
       a: [[3, 3]],
       b: [[1, 1]],
     });
-    expect(Object.keys(h.commits[1].state.everMax).sort()).toEqual(['a', 'b']);
+    // what entered bounds `z`, the root's writer, so the room's maxima start with it
+    expect(Object.keys(h.commits[1].state.everMax).sort()).toEqual([
+      'a',
+      'b',
+      'z',
+    ]);
     expect(h.commits[1].state.everMax['a']).toEqual({ p: 30, l: 97 });
   });
 
@@ -1331,6 +1336,12 @@ const documentSeed: readonly RegisterCheckpoint[] = [
   },
 ];
 
+/** `documentSeed` restored without its record: `b`'s watermark is its only trace, so it is collected. */
+const restoredSeed: readonly RegisterCheckpoint[] = [
+  documentSeed[0],
+  { ...documentSeed[1], water: {} },
+];
+
 /**
  * The registers a host rebuilds from what it was handed, in sequence order, starting from the
  * checkpoint it loaded: an envelope is ingested, a cut row's seed is loaded into a fresh store.
@@ -1366,9 +1377,10 @@ describe('relay: a legacy restore hands the host its document', () => {
     const a = h.join('a');
     const [restore] = cutRows(h.rows);
     expect(restore.record.reason).toBe('restore');
-    expect(restore.record.seed).toEqual(documentSeed);
-    expect(hostFold(documentSeed, h)).toEqual(documentSeed);
-    a.send(a.write(1, 'y'));
+    expect(restore.record.seed).toEqual(restoredSeed);
+    expect(hostFold(documentSeed, h)).toEqual(restoredSeed);
+    // stamped above what entered from `a` (p20): the restored room starts from there
+    a.send(a.write(1, 'y', { hlc: { p: 30, l: 0 } }));
     expect(h.commits.map((c) => c.env.seq)).toEqual([6]);
     expect(hostFold(documentSeed, h)).toEqual(h.commits[0].cp.registers);
   });
@@ -1386,21 +1398,26 @@ describe('relay: a legacy restore hands the host its document', () => {
       instance: restore.record.instance,
       lineage: restore.record.lineage,
       reason: 'restore',
-      registers: documentSeed,
+      registers: restoredSeed,
     });
     expect(fresh.rows).toEqual([]);
   });
 });
 
 describe('relay: a stored empty beside a document is not believed', () => {
-  const cases: [string, Partial<RoomSnapshot>][] = [
-    ['with sound generation fields', { generation: genesis() }],
-    ['without generation fields', {}],
+  // with its record nothing bounds `b`'s watermark; without it, what entered does
+  const cases: [
+    string,
+    Partial<RoomSnapshot>,
+    readonly RegisterCheckpoint[],
+  ][] = [
+    ['with sound generation fields', { generation: genesis() }, documentSeed],
+    ['without generation fields', {}, restoredSeed],
   ];
 
   it.each(cases)(
     "%s: restores not empty; a seed hears 'seeded' and leaves the document; a compaction cut still reports not empty",
-    (_, over) => {
+    (_, over, served) => {
       const h = harness({
         snapshot: { seq: 2, registers: documentSeed, empty: true, ...over },
       });
@@ -1408,14 +1425,15 @@ describe('relay: a stored empty beside a document is not believed', () => {
       expect(welcomes(a.got)[0]).toMatchObject({
         mode: 'snapshot',
         empty: false,
-        registers: documentSeed,
+        registers: served,
       });
-      a.send(a.seed(1));
+      // stamped above what entered from `a` (p20), so only the seed rule can refuse it
+      a.send(a.seed(1, { hlc: { p: 30, l: 0 } }));
       expect(drops(a.got).map((d) => d.reason)).toEqual(['seeded']);
       expect(h.commits).toEqual([]);
       expect(welcomes(h.join('b').got)[0]).toMatchObject({
         empty: false,
-        registers: documentSeed,
+        registers: served,
       });
       expect(h.relay.cut('r', { reason: 'compaction' })).toBe(true);
       expect(h.rows.at(-1)?.row).toMatchObject({

@@ -89,13 +89,16 @@ export type RegisterStore = {
    */
   load(registers: readonly RegisterCheckpoint[]): void;
   /**
-   * Effect-preserving garbage collection `settled[o]` is the stamp of origin `o`'s last contiguously admitted version: nothing new
-   * from `o` at or below it can arrive, and anything that does is a duplicate the relay refuses.
-   * Drops a superseded sibling `(o, h)` only when `h ≤ settled[o]` (and it is covered), and a
-   * watermark `water[o] = w` only when `w ≤ settled[o]`. Never drops a tombstone. A register
-   * with nothing left goes.
+   * Effect-preserving garbage collection. `settled[o]` bounds what origin `o` can still send:
+   * nothing new from `o` at or below it can be admitted. Drops a superseded sibling `(o, h)` only
+   * when `h <= settled[o]` (and it is covered), and a watermark `water[o] = w` only when
+   * `w <= settled[o]`. Never drops a live tombstone. A register with nothing left goes. With
+   * `paths`, only the registers at those paths are visited: a write collects where it wrote.
    */
-  settle(settled: Readonly<Record<string, Hlc>>): void;
+  settle(
+    settled: Readonly<Record<string, Hlc>>,
+    paths?: readonly (readonly Key[])[],
+  ): void;
   /** Drop all register state (a migration establishes a fresh retention window). */
   reset(): void;
   /**
@@ -147,6 +150,25 @@ export type RegisterStore = {
   /** The registers a compaction cut would keep: the size of its seed. Maintained like the count. */
   keptRegisters(): number;
 };
+
+/** A store's incremental index, as plain data: what a full recount of the same registers must equal. */
+export type RegisterIndex = {
+  readonly nodes: Readonly<
+    Record<
+      string,
+      { readonly children: readonly string[]; readonly setBelow: number }
+    >
+  >;
+  readonly liveSet: readonly string[];
+  readonly classes: Readonly<
+    Record<string, { readonly kept: boolean; readonly lone: boolean }>
+  >;
+};
+const indexes = new WeakMap<RegisterStore, () => RegisterIndex>();
+/** For specs only (not exported by the package): the index a store keeps beside its registers. */
+export const registerIndexOf = (
+  store: RegisterStore,
+): RegisterIndex | undefined => indexes.get(store)?.();
 
 export function createRegisterStore(): RegisterStore {
   const registers = new Map<string, Reg>();
@@ -228,13 +250,13 @@ export function createRegisterStore(): RegisterStore {
       live.filter((s) => s.kind !== 'clear').length >= 2);
 
   /** Records whether the register holds a live `set`, carrying a change to every ancestor. */
-  const refreshLiveSet = (key: string): void => {
+  const refreshLiveSet = (key: string, path: readonly Key[]): void => {
     const reg = registers.get(key);
     const now = liveOf(reg).some((s) => s.kind === 'set');
     if ((liveSet.get(key) ?? false) === now) return;
     if (reg && now) liveSet.set(key, true);
     else liveSet.delete(key);
-    for (const up of prefixKeys(reg?.path ?? [])) {
+    for (const up of prefixKeys(path)) {
       const node = nodes.get(up);
       if (node) node.setBelow += now ? 1 : -1;
     }
@@ -266,16 +288,30 @@ export function createRegisterStore(): RegisterStore {
       below(child, out);
     }
   };
+  /** Drops the index entries of a register that is gone, up to the first one still in use. */
+  const prune = (path: readonly Key[]): void => {
+    const ups = prefixKeys(path);
+    let key = keyOf(path);
+    for (let i = ups.length; ; i--) {
+      const node = nodes.get(key);
+      if (!node || node.children.size > 0 || registers.has(key)) return;
+      nodes.delete(key);
+      if (i === 0) return;
+      nodes.get(ups[i - 1])?.children.delete(key);
+      key = ups[i - 1];
+    }
+  };
   /** Reclassify after `touched` changed: their ancestors and descendants are the only others. */
   const reclassify = (touched: ReadonlyMap<string, readonly Key[]>): void => {
-    for (const key of touched.keys()) refreshLiveSet(key);
+    for (const [key, path] of touched) refreshLiveSet(key, path);
     const affected = new Set<string>();
     for (const [key, path] of touched) {
       affected.add(key);
       for (const up of prefixKeys(path)) affected.add(up);
       below(key, affected);
     }
-    for (const key of affected) if (registers.has(key)) classify(key);
+    for (const [key, path] of touched) if (!registers.has(key)) prune(path);
+    for (const key of affected) classify(key);
   };
   /** The full scan: every register reclassified from nothing. */
   const recount = (): void => {
@@ -285,11 +321,11 @@ export function createRegisterStore(): RegisterStore {
     tombstones = 0;
     keptCount = 0;
     for (const reg of registers.values()) ensureNode(reg.path);
-    for (const key of registers.keys()) refreshLiveSet(key);
+    for (const [key, reg] of registers) refreshLiveSet(key, reg.path);
     for (const key of registers.keys()) classify(key);
   };
 
-  return {
+  const store: RegisterStore = {
     ingest: (env) => {
       const touched = new Map<string, readonly Key[]>();
       for (const op of env.ops) {
@@ -373,16 +409,16 @@ export function createRegisterStore(): RegisterStore {
       recount();
     },
 
-    settle: (settled) => {
-      for (const [key, reg] of [...registers]) {
-        for (const [origin, s] of [...reg.siblings]) {
+    settle: (settled, paths) => {
+      const collect = (key: string, reg: Reg): void => {
+        for (const [origin, sib] of [...reg.siblings]) {
           const w = reg.water.get(origin);
           const done = settled[origin];
           if (
             w &&
             done &&
-            compareHlc(s.hlc, w) <= 0 &&
-            compareHlc(s.hlc, done) <= 0
+            compareHlc(sib.hlc, w) <= 0 &&
+            compareHlc(sib.hlc, done) <= 0
           ) {
             reg.siblings.delete(origin);
           }
@@ -394,8 +430,21 @@ export function createRegisterStore(): RegisterStore {
         if (reg.siblings.size === 0 && reg.water.size === 0) {
           registers.delete(key);
         }
+      };
+      if (!paths) {
+        for (const [key, reg] of [...registers]) collect(key, reg);
+        recount();
+        return;
       }
-      recount();
+      const touched = new Map<string, readonly Key[]>();
+      for (const path of paths) {
+        const key = keyOf(path);
+        const reg = registers.get(key);
+        if (!reg || touched.has(key)) continue;
+        touched.set(key, reg.path);
+        collect(key, reg);
+      }
+      reclassify(touched);
     },
     reset: () => {
       registers.clear();
@@ -446,4 +495,19 @@ export function createRegisterStore(): RegisterStore {
     droppableTombstones: () => tombstones,
     keptRegisters: () => keptCount,
   };
+  indexes.set(store, () => ({
+    nodes: Object.fromEntries(
+      [...nodes]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([key, node]) => [
+          key,
+          { children: [...node.children].sort(), setBelow: node.setBelow },
+        ]),
+    ),
+    liveSet: [...liveSet.keys()].sort(),
+    classes: Object.fromEntries(
+      [...cls].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    ),
+  }));
+  return store;
 }

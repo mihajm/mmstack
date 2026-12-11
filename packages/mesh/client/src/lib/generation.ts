@@ -15,6 +15,7 @@ import {
   type TailPolicy,
   type VersionRange,
 } from '@mmstack/mesh-protocol';
+import { compareHlc } from '@mmstack/primitives/core';
 import type { Intent } from './session-journal';
 
 export type { Intent } from './session-journal';
@@ -76,21 +77,73 @@ export const admissionOf = (src: ClientAdmissionRecord): ClientAdmission => ({
 export type LocalAdmission = 'admitted' | 'duplicate' | 'below-max';
 
 /**
+ * The stamp an origin's next admitted write must be above: the later of its settled stamp in the
+ * generation and the generation's `preCutMax`, or undefined when neither names it.
+ */
+export function lastStampOf(
+  preCutMax: Readonly<Record<string, Hlc>>,
+  a: Pick<ClientAdmission, 'settled'>,
+  origin: string,
+): Hlc | undefined {
+  const done = a.settled.get(origin);
+  const pre = Object.hasOwn(preCutMax, origin) ? preCutMax[origin] : undefined;
+  if (!done) return pre;
+  return pre && compareHlc(done, pre) <= 0 ? pre : done;
+}
+
+/**
+ * Per origin, the stamp at or below which nothing new can be admitted: {@link lastStampOf} for every
+ * origin either source names. What the client collects its registers with, as the relay does.
+ */
+export function collectionBound(
+  preCutMax: Readonly<Record<string, Hlc>>,
+  a: Pick<ClientAdmission, 'settled'>,
+): Record<string, Hlc> {
+  const out: Record<string, Hlc> = { ...preCutMax };
+  for (const origin of a.settled.keys()) {
+    const last = lastStampOf(preCutMax, a, origin);
+    if (last) out[origin] = last;
+  }
+  return out;
+}
+
+/**
  * One envelope reaches this client's view (its own emission, a relay delivery, a replayed or
  * re-applied own write). A version it already holds is a `'duplicate'`. One it does not hold, below
  * its origin's held maximum, is `'below-max'`: on a relay delivery that means the feed broke the
- * origin's order. Neither is recorded. Otherwise the version joins the evidence exactly as the
- * relay records it (`'admitted'`).
+ * origin's order. So is one stamped at or below the origin's last stamp ({@link lastStampOf}, with
+ * the generation's `preCutMax`): the relay refuses it the same way. Neither is recorded. Otherwise
+ * the version joins the evidence exactly as the relay records it (`'admitted'`).
  */
 export function admitLocal(
   a: ClientAdmission,
   env: { readonly origin: string; readonly version: number; readonly hlc: Hlc },
+  preCutMax: Readonly<Record<string, Hlc>> = {},
 ): LocalAdmission {
   const held = a.ranges.get(env.origin);
   if (held?.has(env.version)) return 'duplicate';
   if (held && env.version < held.max()) return 'below-max';
+  // stamps rise with versions: what collection drops is bounded by the last admitted stamp
+  const last = lastStampOf(preCutMax, a, env.origin);
+  if (last && compareHlc(env.hlc, last) <= 0) return 'below-max';
   recordAdmission(a, env);
   return 'admitted';
+}
+
+/**
+ * Whether a snapshot's evidence rules an own pending write out for the generation it installs: its
+ * version is below its origin's maximum there, or its stamp is at or below the origin's last stamp
+ * there (from `preCutMax`). The relay would never admit it, so it is never replayed.
+ */
+export function ruledOut(
+  preCutMax: Readonly<Record<string, Hlc>>,
+  a: ClientAdmission,
+  env: { readonly origin: string; readonly version: number; readonly hlc: Hlc },
+): boolean {
+  const held = a.ranges.get(env.origin);
+  if (held && env.version < held.max()) return true;
+  const last = lastStampOf(preCutMax, a, env.origin);
+  return !!last && compareHlc(env.hlc, last) <= 0;
 }
 
 /** The context `admits` reads: the installed record's extent and preCutMax, the client's evidence. */

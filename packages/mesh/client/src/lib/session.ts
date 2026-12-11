@@ -32,11 +32,13 @@ import {
 import {
   admissionOf,
   admitLocal,
+  collectionBound,
   coverContext,
   emptyAdmission,
   intentOf,
   readyValue,
   receiptsHold,
+  ruledOut,
   trimByReceipts,
   uncoveredCites,
   welcomeVerdict,
@@ -305,9 +307,9 @@ export type MeshSessionOptions<T extends object> = {
 /**
  * The relay-room session protocol, shell-agnostic: hello/welcome handshakes, own writes from their
  * stored record to their stored answer, reconnect backoff, presence, eject/reject, the generation
- * fence and settled-vector garbage collection. Every own write is stored before it is sent, and
- * every answer about it is stored before it is shown. `meshSync` wraps it for Angular; `agentSeat`
- * wraps it for injector-free environments.
+ * fence and garbage collection where each write lands. Every own write is stored before it is sent,
+ * and every answer about it is stored before it is shown. `meshSync` wraps it for Angular;
+ * `agentSeat` wraps it for injector-free environments.
  */
 export type MeshSession = {
   /** Open the first connection. Call once. */
@@ -455,6 +457,12 @@ function gateHooks(
   return out as MeshSessionHooks;
 }
 
+const covers = new WeakMap<MeshSession, () => RegisterCheckpoint[]>();
+/** For specs only (not exported by the package): the register store a session judges its replays against. */
+export const coverOf = (
+  session: MeshSession,
+): RegisterCheckpoint[] | undefined => covers.get(session)?.();
+
 const validRid = (rid: unknown): rid is number =>
   typeof rid === 'number' && Number.isSafeInteger(rid) && rid > 0;
 
@@ -502,10 +510,19 @@ export function meshSession<T extends object>(
   let gen: InstalledGeneration | undefined;
   let admission: ClientAdmission = emptyAdmission();
   let cover: RegisterStore = createRegisterStore();
+  const bound = () => collectionBound(gen?.preCutMax ?? {}, admission);
+  // both register stores collect where a write landed, with this client's own admission evidence
+  const collectAt = (env: OpEnvelope): void => {
+    const b = bound();
+    const paths = env.ops.map((op) => op.path);
+    sync.settle(b, paths);
+    cover.settle(b, paths);
+  };
   // an own write that is recorded joins the evidence and the register store, at every place one is
   const ingestOwn = (env: OpEnvelope): void => {
-    admitLocal(admission, env);
+    admitLocal(admission, env, gen?.preCutMax);
     cover.ingest(env);
+    collectAt(env);
   };
   let announcedInst: string | undefined;
   // what the last welcome said of the room, for the emit-side policy
@@ -1029,7 +1046,8 @@ export function meshSession<T extends object>(
         settleWaiters();
         const list = offered();
         const key = list.map((c) => `${c.env.version}:${c.cause}`).join(',');
-        if (key !== lastConflicts) {
+        // an outdated session tells nothing more: the list is still there to read
+        if (key !== lastConflicts && ending?.reason !== 'schema') {
           lastConflicts = key;
           hooks.onConflicts?.(conflicts());
         }
@@ -1239,7 +1257,7 @@ export function meshSession<T extends object>(
       sync.receive(env);
       return false;
     }
-    const verdict = admitLocal(admission, env);
+    const verdict = admitLocal(admission, env, gen?.preCutMax);
     if (verdict === 'duplicate') return false; // a duplicate delivery applies nothing
     if (verdict === 'below-max') {
       // a version below one already delivered: the feed broke this origin's order. Nothing of it is
@@ -1248,6 +1266,7 @@ export function meshSession<T extends object>(
     }
     cover.ingest(env);
     sync.receive(env);
+    collectAt(env);
     hooks.onRemote?.({ seq: env.seq, writer: env.writer, ops: env.ops });
     return false;
   };
@@ -1268,6 +1287,9 @@ export function meshSession<T extends object>(
       { root: conv.materialize() as T, registers: [...registers], wm: theirs },
       pending,
     );
+    // a snapshot from a relay that collected less than this client may (or none at all) holds what
+    // no later write here would reach
+    sync.settle(bound());
   };
 
   const eligible = (
@@ -1331,6 +1353,7 @@ export function meshSession<T extends object>(
     admission = admissionOf(msg);
     cover = createRegisterStore();
     cover.load(registers);
+    cover.settle(bound());
     return registers;
   };
 
@@ -1469,6 +1492,8 @@ export function meshSession<T extends object>(
       }
     }
     const ctx = gen ? coverContext(gen, admission) : undefined;
+    // the snapshot's own evidence, before any replayed write joins it
+    const evidence = msg.mode === 'snapshot' ? admissionOf(msg) : undefined;
     const target = {
       lineage: msg.lineage,
       instance: msg.instance,
@@ -1485,6 +1510,13 @@ export function meshSession<T extends object>(
     for (const e of tail.keep) {
       const env = e.env;
       const v = env.version;
+      // the relay admitted a later write of this origin, or stamped one above it, and never this
+      // one: it was refused and the answer was not heard. Replayed, it would hold what the room
+      // no longer may
+      if (evidence && gen && ruledOut(gen.preCutMax, evidence, env)) {
+        verdicts.push(judged(v, 'uncovered'));
+        continue;
+      }
       const b = e.bind ?? target;
       // the pre-check gates a handoff into a newer generation: a write already handed into this
       // instance on this connection is inside it, and the relay's answer to that copy is on its way
@@ -1501,8 +1533,8 @@ export function meshSession<T extends object>(
       if (snapshot) ingestOwn(env);
       replay.push(env);
     }
-    const evidence = registers ? ownEpochs(registers, sync.origin) : undefined;
-    if (!submitInstall(msg, [adoptedRec(msg, evidence), ...acks, ...verdicts]))
+    const own = registers ? ownEpochs(registers, sync.origin) : undefined;
+    if (!submitInstall(msg, [adoptedRec(msg, own), ...acks, ...verdicts]))
       return false;
     sync.adopt(msg.instance);
     if (snapshot && registers) hydrateWith(registers, msg.wm, replay);
@@ -1878,7 +1910,7 @@ export function meshSession<T extends object>(
     }),
   );
 
-  return {
+  const session: MeshSession = {
     // asked while a step runs, it waits its turn in the inbox: it replaces the transport the running
     // step's message arrived on
     connect: () => arrive(connect),
@@ -2002,4 +2034,6 @@ export function meshSession<T extends object>(
         unsubEnd();
       }),
   };
+  covers.set(session, () => cover.checkpoint());
+  return session;
 }

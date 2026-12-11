@@ -120,6 +120,14 @@ function scripted(room: string) {
       }),
     echo: (env: OpEnvelope) =>
       push({ t: 'env', room, env: { ...env, seq: ++seq } }),
+    // the room's data shape is newer than this client's: the hello is refused
+    rejectSchema: () =>
+      push({
+        t: 'reject',
+        room,
+        reason: 'schema',
+        rid: lastHello()?.rid,
+      } as ServerMsg),
   };
 }
 type Wire = ReturnType<typeof scripted>;
@@ -177,6 +185,7 @@ async function bare(backing = new Map<string, unknown>()) {
   });
   restoreEngine(sync, journal);
   const seen: boolean[] = [];
+  const told: number[] = [];
   const session = meshSession({
     room: 'r',
     writer: 'w',
@@ -192,7 +201,10 @@ async function bare(backing = new Map<string, unknown>()) {
     hooks: {
       onStatus: () => undefined,
       onChange: () => seen.push(session.acked()),
-      onConflicts: () => seen.push(session.acked()),
+      onConflicts: (list) => {
+        seen.push(session.acked());
+        told.push(list.length);
+      },
     },
   });
   // an own write is sent once its record is stored
@@ -206,7 +218,7 @@ async function bare(backing = new Map<string, unknown>()) {
     session.close();
     await flush();
   };
-  return { wire, session, sync, write, seen, backing, close };
+  return { wire, session, sync, write, seen, told, backing, close };
 }
 
 async function heldBare() {
@@ -331,6 +343,27 @@ describe('meshSession: a held conflict is outstanding', () => {
     const late = outcome(session.whenAcked());
     await flush();
     expect(late.value).toBe('rejected:conflict: citation');
+  });
+
+  it('a boot that ends outdated before it told its restored conflict makes no notice at the ending; the list still reads it', async () => {
+    const source = await bare();
+    source.session.connect();
+    source.wire.welcome();
+    await flush();
+    source.wire.drop(await source.write({ title: 'a' }));
+    await flush();
+    expect(source.told).toEqual([1]);
+    await source.close();
+
+    const { session, wire, told } = await bare(source.backing);
+    const statuses: string[] = [];
+    session.connect();
+    wire.rejectSchema();
+    await flush();
+    statuses.push(session.status());
+    expect(statuses).toEqual(['ejected']);
+    expect(session.conflicts()).toHaveLength(1);
+    expect(told).toEqual([]);
   });
 
   it('a waiter on a restored tail rejects at once when the loaded journal holds a conflict', async () => {

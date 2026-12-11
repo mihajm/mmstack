@@ -27,8 +27,21 @@
  *    A held edit sees only the held edits before it in its hold.
  *  - one room, one client process at a time (a second one only in a pinned row), one peer member whose writes
  *    the relay admits at once; the room starts NOT empty (emptiness is a relay field a checkpoint may restore).
- *  - the relay keeps admitted versions per origin as ranges (this generation's, and the lineage's receipts), its
- *    evidence as explicit dots plus settled prefixes, and a cut may collect one path's evidence.
+ *  - the relay keeps admitted versions per origin as ranges (this generation's, and the lineage's receipts) and
+ *    judges a cite as the real relay's `admits` does, every stamp read as its write's version (an origin's stamps
+ *    rise with its versions): a dot at or below its origin's bound from the cut (`pre`: the highest version the room
+ *    ever admitted from it and the registers that entered the generation hold; at a restore without its record, the
+ *    registers alone) is covered only by the extent the cut froze at the citing path; a later one when it lies between
+ *    the origin's first admitted version of the generation and its highest (the settled version), a refused version in
+ *    a hole included. The relay refuses `order` a version at or below the bound (the stamp gate). A snapshot welcome
+ *    carries this evidence. The explicit dots (`known`) and a cut that collects one path's are kept for the delta
+ *    welcome and the pins; no verdict reads them.
+ *  - the client keeps the evidence as the real one does: a snapshot's, then every envelope of another origin it takes
+ *    (a frame, a delta's writes) and every own write at its record; it pre-checks only after a snapshot installed in
+ *    the boot. The replay bar: at the install of a snapshot of a room that is not empty, after the receipts, an own
+ *    pending write whose version is at or below its origin's settled version or bound in the snapshot is judged
+ *    `uncovered`, handed over on this connection or not; a write that continues joins the evidence before the next one
+ *    is checked.
  *  - the relay writes rows (admissions, remembered refusals, cuts, a restore row) of which a prefix is durable;
  *    answers, broadcasts and welcomes wait in one queue behind their row. A `schema` answer (a seed's drop, a hello's
  *    reject) is no row and takes no sequence number but waits in that queue behind everything ahead of it;
@@ -195,6 +208,9 @@
  *    `clearKeepsSending` is older: a clear that neither stops nor ends the session.
  *  - the mutant for a close while clearing: `closeKeepsWipe`, the model before it (a close while clearing
  *    leaves the wipe waiting, stored at the landing).
+ *  - mutants for the evidence rules, the earlier ones: `relaySettledFirstRun`, `relayNoStampGate`, `welcomeOmitsPre`,
+ *    `replayBarOff`, `replayBarVersionOnly`, `replayBarSkipsHanded`, `ownWriteAddsNoEvidence`. A bar on the stamp
+ *    alone is not a mutant: with stamps read as versions it equals the full bar.
  */
 
 export type Path = 'p' | 'q';
@@ -397,7 +413,19 @@ export type Mutant =
   | 'conflictRejectFromStored'
   | 'handsAroundWorld'
   | 'precheckHandedAgain'
-  | 'echoAddsNoEvidence'
+  // an own write that adds nothing to the client's evidence (the real client records one at its record, as the relay
+  // will; `echoAddsNoEvidence`, the reading where the echo added it, is retired: neither form reads the echo now)
+  | 'ownWriteAddsNoEvidence'
+  // the earlier rules: the relay's settled version as the end of the first admitted run; a relay with no stamp gate
+  // from the cut; a snapshot welcome that carries no `pre` and no extent; an install that replays every pending write the
+  // receipts do not name; one that bars only a version below its origin's maximum; one whose bar skips a write already
+  // handed into the installed instance on this connection
+  | 'relaySettledFirstRun'
+  | 'relayNoStampGate'
+  | 'welcomeOmitsPre'
+  | 'replayBarOff'
+  | 'replayBarVersionOnly'
+  | 'replayBarSkipsHanded'
   | 'compactAdoptionReplayBase'
   | 'debtHelloWrongOrigin'
   | 'deltaRegEpochBumped'
@@ -1187,7 +1215,7 @@ export type Up =
     };
 export type WelcomeKind = 'snapshot' | 'delta' | 'up-to-date';
 // a snapshot carries all evidence and every register; a delta what changed after the hello's sequence number; an
-// up-to-date welcome nothing new. Every kind carries the generation, `empty`, the receipts and the settled prefixes.
+// up-to-date welcome nothing new. Every kind carries the generation, `empty`, the receipts and the settled versions.
 export type Welcome = {
   readonly t: 'welcome';
   readonly kind: WelcomeKind;
@@ -1204,6 +1232,8 @@ export type Welcome = {
   readonly receipts: readonly string[];
   // a delta's admitted writes in sequence order, each with its cites, as a real delta carries its envelopes
   readonly writes?: readonly Admit[];
+  // a snapshot's: this generation's evidence as the relay holds it (`GenEvidence`)
+  readonly ev?: WireEvidence;
 };
 export type Down =
   | Welcome
@@ -1310,6 +1340,8 @@ export type Received = {
   readonly schema: number;
   readonly row: { readonly store: number; readonly idx: number } | null;
   lost: boolean;
+  // the origin's bound from the cut when the relay decided (environment stamp)
+  readonly pre: number;
 };
 
 type Row =
@@ -1361,27 +1393,100 @@ export function addVersion(rs: Ranges, v: number): Ranges {
 }
 export const inRanges = (rs: Ranges | undefined, v: number): boolean =>
   !!rs?.some(([lo, hi]) => lo <= v && v <= hi);
-// the settled prefix: the end of the first admitted run, wherever it starts (a hole stalls it only above that run)
-export const settledOf = (rs: Ranges | undefined): number => rs?.[0]?.[1] ?? 0;
-const parseKey = (k: string): [string, number] => {
+// the settled version: the highest admitted one (a refused version in a hole below it can never be admitted any more,
+// so it is settled past)
+export const settledOf = (rs: Ranges | undefined): number =>
+  rs?.length ? rs[rs.length - 1][1] : 0;
+// the variant `precheckPrefixExclusive`: the settled version itself left out
+const exclusiveTop = (rs: Ranges | undefined): number =>
+  Math.max(0, settledOf(rs) - 1);
+// the variant `relaySettledFirstRun`: the end of the first admitted run, wherever it starts
+export const firstRunOf = (rs: Ranges | undefined): number => rs?.[0]?.[1] ?? 0;
+export const parseKey = (k: string): [string, number] => {
   const i = k.lastIndexOf('@');
   return [k.slice(0, i), Number(k.slice(i + 1))];
 };
-// evidence covers a dot when it is held explicitly or lies inside its origin's settled prefix
-export function covers(
-  known: { has(k: string): boolean },
-  settled: { get(o: string): number | undefined },
+// where a cut's extent names an origin: a path, or the root (`''`), whose register holds a seed
+export type ExtentAt = Path | '';
+// a generation's admission evidence, every stamp read as the version of the write that carries it (an origin's stamps
+// rise with its versions, so the two orders agree): the versions admitted in this generation, per origin the version
+// nothing new can be admitted at or below since the cut (`pre`, the cut's `preCutMax`), and per path and origin the
+// highest version the cut's seed holds there (`extent`, frozen at the cut)
+export type GenEvidence = {
+  readonly ranges: ReadonlyMap<string, Ranges>;
+  readonly pre: ReadonlyMap<string, number>;
+  readonly extent: ReadonlyMap<ExtentAt, ReadonlyMap<string, number>>;
+};
+export const noEvidence = (): GenEvidence => ({
+  ranges: new Map(),
+  pre: new Map(),
+  extent: new Map(),
+});
+// the version an origin's next admitted write must be above: the later of its settled version and `pre`
+export const lastOf = (
+  e: GenEvidence,
+  o: string,
+  settled: (rs: Ranges | undefined) => number = settledOf,
+): number => Math.max(settled(e.ranges.get(o)), e.pre.get(o) ?? 0);
+// the relay's citation rule: a dot at or below its origin's `pre` was written before the cut and only the extent at the
+// citing path answers it; a later one is covered when it lies between its origin's first admitted version of this
+// generation and the settled one (a refused version in a hole included: nothing can be admitted there any more)
+export function coversAt(
+  e: GenEvidence,
+  path: Path,
   dot: string,
+  settled: (rs: Ranges | undefined) => number = settledOf,
 ): boolean {
   const [o, v] = parseKey(dot);
-  return known.has(dot) || v <= (settled.get(o) ?? 0);
+  if (v <= (e.pre.get(o) ?? 0)) return v <= (e.extent.get(path)?.get(o) ?? 0);
+  const rs = e.ranges.get(o);
+  return !!rs?.length && rs[0][0] <= v && v <= settled(rs);
 }
-// the relay's evidence when it made a welcome, as the environment logs it: its explicit dots, the settled prefixes it
-// computed, and every admitted version per origin in the lineage (receipts and this generation's ranges)
+// one envelope reaches a holder of the evidence, as the real client's `admitLocal`: a version held is a duplicate; one
+// below the maximum, or at or below the origin's last version, is out of order; otherwise it is recorded
+export function admitTo(
+  e: GenEvidence,
+  o: string,
+  v: number,
+): 'admitted' | 'duplicate' | 'below-max' {
+  const rs = e.ranges.get(o);
+  if (inRanges(rs, v)) return 'duplicate';
+  if (v <= lastOf(e, o)) return 'below-max';
+  (e.ranges as Map<string, Ranges>).set(o, addVersion(rs ?? [], v));
+  return 'admitted';
+}
+export const copyEvidence = (e: GenEvidence): GenEvidence => ({
+  ranges: new Map(e.ranges),
+  pre: new Map(e.pre),
+  extent: new Map(e.extent),
+});
+// the evidence as a welcome carries it
+export type WireEvidence = {
+  readonly ranges: readonly (readonly [string, Ranges])[];
+  readonly pre: readonly (readonly [string, number])[];
+  readonly extent: readonly (readonly [
+    ExtentAt,
+    readonly (readonly [string, number])[],
+  ])[];
+};
+export const toWire = (e: GenEvidence): WireEvidence => ({
+  ranges: [...e.ranges],
+  pre: [...e.pre],
+  extent: [...e.extent].map(([p, m]) => [p, [...m]]),
+});
+export const fromWire = (w: WireEvidence): GenEvidence => ({
+  ranges: new Map(w.ranges),
+  pre: new Map(w.pre),
+  extent: new Map(w.extent.map(([p, m]) => [p, new Map(m)])),
+});
+// the relay's evidence when it made a welcome, as the environment logs it: its explicit dots, the settled versions it
+// computed, every admitted version per origin in the lineage (receipts and this generation's ranges), and this
+// generation's evidence
 export type Evidence = {
   readonly known: readonly string[];
   readonly settled: readonly (readonly [string, number])[];
   readonly versions: readonly (readonly [string, readonly number[]])[];
+  readonly ev: WireEvidence;
 };
 
 type RelayState = {
@@ -1397,8 +1502,39 @@ type RelayState = {
   known: Set<string>;
   pathOf: Map<string, Path>;
   regs: Map<Path, RelayReg>;
+  // frozen at the cut that opened this generation: see `GenEvidence`
+  pre: Map<string, number>;
+  extent: Map<ExtentAt, Map<string, number>>;
 };
 const emptyReg: RelayReg = { epoch: 0, top: null, sibs: [] };
+
+// a cut's bound and extent, as the real relay's `cutRoom` (and a restore without its record) freeze them: per origin the
+// highest version among what the room ever admitted from it (none at a restore) and the registers that enter the new
+// generation; per path and origin the highest version those registers hold, a seed at the root
+function freezeAtCut(st: RelayState, restore: boolean): void {
+  const pre = new Map<string, number>();
+  const raise = (o: string, v: number) =>
+    pre.set(o, Math.max(pre.get(o) ?? 0, v));
+  if (!restore) {
+    for (const [o, v] of st.pre) raise(o, v);
+    for (const m of [st.receipts, st.ranges])
+      for (const [o, rs] of m) raise(o, settledOf(rs));
+  }
+  const extent = new Map<ExtentAt, Map<string, number>>();
+  const at = (p: ExtentAt, o: string, v: number) => {
+    const cur = extent.get(p) ?? new Map<string, number>();
+    extent.set(p, cur);
+    cur.set(o, Math.max(cur.get(o) ?? 0, v));
+  };
+  for (const [p, r] of st.regs)
+    for (const [o, k] of r.sibs) {
+      const v = parseKey(k)[1];
+      raise(o, v);
+      at(k === r.seed ? '' : p, o, v);
+    }
+  st.pre = pre;
+  st.extent = extent;
+}
 
 function applyRow(st: RelayState, row: Row, keepEmpty = false): void {
   switch (row.k) {
@@ -1413,16 +1549,21 @@ function applyRow(st: RelayState, row: Row, keepEmpty = false): void {
       st.known = new Set(row.known.map(([k]) => k));
       st.pathOf = new Map(row.known);
       st.regs = new Map(row.regs);
+      st.pre = new Map();
+      st.extent = new Map();
       return;
     case 'cut': {
       if (row.restore) {
-        // what a lineage keeps as evidence is forgotten; the document, the schema version and emptiness stay
+        // what a lineage keeps as evidence is forgotten; the document, the schema version and emptiness stay, and the
+        // registers that entered bound the origins they hold
         st.ranges = new Map();
         st.receipts = new Map();
         st.refusals = new Map();
         st.gen = row.gen;
+        freezeAtCut(st, true);
         return;
       }
+      freezeAtCut(st, false);
       for (const [o, rs] of st.ranges) {
         let all = st.receipts.get(o) ?? [];
         for (const [lo, hi] of rs)
@@ -1491,6 +1632,8 @@ function foldRows(rows: readonly Row[], keepEmpty = false): RelayState {
     known: new Set(),
     pathOf: new Map(),
     regs: new Map(),
+    pre: new Map(),
+    extent: new Map(),
   };
   for (const r of rows) applyRow(st, r, keepEmpty);
   return st;
@@ -1557,6 +1700,11 @@ export class ToyRelay {
   seedSkipsReceipts = false;
   // an empty room evicted while it still has members
   evictsWithMembers = false;
+  // the earlier rules, for kill rows only: the settled version as the end of the first admitted run; no stamp gate from
+  // the cut; a snapshot welcome that carries no `pre` and no extent
+  settledFirstRun = false;
+  noStampGate = false;
+  welcomeOmitsPre = false;
   // every cut the schedule made, and whether a relay crash lost it before it was durable
   cuts: {
     policy: Policy;
@@ -1629,14 +1777,33 @@ export class ToyRelay {
     return all;
   }
 
-  private settled(): [string, number][] {
-    const origins = new Set([
-      ...this.st.ranges.keys(),
-      ...this.st.receipts.keys(),
-    ]);
-    return [...origins]
-      .map((o): [string, number] => [o, settledOf(this.versions(o))])
+  // the settled version of each origin in this generation: its highest admitted one (the old reading, the variant
+  // `settledFirstRun`: the end of the first admitted run)
+  private settledRule(): (rs: Ranges | undefined) => number {
+    return this.settledFirstRun ? firstRunOf : settledOf;
+  }
+
+  settled(): [string, number][] {
+    const at = this.settledRule();
+    return [...this.st.ranges]
+      .map(([o, rs]): [string, number] => [o, at(rs)])
       .filter(([, n]) => n > 0);
+  }
+
+  // this generation's evidence, as a snapshot welcome carries it
+  genEvidence(): GenEvidence {
+    return {
+      ranges: new Map(this.st.ranges),
+      pre: new Map(this.st.pre),
+      extent: new Map(
+        [...this.st.extent].map(([p, m]) => [p, new Map(m)] as const),
+      ),
+    };
+  }
+
+  // the citation rule the relay judges a cite at a path by
+  covers(path: Path, dot: string): boolean {
+    return coversAt(this.genEvidence(), path, dot, this.settledRule());
   }
 
   // the relay's full evidence now
@@ -1648,6 +1815,7 @@ export class ToyRelay {
     return {
       known: [...this.st.known],
       settled: this.settled(),
+      ev: toWire(this.genEvidence()),
       versions: [...origins].map((o): [string, number[]] => [
         o,
         this.versions(o).flatMap(([lo, hi]) =>
@@ -1716,6 +1884,15 @@ export class ToyRelay {
       schema: this.welcomeOmitsSchema ? 0 : st.schema,
       known,
       settled: this.settled(),
+      ...(kind === 'snapshot'
+        ? {
+            ev: toWire(
+              this.welcomeOmitsPre
+                ? { ...this.genEvidence(), pre: new Map(), extent: new Map() }
+                : this.genEvidence(),
+            ),
+          }
+        : {}),
       regs,
       receipts: this.receiptKeys(),
       ...(writes ? { writes } : {}),
@@ -2013,6 +2190,7 @@ export class ToyRelay {
       schema,
       row: fresh ? { store: this.store, idx: this.rows.length } : null,
       lost: false,
+      pre: this.st.pre.get(w.o) ?? 0,
     });
     if (out === 'admitted') {
       this.push({
@@ -2099,6 +2277,8 @@ export class ToyRelay {
     if (remembered) return remembered;
     const top = st.ranges.get(w.o)?.slice(-1)[0]?.[1] ?? 0;
     if (w.v <= top) return 'order';
+    // the stamp gate from the cut: nothing of an origin at or below its `pre` is admitted in this generation
+    if (!this.noStampGate && w.v <= (st.pre.get(w.o) ?? 0)) return 'order';
     // a marked seed into a room that is not empty loses: it is never admitted there
     if (w.seed && !st.empty && !this.seedsNonEmpty) return 'seeded';
     if (this.compacting) return 'compacting';
@@ -2106,8 +2286,7 @@ export class ToyRelay {
     // bump there; then a cite the generation does not cover. Nothing is refused for a low epoch
     if (w.epoch > this.reg(w.path).epoch && this.noBump.has(w.path))
       return 'epoch-bump';
-    const settled = new Map(this.settled());
-    if (!w.cites.every((c) => covers(st.known, settled, c))) return 'citation';
+    if (!w.cites.every((c) => this.covers(w.path, c))) return 'citation';
     return 'admitted';
   }
 
@@ -2185,6 +2364,8 @@ export interface Host {
   close(link: Link | null): void;
   // the event "this boot took a delivered frame into its state": an output for oracles, read by no client
   frameApplied?(boot: number, link: Link, d: Down): void;
+  // the event "this boot barred a pending write at an install": an output for reach counts, read by no client
+  barred?(key: string, byCut: boolean): void;
 }
 
 export class Client {
@@ -2199,7 +2380,10 @@ export class Client {
   mem: S = initialState();
   regs: View = new Map();
   known = new Set<string>();
-  settled = new Map<string, number>();
+  // the admission evidence of the generation installed from a snapshot in this boot, as the real client keeps it: the
+  // snapshot's, then every envelope it takes (its own writes at their records); `hasGen` once a snapshot installed one
+  ev: GenEvidence = noEvidence();
+  hasGen = false;
   // sequence knowledge: the highest relay sequence number taken; not folded, empty at boot
   seq = 0;
   installed: Installed | null = null;
@@ -2285,6 +2469,8 @@ export class Client {
       if (r.k === 'write') {
         this.writeIdx.set(writeKey(r.w), idx[i]);
         this.recOrder.push(r.w);
+        if (this.cfg.mutant !== 'ownWriteAddsNoEvidence')
+          admitTo(this.ev, r.w.o, r.w.v);
       }
       if (r.k === 'judged') this.judgedHere.add(r.key);
       if (r.k === 'judged' && isUnstored(r.verdict)) this.refusals.push(idx[i]);
@@ -2665,6 +2851,7 @@ export class Client {
         return this.endOutdated();
       case 'peer':
         this.known.add(d.key);
+        this.admitTheirs(d.key);
         applyAdmit(this.regs, {
           key: d.key,
           o: parseKey(d.key)[0],
@@ -2821,7 +3008,7 @@ export class Client {
     // the welcomes and frames since have shown
     if (isPending(this.mem, key))
       applyAdmit(this.regs, admitOf(w), this.cfg.mutant === 'seedCitedAtPath');
-    if (this.cfg.mutant !== 'echoAddsNoEvidence') this.known.add(key);
+    this.known.add(key);
     // an own seed admitted: the room is no longer empty
     if (w.seed) this.knownEmpty = false;
     if (!isPending(this.mem, key) || !this.installed) return;
@@ -2916,6 +3103,27 @@ export class Client {
     this.submit([{ k: 'judged', key, verdict }]);
   }
 
+  // an origin that writes as this client: its own, or one its journal holds a write of
+  private ownOrigin(o: string): boolean {
+    return (
+      o === this.origin || [...this.mem.writes.values()].some((w) => w.o === o)
+    );
+  }
+
+  // another origin's envelope taken off the wire joins the evidence (an own one is there since its record)
+  private admitTheirs(key: string): void {
+    const [o, v] = parseKey(key);
+    if (!this.ownOrigin(o)) admitTo(this.ev, o, v);
+  }
+
+  private barred(e: GenEvidence, w: Write, handed: boolean): boolean {
+    const m = this.cfg.mutant;
+    if (m === 'replayBarOff' || (m === 'replayBarSkipsHanded' && handed))
+      return false;
+    if (m === 'replayBarVersionOnly') return w.v < settledOf(e.ranges.get(w.o));
+    return w.v <= lastOf(e, w.o);
+  }
+
   protected eligible(b: Gen, gen: Gen): boolean {
     const m = this.cfg.mutant;
     if (m === 'ignoreLineage') return b.index >= gen.replayBase;
@@ -2960,10 +3168,21 @@ export class Client {
         ]),
       );
       this.known = new Set(msg.known);
+      const fresh = msg.ev ? fromWire(msg.ev) : noEvidence();
+      if (m === 'settledMergedAcrossWelcomes')
+        for (const [o, rs] of this.ev.ranges) {
+          let all = fresh.ranges.get(o) ?? [];
+          for (const [lo, hi] of rs)
+            for (let v = lo; v <= hi; v++) all = addVersion(all, v);
+          (fresh.ranges as Map<string, Ranges>).set(o, all);
+        }
+      this.ev = fresh;
+      this.hasGen = true;
     } else {
       if (m === 'deltaReplacesEvidence') {
         this.regs = new Map();
         this.known = new Set(msg.known);
+        this.ev = { ...noEvidence(), pre: this.ev.pre, extent: this.ev.extent };
       }
       for (const a of msg.writes ?? [])
         if (m === 'deltaRegEpochBumped')
@@ -2979,11 +3198,9 @@ export class Client {
           applyAdmit(this.regs, a, m === 'seedCitedAtPath');
       if (m !== 'deltaKnownDropped' && m !== 'deltaReplacesEvidence')
         for (const k of msg.known) this.known.add(k);
+      if (m !== 'deltaKnownDropped')
+        for (const a of msg.writes ?? []) this.admitTheirs(a.key);
     }
-    if (m === 'settledMergedAcrossWelcomes')
-      for (const [o, n] of msg.settled)
-        this.settled.set(o, Math.max(this.settled.get(o) ?? 0, n));
-    else this.settled = new Map(msg.settled);
     const answersLater = msg.answers !== null && msg.answers > this.owedAfter;
     const debtAnswered =
       (snapshot && answersLater) ||
@@ -3015,7 +3232,6 @@ export class Client {
     const receipts = new Set(m === 'noReceipts' ? [] : msg.receipts);
     const acks: Rec[] = [];
     const judged: Rec[] = [];
-    const continuing = new Set<string>();
     // a pending seed meets a welcome that is not empty: named by its receipts it was admitted (and the writes minted
     // after it go on as ordinary pending writes of its generation); of its own instance it is contested and stays
     // pending with what it parks; of another instance it is fenced. Receipts are read first, for every own key: a key
@@ -3069,10 +3285,15 @@ export class Client {
         skip = new Set([ps, ...unnamed(parkedBy(this.mem, ps))]);
       }
     }
+    // the snapshot's own evidence, before any replayed write joins it: what the replay bar reads
+    const bar = snapshot ? copyEvidence(this.ev) : null;
+    const settledAt =
+      m === 'precheckPrefixExclusive' ? exclusiveTop : settledOf;
     for (const k of pendingKeys(this.mem)) {
       if (skip.has(k)) continue;
-      if (m === 'precheckCountsJudgedAhead') continuing.add(k);
       const w = this.mem.writes.get(k) as Write;
+      if (m === 'precheckCountsJudgedAhead' && snapshot)
+        admitTo(this.ev, w.o, w.v);
       const b = this.mem.binding.get(k) ?? gen;
       const same = b.inst === gen.inst;
       const hit = receipts.has(k) && !(m === 'receiptsOnlyNewer' && same);
@@ -3084,21 +3305,28 @@ export class Client {
       // and the relay's answer to that copy is on its way
       const handed =
         this.sent.has(sentMark(k, gen.inst)) && m !== 'precheckHandedAgain';
+      // the replay bar: the snapshot's evidence holds a later version of this write's origin, or bounds its stamp
+      // (from the cut), and the receipts do not name it, so the relay refused it or never will admit it; replayed, it
+      // would hold what the room no longer may. It is a conflict, whether or not its answer is still on its way
+      if (bar && !hit && this.barred(bar, w, handed)) {
+        this.host.barred?.(k, w.v > settledOf(bar.ranges.get(w.o)));
+        judged.push({ k: 'judged', key: k, verdict: 'uncovered' });
+        continue;
+      }
       if ((!same && !handed) || m === 'precheckSameGeneration') {
         if (!same && !this.eligible(b, gen)) {
           judged.push({ k: 'judged', key: k, verdict: 'discarded' });
           continue;
         }
-        const covered = w.cites.every(
-          (c) =>
-            (m === 'precheckIgnoresSettled'
-              ? this.known.has(c)
-              : m === 'precheckPrefixExclusive'
-                ? this.known.has(c) ||
-                  parseKey(c)[1] < (this.settled.get(parseKey(c)[0]) ?? 0)
-                : covers(this.known, this.settled, c)) ||
-            (m !== 'precheckIgnoresPendingAhead' && continuing.has(c)),
-        );
+        // the real client asks only with a generation installed from a snapshot in this boot
+        const covered =
+          !this.hasGen ||
+          w.cites.every((c) =>
+            m === 'precheckIgnoresSettled'
+              ? parseKey(c)[1] <= (this.ev.pre.get(parseKey(c)[0]) ?? 0) &&
+                coversAt(this.ev, w.path, c)
+              : coversAt(this.ev, w.path, c, settledAt),
+          );
         if (!covered) {
           judged.push({ k: 'judged', key: k, verdict: 'uncovered' });
           continue;
@@ -3108,7 +3336,9 @@ export class Client {
         acks.push({ k: 'acked', key: k, receipt: true });
         continue;
       }
-      continuing.add(k);
+      // a write that continues into a snapshot joins the evidence before the next one is checked
+      if (snapshot && m !== 'precheckIgnoresPendingAhead')
+        admitTo(this.ev, w.o, w.v);
     }
     // the own evidence, read from the siblings the snapshot carries
     const evidence =
@@ -3864,6 +4094,9 @@ export class World implements Host {
     this.relay.seedSkipsReceipts =
       cfg.mutant === 'relaySeedResendSkipsReceipts';
     this.relay.evictsWithMembers = cfg.mutant === 'relayEvictsWithMembers';
+    this.relay.settledFirstRun = cfg.mutant === 'relaySettledFirstRun';
+    this.relay.noStampGate = cfg.mutant === 'relayNoStampGate';
+    this.relay.welcomeOmitsPre = cfg.mutant === 'welcomeOmitsPre';
     this.relay.dropsOrdinarySchema = !!cfg.relayDropsOrdinarySchema;
     this.relay.broadcastsToAll = !!cfg.relayBroadcastsToAll;
     this.relay.welcomeOmitsSchema = !!cfg.relayWelcomeOmitsSchema;
@@ -3912,6 +4145,11 @@ export class World implements Host {
     [];
   frameApplied(boot: number, link: Link, d: Down): void {
     this.applied.push({ boot, conn: link.id, step: this.step, t: d.t });
+  }
+  // every pending write an install barred, and whether only the bound from the cut barred it
+  readonly barredKeys: { key: string; byCut: boolean }[] = [];
+  barred(key: string, byCut: boolean): void {
+    this.barredKeys.push({ key, byCut });
   }
 
   // the connection the current client holds, as the world sees it

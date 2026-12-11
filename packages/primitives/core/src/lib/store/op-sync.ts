@@ -1030,10 +1030,15 @@ export type ConvergingApply = {
    */
   load(registers: readonly RegisterCheckpoint[]): StoreOp[];
   /**
-   * Effect-preserving garbage collection the twin of the relay's `settle`. `settled[o]` is the stamp below which nothing new from origin
-   * `o` can arrive. Drops covered siblings and watermarks at or below it; never a tombstone.
+   * Effect-preserving garbage collection, the twin of the relay's `settle`. `settled[o]` is the
+   * stamp at or below which nothing new from origin `o` can arrive. Drops covered siblings and
+   * watermarks at or below it; never a live tombstone. With `paths`, only the registers at those
+   * paths are visited: a replica collects where a write landed.
    */
-  settle(settled: Readonly<Record<string, Hlc>>): void;
+  settle(
+    settled: Readonly<Record<string, Hlc>>,
+    paths?: readonly (readonly Key[])[],
+  ): void;
   /**
    * This replica's emission epoch floors: the highest epoch it has emitted per path. They are
    * the client half of the epoch baseline and must survive a reload: `load` recovers a floor
@@ -1677,8 +1682,8 @@ export function createConvergingApply(opt?: {
       floors.clear();
       floorPaths.clear();
     },
-    settle: (settled) => {
-      for (const [key, reg] of [...registers]) {
+    settle: (settled, paths) => {
+      const collect = (key: string, reg: PathReg): void => {
         const sm = seqs.get(key);
         for (const [o, s] of [...reg.siblings]) {
           const w = reg.water.get(o);
@@ -1702,6 +1707,15 @@ export function createConvergingApply(opt?: {
           seqs.delete(key);
           // the emission floor is this replica's epoch baseline: it outlives the register (C4)
         }
+      };
+      if (!paths) {
+        for (const [key, reg] of [...registers]) collect(key, reg);
+        return;
+      }
+      for (const path of paths) {
+        const key = keyOf(path);
+        const reg = registers.get(key);
+        if (reg) collect(key, reg);
       }
     },
     reset: () => {
@@ -2004,12 +2018,16 @@ export type OpSync<T = unknown> = {
     clock?: Hlc,
   ): void;
   /**
-   * Effect-preserving garbage collection on the relay's settled vector (per origin, the stamp of
-   * its last contiguously admitted version): superseded siblings and citation watermarks at or
-   * below it go; tombstones and epoch floors never do. Never changes the current value, and never
-   * changes how any later envelope folds — the relay runs the same rule on the same vector.
+   * Effect-preserving garbage collection on a settled vector (per origin, a stamp at or below
+   * which nothing new from it can arrive): superseded siblings and citation watermarks at or below
+   * it go; live tombstones and epoch floors never do. Never changes the current value, and never
+   * changes how any later envelope folds. With `paths`, only the registers at those paths are
+   * visited, so a replica can collect where each write landed.
    */
-  settle(settled: Readonly<Record<string, Hlc>>): void;
+  settle(
+    settled: Readonly<Record<string, Hlc>>,
+    paths?: readonly (readonly Key[])[],
+  ): void;
   /**
    * Adopt the room generation for every emission from now on (learned from a welcome). A change
    * from a known generation to another drops the emission floors: baselines belong to a
@@ -2362,7 +2380,7 @@ export function opSync<T extends object>(
       if (failed) throw error;
     },
     watermark: () => Object.fromEntries(versions),
-    settle: (settled) => conv.settle(settled),
+    settle: (settled, paths) => conv.settle(settled, paths),
     adopt: (next) => {
       if (instance !== undefined && instance !== '' && next !== instance)
         conv.clearFloors();

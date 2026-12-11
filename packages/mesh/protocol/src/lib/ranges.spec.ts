@@ -24,7 +24,7 @@ describe('recordAdmission', () => {
     expect(evidence.settled.get('a')).toEqual({ p: 80, l: 0 });
   });
 
-  it('keeps the settled stamp where the first run ends when a later version leaves a hole', () => {
+  it('a hole does not hold the settled stamp back: it follows the highest admitted version', () => {
     const evidence = fresh();
     recordAdmission(evidence, at('a', 1, 10));
     recordAdmission(evidence, at('a', 3, 30));
@@ -32,7 +32,7 @@ describe('recordAdmission', () => {
       [1, 1],
       [3, 3],
     ]);
-    expect(evidence.settled.get('a')).toEqual({ p: 10, l: 0 });
+    expect(evidence.settled.get('a')).toEqual({ p: 30, l: 0 });
   });
 
   it('continues from restored evidence exactly as the room that never stopped would', () => {

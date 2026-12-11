@@ -29,7 +29,9 @@
  *    legacy by the restore rule, is that "instance and index only" shape the generator already makes) hydrates as a new
  *    lineage with a fresh instance,
  *    index 0, replayBase 0, no maxima, no admissions, no refusals and no receipts: every answer in that lineage
- *    is the judgment of its own rows alone [legacyForgets]. Its boot writes ONE record of the cut kind, reason
+ *    is the judgment of its own rows alone, with one exception: the registers that entered bound the origins
+ *    they hold, so a version at or below the highest stamp they hold for its origin is refused 'order'
+ *    [legacyForgets]. An origin they hold no trace of is new. Its boot writes ONE record of the cut kind, reason
  *    restore, at the next sequence number, holding the new generation fields [storedRecords, sequence]; every
  *    welcome and queued answer after it waits for its durability [announcedDurable, behindDurable]; lost in a
  *    crash, the next boot mints another lineage and instance [lineage, freshInstance]. A restore with the
@@ -43,6 +45,12 @@
  *    lineage's receipts), remembered refusal (the same reason again), order, the empty test for a marked seed
  *    ('seeded'), room policy (ejects), admission gates [checkOrder]. The oracle states this order for itself;
  *    every answer is read where it was delivered to its sender, never from a return value.
+ *  - the 'order' check: a version at or below its origin's last stamp is refused. The last stamp is the stamp
+ *    of the origin's highest version admitted in the generation, or, before its first admission there, the
+ *    stamp the generation started it from: at a cut the highest the room ever admitted from it (a cut's seed
+ *    holds nothing above that), at a restore without fields the highest the restored registers hold for it,
+ *    at creation none. So a version refused or never admitted before a cut is not judged afresh after it when
+ *    the room already admitted a later one [checkOrder].
  *  - generation and order drops are answered at once, write no row and do not advance the sequence
  *    [atOnce, storedRecords, sequence]; also after a restore without fields before its record is durable, and
  *    such a drop names no generation [dropBeforeRestore]. "Everything after it waits" covers what names the
@@ -104,7 +112,9 @@
  * NON-COVERAGE:
  *  - values, registers, snapshots and deltas: an envelope is origin, version, instance, schema version, a seed
  *    mark and flags for its shape, the room policy and malformation. The admission gates are one condition of
- *    the room at the moment of a receive.
+ *    the room at the moment of a receive. Of the registers only their stamps are kept: every envelope is one
+ *    root write that cites nothing, so the root register holds, per origin, the highest stamp admitted since
+ *    the last discard cut, which installs a document none of the senders wrote.
  *  - the client: its seeding rule, its journal, its fates for a seed. Senders here send anything.
  *  - the handshake: hello ids, the reserved place of a welcome, join callbacks, the hello's schema reject. A
  *    hello carries only the instance and sequence its sender knows.
@@ -160,12 +170,13 @@
  *    round draws nothing, so every other draw of that schedule is unchanged.
  *
  * ASSUMPTIONS:
- *  - pre-cut maxima and extent on a hydrate without the generation fields cannot be broken in this model: it
- *    has no extent, and its maxima are generation state, cleared at every cut.
+ *  - the extent on a hydrate without the generation fields cannot be broken in this model: it has no extent.
+ *    Its maxima are generation state, cleared at every cut; the stamps a generation starts from are kept
+ *    beside them.
  *  - storage keeps a durable prefix of the groups in order (atomic keys, one writer per room).
  *  - a sender stamps a generation it learned from a released welcome.
  *  - instance and lineage ids are never reused, also across crashes.
- *  - the 'order' check refuses a version below the origin's highest version admitted in the generation.
+ *  - an envelope's stamp is its version: stamps rise with versions per origin, as an honest client's do.
  *  - a malformed envelope, a misshapen marked seed, an envelope under another origin or a room policy
  *    failure ejects its sender; nothing else does. The list of ejected senders lives in memory and is lost on a crash.
  */
@@ -263,6 +274,10 @@ type Checkpoint = {
   readonly maxV: readonly (readonly [string, number])[];
   readonly refusals: readonly (readonly [string, Reason])[];
   readonly receipts: readonly string[];
+  // per origin: the highest stamp the registers hold, the room ever admitted, the generation started from
+  readonly held: readonly (readonly [string, number])[];
+  readonly everMax: readonly (readonly [string, number])[];
+  readonly floor: readonly (readonly [string, number])[];
 };
 type Storage = { base: Checkpoint | null; groups: Group[]; durable: number };
 
@@ -276,6 +291,9 @@ type Room = {
   maxV: Map<string, number>;
   refusals: Map<string, Reason>;
   receipts: Set<string>;
+  held: Map<string, number>;
+  everMax: Map<string, number>;
+  floor: Map<string, number>;
 };
 
 type Variant = 'snapshot' | 'delta' | 'up-to-date';
@@ -391,7 +409,11 @@ type Mutant =
   | 'versionlessSeedDropped'
   | 'versionlessSeedRaises'
   | 'versionlessSeedResets'
-  | 'seedRaisesByOne';
+  | 'seedRaisesByOne'
+  | 'cutForgetsStamps'
+  | 'cutFloorFromSeedOnly'
+  | 'restoreForgetsRegisters'
+  | 'hydrateForgetsFloor';
 type Rule = 'lineageAndBase' | 'baseOnly' | 'strict';
 // swap: the relay's order with the entries at swap and swap + 1 exchanged
 type Cfg = {
@@ -492,15 +514,21 @@ function restore(cp: Checkpoint, cfg: Cfg): Room {
     maxV: new Map(),
     refusals: new Map(),
     receipts: new Set(),
+    held: new Map(cp.held),
+    everMax: new Map(),
+    floor: new Map(),
   };
   if (!gen) {
     if (m === 'legacyKeepsRefusals') room.refusals = new Map(cp.refusals);
     if (m === 'legacyKeepsReceipts') room.receipts = new Set(cp.receipts);
     if (m === 'legacyIgnoresStoredEmpty') room.empty = false;
-    if (m === 'legacyKeepsMaxima') room.maxV = new Map(cp.maxV);
+    // the room's maxima, not the registers, then bound the new lineage
+    if (m === 'legacyKeepsMaxima') room.everMax = new Map(cp.everMax);
     if (m === 'legacyKeepsAdmissions') room.admitted = new Set(cp.admitted);
     return room;
   }
+  room.everMax = new Map(cp.everMax);
+  room.floor = new Map(m === 'hydrateForgetsFloor' ? [] : cp.floor);
   room.gen = m === 'restoreBaseZero' ? { ...gen, replayBase: 0 } : gen;
   room.admitted = new Set(cp.admitted);
   room.maxV = new Map(
@@ -544,15 +572,22 @@ function apply(room: Room | null, r: Rec, cfg: Cfg): Room {
       maxV: new Map(),
       refusals: new Map(),
       receipts: new Set(),
+      held: new Map(),
+      everMax: new Map(),
+      floor: new Map(),
     };
   }
   if (!room) throw new Error(`record ${r.k} before a generation`);
+  const raise = (to: Map<string, number>, o: string, v: number) =>
+    to.set(o, Math.max(to.get(o) ?? 0, v));
   const restoring = r.k === 'cut' && r.reason === 'restore';
   if (!(restoring && m === 'restoreNoAdvance')) room.seq++;
   if (r.k === 'admit') {
     const key = keyOf(r.o, r.v);
     room.admitted.add(key);
     room.maxV.set(r.o, Math.max(room.maxV.get(r.o) ?? 0, r.v));
+    raise(room.held, r.o, r.v);
+    raise(room.everMax, r.o, r.v);
     room.empty = false;
     if (r.schema !== undefined) room.schema = r.schema;
   } else if (r.k === 'cut' && r.reason === 'restore') {
@@ -562,6 +597,10 @@ function apply(room: Room | null, r: Rec, cfg: Cfg): Room {
       index: r.index,
       replayBase: r.replayBase,
     };
+    // what entered bounds every origin it holds a trace of; nothing else of the old lineage does
+    for (const [o, v] of room.held) raise(room.everMax, o, v);
+    room.floor =
+      m === 'restoreForgetsRegisters' ? new Map() : new Map(room.everMax);
   } else if (r.k === 'refuse') {
     const forget =
       (m === 'forgetCitation' && r.reason === 'citation') ||
@@ -573,6 +612,14 @@ function apply(room: Room | null, r: Rec, cfg: Cfg): Room {
     room.admitted = new Set();
     if (m !== 'refusalsKeptAcrossCut') room.refusals = new Map();
     room.maxV = new Map();
+    // the seed holds nothing above what the room admitted, so the room's maxima are the floor
+    room.floor =
+      m === 'cutForgetsStamps'
+        ? new Map()
+        : m === 'cutFloorFromSeedOnly'
+          ? new Map(r.policy === 'replay' ? room.held : [])
+          : new Map(room.everMax);
+    if (r.policy === 'discard') room.held = new Map();
     room.schema = r.schema;
     if (m === 'emptyPerGeneration') room.empty = true;
   }
@@ -839,6 +886,9 @@ class Relay {
       maxV: [...r.maxV],
       refusals: [...r.refusals],
       receipts: [...r.receipts],
+      held: [...r.held],
+      everMax: [...r.everMax],
+      floor: [...r.floor],
     };
   }
 
@@ -880,8 +930,10 @@ class Relay {
         if (!was) return null;
         return m === 'rememberedAsDuplicate' ? 'duplicate' : was;
       }
-      case 'order':
-        return env.v < (r.maxV.get(env.o) ?? 0) ? 'order' : null;
+      case 'order': {
+        const last = Math.max(r.maxV.get(env.o) ?? 0, r.floor.get(env.o) ?? 0);
+        return env.v <= last ? 'order' : null;
+      }
       case 'seeded':
         return env.seed && !r.empty && m !== 'noEmptyTest' ? 'seeded' : null;
       case 'policy':
@@ -1008,7 +1060,8 @@ class Relay {
 // THE ORACLE. It is built only from the schedule (joins, leaves, sends, cuts with their policy, persists,
 // crashes, hydrates, evictions) and from what the relay delivered or stored. It keeps its own history of
 // rows, never reads the relay's maps, and counts generations, bases and emptiness for itself.
-// what the generation hydrated from a checkpoint without fields had admitted and refused; none of it may count
+// what the generation hydrated from a checkpoint without fields had admitted and refused, and the room's
+// maxima; none of it may count, only the registers that entered with it
 type Old = {
   readonly max: ReadonlyMap<string, number>;
   readonly admitted: ReadonlySet<string>;
@@ -1024,8 +1077,8 @@ type SLin = {
 };
 
 // the oracle's own reading of the admission order: the generation fence, the schema, an admitted version
-// (duplicate), a remembered refusal, a version below the highest admitted ('order'), the empty test for a
-// marked seed, the room policy, the admission gates
+// (duplicate), a remembered refusal, a version at or below its origin's last stamp ('order'), the empty test
+// for a marked seed, the room policy, the admission gates
 const ORACLE_ORDER = [
   'generation',
   'schema',
@@ -1278,6 +1331,35 @@ class World {
     return this.schemaAt(end).s;
   }
 
+  // an origin's stamps after the rows before `end`, folded from the oracle's own rows (a stamp is its
+  // version): held, the highest the registers hold, which a discard cut's document replaces; ever, the
+  // highest the room admitted, which a restore without fields restarts from what the registers hold
+  private stampsAt(end: number, o: string): { held: number; ever: number } {
+    let held = 0;
+    let ever = 0;
+    for (let i = this.roomStart; i < end; i++) {
+      const r = this.rows[i];
+      if (r.k === 'admit' && r.o === o) {
+        held = Math.max(held, r.v);
+        ever = Math.max(ever, r.v);
+      } else if (r.k === 'cut' && r.g.policy === 'discard') held = 0;
+      else if (r.k === 'restore') ever = held;
+    }
+    return { held, ever };
+  }
+
+  // the stamp generation g started an origin from: the room's highest at a cut, the registers' highest at a
+  // restore without fields, none at creation
+  private floorOf(g: SGen, o: string): number {
+    for (let i = this.roomStart; i < this.rows.length; i++) {
+      const r = this.rows[i];
+      if (!isGenRow(r) || r.g !== g) continue;
+      const { held, ever } = this.stampsAt(i, o);
+      return r.k === 'cut' ? ever : r.k === 'restore' ? held : 0;
+    }
+    return 0;
+  }
+
   private newLineage(
     k: 'gen' | 'restore',
     initialEmpty: boolean,
@@ -1513,6 +1595,7 @@ class World {
         r.k === 'admit' && r.g === g && r.o === env.o ? r.v : 0,
       ),
     );
+    const floor = this.floorOf(g, env.o);
     const roomSchema = this.schema();
     const fails: Record<Check, Reason | 'policy' | null> = {
       generation: env.inst !== this.instId.get(g) ? 'generation' : null,
@@ -1524,7 +1607,7 @@ class World {
         ? 'duplicate'
         : null,
       remembered: refusal?.k === 'refuse' ? refusal.reason : null,
-      order: env.v < top ? 'order' : null,
+      order: env.v <= Math.max(top, floor) ? 'order' : null,
       seeded:
         env.seed && !this.emptyAt(g.lin, this.rows.length) ? 'seeded' : null,
       policy: env.policyOk ? null : 'policy',
@@ -1537,6 +1620,11 @@ class World {
     const first = steps.find((k) => fails[k]);
     const want = first ? (fails[first] as Reason | 'policy') : 'admitted';
     const reaches = !fails.generation && !fails.schema;
+    const started = g.parent ? 'Cut' : g.lin.old ? 'Restore' : null;
+    if (started && first === 'order' && env.v > top)
+      this.reached.add(`stamp:after${started}`);
+    if (started && want === 'admitted')
+      this.reached.add(`admitted:after${started}`);
     this.markRestored(g, env, rows, first);
     const old = g.lin.old;
     if (old && reaches && !fails.duplicate) {
@@ -1764,11 +1852,10 @@ class World {
       if (r.k === 'admit' && r.g.lin === g.lin) {
         const key = keyOf(r.o, r.v);
         if (r.g !== g) receipts.add(key);
-        else {
-          admitted.add(key);
-          max.set(r.o, Math.max(max.get(r.o) ?? 0, r.v));
-        }
+        else admitted.add(key);
       }
+      if (r.k === 'admit' && !max.has(r.o))
+        max.set(r.o, this.stampsAt(this.rows.length, r.o).ever);
       if (r.k === 'refuse' && r.g === g) refused.set(keyOf(r.o, r.v), r.reason);
     }
     return { max, admitted, receipts, refused };
@@ -1920,7 +2007,7 @@ class World {
   }
 
   // an answer the oracle did not expect; in a lineage minted from a checkpoint without fields it is also
-  // evidence that something of the old lineage still counts
+  // evidence that something of the old lineage counts beyond the registers that entered, or that they do not
   private wrong(lin: SLin | undefined, why: string): void {
     this.fail('checkOrder', why);
     if (lin?.old) this.fail('legacyForgets', why);
@@ -2334,7 +2421,9 @@ function schedule(
 // two senders join and the room is cut; each sends one version stamped with the old instance (fenced), then
 // admits two; one has a fourth refused by a gate, the other sends a marked seed into the room they filled; the
 // room is hydrated, both rejoin and resend all eight in a random order: what the generation after the hydrate
-// answers shows what it kept (a fenced version below a kept maximum is an order drop)
+// answers shows what it kept (a fenced version below a kept maximum is an order drop). In a quarter of the
+// rounds a discard cut replaces their document first, so a hydrate without fields finds no trace of either
+// sender in the registers; its one draw comes last, so the round's other draws are as they were
 function hydrateRound(rng: () => number, m: string, n: string): Act[] {
   const s = (who: string, o: Partial<SendSpec>): Act => ({
     t: 'send',
@@ -2362,6 +2451,11 @@ function hydrateRound(rng: () => number, m: string, n: string): Act[] {
     .map(({ who, ago }) =>
       s(who, { fresh: false, ago, gateRefuses: rng() < 0.12 }),
     );
+  const hydrate = hydrateAct(rng, 0.5);
+  const wipe: Act[] =
+    rng() < 0.25
+      ? [{ t: 'cut', policy: 'discard', migrate: false }, ...settle]
+      : [];
   return [
     { t: 'join', m, forget: false },
     { t: 'join', m: n, forget: false },
@@ -2377,7 +2471,8 @@ function hydrateRound(rng: () => number, m: string, n: string): Act[] {
     s(m, { gateRefuses: true }),
     s(n, { seed: true }),
     ...settle,
-    hydrateAct(rng, 0.5),
+    ...wipe,
+    hydrate,
     { t: 'join', m, forget: false },
     { t: 'join', m: n, forget: false },
     ...settle,
@@ -2677,6 +2772,10 @@ const REACHED = [
   'seedBelow:empty',
   'seedBelow:notEmpty',
   'seedRaise:afterBoot',
+  'admitted:afterCut',
+  'admitted:afterRestore',
+  'stamp:afterCut',
+  'stamp:afterRestore',
 ];
 
 // shapes that cannot happen: an order drop before a restore record is durable (no member holds the new
@@ -2764,9 +2863,11 @@ describe('MODEL room creation: each neutered rule breaks a named property', () =
       ['checkOrder', 'storedRecords'],
     ],
     [
+      // nothing is admitted twice: a version admitted before the cut is at or below the stamp the cut
+      // started its origin from, so it is refused order instead of acknowledged
       'the duplicate step reads the current generation only',
       { mutant: 'duplicateThisGenerationOnly' },
-      ['checkOrder', 'storedRecords'],
+      ['checkOrder'],
     ],
     [
       "'seeded' released at once",
@@ -2970,7 +3071,7 @@ describe('MODEL room creation: each neutered rule breaks a named property', () =
       ['checkOrder', 'legacyForgets'],
     ],
     [
-      'a checkpoint without fields keeps its maxima',
+      "a checkpoint without fields keeps the room's maxima as the stamps the new lineage starts from",
       { mutant: 'legacyKeepsMaxima' },
       ['checkOrder', 'legacyForgets'],
     ],
@@ -2978,6 +3079,26 @@ describe('MODEL room creation: each neutered rule breaks a named property', () =
       'a checkpoint without fields keeps its admissions',
       { mutant: 'legacyKeepsAdmissions' },
       ['checkOrder', 'legacyForgets'],
+    ],
+    [
+      'a checkpoint without fields whose registers bound nothing, so every earlier version is judged afresh',
+      { mutant: 'restoreForgetsRegisters' },
+      ['checkOrder', 'legacyForgets'],
+    ],
+    [
+      'a cut that starts every origin from nothing, so a version refused or never admitted before it is judged afresh',
+      { mutant: 'cutForgetsStamps' },
+      ['checkOrder'],
+    ],
+    [
+      "a cut that starts every origin from its seed alone, not from the room's maxima",
+      { mutant: 'cutFloorFromSeedOnly' },
+      ['checkOrder'],
+    ],
+    [
+      'a hydrate with the fields that forgets the stamps its generation started from',
+      { mutant: 'hydrateForgetsFloor' },
+      ['checkOrder'],
     ],
     [
       'an envelope under another origin admitted instead of ejecting its sender',
@@ -3015,9 +3136,10 @@ describe('MODEL room creation: each neutered rule breaks a named property', () =
       ['checkOrder'],
     ],
     [
+      // as above: the forgotten receipt is refused order, never admitted twice
       'a hydrate that forgets the receipts',
       { mutant: 'hydrateForgetsReceipts' },
-      ['admittedOnce'],
+      ['checkOrder'],
     ],
     [
       'a hydrate that forgets the refusals',
@@ -3480,12 +3602,10 @@ describe('MODEL room creation: pinned schedules for emptiness and the seed', () 
     expect(clean(w)).toEqual([]);
   });
 
-  it('a duplicate step that reads the current generation only tells the seed it lost and admits the write twice', () => {
+  it('a duplicate step that reads the current generation only answers both resends order, not duplicate: the stamp the cut started a from refuses them', () => {
     const w = acrossCut({ mutant: 'duplicateThisGenerationOnly' });
-    expect(w.told('a')).toEqual(['admitted', 'admitted', 'seeded', 'admitted']);
-    expect(clean(w)).toEqual(
-      expect.arrayContaining(['admittedOnce', 'checkOrder']),
-    );
+    expect(w.told('a')).toEqual(['admitted', 'admitted', 'order', 'order']);
+    expect(clean(w)).toEqual(expect.arrayContaining(['checkOrder']));
   });
 });
 
@@ -4199,18 +4319,14 @@ describe('MODEL room creation: pinned schedules for checkpoints', () => {
     return { w, first, old, stored, next };
   };
 
-  it('a checkpoint without the generation fields hydrates a new lineage with a fresh instance, index 0, replayBase 0, no refusals and no receipts, and its old instance is fenced', () => {
+  it('a checkpoint without the generation fields hydrates a new lineage with a fresh instance, index 0, replayBase 0, no refusals and no receipts, and its old instance is fenced; the version its registers hold is refused order and the refused one above it is admitted', () => {
     const { w, first, old, stored, next } = legacy({});
     expect(stored.gen).toBeUndefined();
     expect(next.lineage).not.toBe(old.lineage);
     expect([first.inst, old.inst]).not.toContain(next.inst);
     expect([next.index, next.replayBase, next.empty]).toEqual([0, 0, false]);
     expect(ruleKeeps(w.client('a').tokens[0].f, next)).toBe(false);
-    expect(w.told('a').slice(-3)).toEqual([
-      'generation',
-      'admitted',
-      'admitted',
-    ]);
+    expect(w.told('a').slice(-3)).toEqual(['generation', 'order', 'admitted']);
     expect(clean(w)).toEqual([]);
   });
 
@@ -4228,7 +4344,7 @@ describe('MODEL room creation: pinned schedules for checkpoints', () => {
     const refusals = legacy({ mutant: 'legacyKeepsRefusals' });
     expect(refusals.w.told('a').slice(-3)).toEqual([
       'generation',
-      'admitted',
+      'order',
       'citation',
     ]);
     expect(clean(refusals.w)).toEqual(expect.arrayContaining(['checkOrder']));
@@ -4302,6 +4418,9 @@ describe('MODEL room creation: pinned schedules for checkpoints', () => {
           maxV: [['a', 3]],
           refusals: [['a@1', 'citation']],
           receipts: [],
+          held: [],
+          everMax: [],
+          floor: [],
         },
         groups: [],
         durable: 0,
@@ -4524,35 +4643,123 @@ describe('MODEL room creation: what a hydrate keeps', () => {
     return { w, heard: w.told('a').slice(-4) };
   };
 
-  it('a checkpoint without the generation fields restores no maxima, admissions, receipts or refusals: a version below the highest admitted one, and every version admitted or refused before, is admitted under the new lineage', () => {
+  it('a checkpoint without the generation fields restores no maxima, admissions, receipts or refusals, only its registers: every version at or below the highest they hold is refused order under the new lineage, and the version refused before above it is admitted', () => {
     const { w, heard } = freshLineage({});
     expect(w.told('a').slice(0, 3)).toEqual([
       'admitted',
       'admitted',
       'citation',
     ]);
-    expect(heard).toEqual(['admitted', 'admitted', 'admitted', 'admitted']);
+    expect(heard).toEqual(['order', 'order', 'order', 'admitted']);
     expect(clean(w)).toEqual([]);
   });
 
-  it('a hydrate without fields that keeps the maxima, the admissions, the receipts or the refusals is caught on the delivered answers', () => {
+  it('a hydrate without fields that keeps the admissions, the receipts or the refusals, or whose registers bound nothing, is caught on the delivered answers', () => {
     for (const [mutant, heard] of [
-      ['legacyKeepsMaxima', ['order', 'order', 'admitted', 'admitted']],
       [
-        'legacyKeepsAdmissions',
-        ['admitted', 'admitted', 'duplicate', 'admitted'],
+        'restoreForgetsRegisters',
+        ['admitted', 'admitted', 'admitted', 'admitted'],
       ],
-      [
-        'legacyKeepsReceipts',
-        ['admitted', 'duplicate', 'admitted', 'admitted'],
-      ],
-      ['legacyKeepsRefusals', ['admitted', 'admitted', 'admitted', 'citation']],
+      ['legacyKeepsAdmissions', ['order', 'order', 'duplicate', 'admitted']],
+      // order drops leave at once and a duplicate through the queue, so a@2's duplicate is heard after them
+      ['legacyKeepsReceipts', ['order', 'order', 'duplicate', 'admitted']],
+      ['legacyKeepsRefusals', ['order', 'order', 'order', 'citation']],
     ] as const) {
       const run = freshLineage({ mutant });
       expect([mutant, run.heard]).toEqual([mutant, heard]);
       expect(clean(run.w)).toEqual(
         expect.arrayContaining(['checkOrder', 'legacyForgets']),
       );
+    }
+  });
+
+  // a's one admission is replaced by a discard cut's document; b writes after it
+  const restoredAfterDiscard = (cfg: Cfg) => {
+    const w = new World(cfg);
+    w.join('a');
+    w.join('b');
+    w.settle();
+    const refused = env(w, 'a');
+    w.send('a', refused, true);
+    w.send('a', env(w, 'a'));
+    w.settle();
+    w.cut('discard');
+    w.settle();
+    const held = env(w, 'b');
+    w.send('b', held);
+    w.settle();
+    w.hydrate(true, false);
+    w.join('a');
+    w.join('b');
+    w.settle();
+    w.send('a', again(w, 'a', refused));
+    w.send('b', again(w, 'b', held));
+    w.settle();
+    return { w, heard: [w.told('a').at(-1), w.told('b').at(-1)] };
+  };
+
+  it("a checkpoint without the generation fields: an origin its registers hold no trace of is new, so its version below the room's old maximum is admitted, and one they hold is refused order", () => {
+    const { w, heard } = restoredAfterDiscard({});
+    expect(heard).toEqual(['admitted', 'order']);
+    expect(clean(w)).toEqual([]);
+  });
+
+  it("a hydrate without fields that starts from the room's maxima, or from nothing, is caught on the delivered answers", () => {
+    for (const [mutant, heard] of [
+      ['legacyKeepsMaxima', ['order', 'order']],
+      ['restoreForgetsRegisters', ['admitted', 'admitted']],
+    ] as const) {
+      const run = restoredAfterDiscard({ mutant });
+      expect([mutant, run.heard]).toEqual([mutant, heard]);
+      expect(clean(run.w)).toEqual(
+        expect.arrayContaining(['checkOrder', 'legacyForgets']),
+      );
+    }
+  });
+});
+
+describe('MODEL room creation: the stamp an origin starts a generation from', () => {
+  // a@1 is refused by a gate, a@2 admitted; after the cut a@1 is resent and a@3 sent
+  const afterCut = (cfg: Cfg, policy: Policy) => {
+    const w = new World(cfg);
+    w.join('a');
+    w.settle();
+    const refused = env(w, 'a');
+    w.send('a', refused, true);
+    w.send('a', env(w, 'a'));
+    w.settle();
+    w.cut(policy);
+    w.settle();
+    w.send('a', again(w, 'a', refused));
+    w.send('a', env(w, 'a'));
+    w.settle();
+    return w;
+  };
+
+  it('a version refused before a replay or a discard cut, below one the room admitted, is refused order after it, never judged afresh; the next version is admitted', () => {
+    for (const policy of ['replay', 'discard'] as const) {
+      const w = afterCut({}, policy);
+      expect([policy, w.told('a')]).toEqual([
+        policy,
+        ['citation', 'admitted', 'order', 'admitted'],
+      ]);
+      expect(clean(w)).toEqual([]);
+    }
+  });
+
+  it('a cut that starts every origin from nothing, or a discard cut that starts it from its seed alone, admits that version: the earlier rule, caught', () => {
+    for (const [mutant, policy] of [
+      ['cutForgetsStamps', 'replay'],
+      ['cutForgetsStamps', 'discard'],
+      ['cutFloorFromSeedOnly', 'discard'],
+    ] as const) {
+      const w = afterCut({ mutant }, policy);
+      expect([mutant, policy, w.told('a')]).toEqual([
+        mutant,
+        policy,
+        ['citation', 'admitted', 'admitted', 'admitted'],
+      ]);
+      expect(clean(w)).toEqual(expect.arrayContaining(['checkOrder']));
     }
   });
 });

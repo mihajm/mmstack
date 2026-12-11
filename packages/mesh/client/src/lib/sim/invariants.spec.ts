@@ -117,6 +117,46 @@ describe('relayRetainsJournal (invariant 2b) — must reject tampered register s
     expect(v.ok, v.message).toBe(true);
   });
 
+  // o3 supersedes o2's value at `a`: a relay that collects at the write holds o3's value alone
+  const superseded = [
+    env(1, [set([], {})]),
+    env(2, [set(['a'], 1)]),
+    env(3, [
+      { ...set(['a'], 2), cites: [{ origin: 'o2', hlc: { p: 2, l: 0 } }] },
+    ]),
+  ];
+  const collectedTwin = () => {
+    const twin = createRegisterStore();
+    for (const e of superseded) twin.ingest(e);
+    twin.settle({ o2: { p: 2, l: 0 }, o3: { p: 3, l: 0 } }, [['a']]);
+    return twin;
+  };
+
+  it('ok when the relay collected a superseded value at the write that replaced it', () => {
+    const v = relayRetainsJournal(
+      undefined,
+      superseded,
+      collectedTwin().checkpoint(),
+    );
+    expect(v.ok, v.message).toBe(true);
+  });
+
+  it('fails when the relay dropped a live value', () => {
+    const regs = collectedTwin()
+      .checkpoint()
+      .map((r) => (r.path[0] === 'a' ? { ...r, siblings: [] } : r));
+    const v = relayRetainsJournal(undefined, superseded, regs);
+    expect(v.ok).toBe(false);
+    expect(v.message).toContain('register state');
+  });
+
+  it('fails when the relay kept a superseded value', () => {
+    const twin = createRegisterStore();
+    for (const e of superseded) twin.ingest(e);
+    const v = relayRetainsJournal(undefined, superseded, twin.checkpoint());
+    expect(v.ok).toBe(false);
+  });
+
   it('fails when the relay state lost or altered a register', () => {
     const journal = [env(1, [set([], {})]), env(2, [set(['a'], 1)])];
     const twin = createRegisterStore();

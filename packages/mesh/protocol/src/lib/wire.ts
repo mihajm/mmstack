@@ -357,13 +357,11 @@ export type ServerDirectMsg = {
 };
 
 /**
- * The room's settled vector moved: per origin, the stamp of the last version in that origin's
- * contiguously admitted prefix. Nothing new from an origin can arrive at or below its entry
- * (per-connection FIFO, per-origin monotone stamps, in-order resend), and anything that does
- * is a duplicate the relay answers as such. Clients garbage-collect superseded siblings and
- * citation watermarks at or below it — the same rule the relay runs — and nothing else. It
- * rides behind the envelope that moved it, so a client never collects a watermark before the
- * write it protected has passed.
+ * The room's settled vector moved. Sent by relays of earlier releases; this relay no longer
+ * sends it, since it collects at each write and a client can derive the same stamps from the
+ * envelopes it is delivered. The type stays so either side can still talk to the other's
+ * earlier release: a client may receive it from an older relay and collect superseded siblings
+ * and citation watermarks at or below it, the same rule the relay runs, and nothing else.
  */
 export type SettledMsg = {
   readonly t: 'settled';

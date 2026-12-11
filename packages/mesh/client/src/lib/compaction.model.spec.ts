@@ -187,7 +187,20 @@ type Admission = {
 };
 
 /** What the run varies about the admission rule, to show which parts of it the theorem rests on. */
-type Rule = { readonly orderGate: boolean };
+type Rule = {
+  readonly orderGate: boolean;
+  /**
+   * The relay refuses some versions for good (a journaled refusal): nobody but their author ever
+   * ingests them, so the origin's admitted versions have a hole.
+   */
+  readonly refusals?: boolean;
+  /**
+   * The settled stamp follows the origin's highest admitted version instead of its first
+   * contiguous run. Sound for the same reason the first-run anchor is: with the order gate nothing
+   * below an admitted version is ever admitted later, so a hole never fills.
+   */
+  readonly settleAtMax?: boolean;
+};
 const RELAY_RULE: Rule = { orderGate: true };
 
 type RelayPair = Admission & {
@@ -240,7 +253,7 @@ const admit = (
   if (rule.orderGate && e.version < maxOf(r, e.origin)) return false;
   r.admitted.add(keyOfEnv(e));
   const next = r.nextVersion.get(e.origin);
-  if (next === undefined || e.version === next) {
+  if (next === undefined || e.version === next || rule.settleAtMax) {
     r.nextVersion.set(e.origin, e.version + 1);
     r.settled[e.origin] = e.hlc;
   }
@@ -278,11 +291,68 @@ const sizeOf = (regs: ReturnType<Store['checkpoint']>): number =>
   regs.reduce((n, r) => n + r.siblings.length + Object.keys(r.water).length, 0);
 const collected = { u: 0, c: 0, recovered: 0, stale: 0, lateEntries: 0 };
 
+// ─── local collection: the rule applied only to the registers an envelope wrote ──────────────
+
+type Regs = ReturnType<Store['checkpoint']>;
+/**
+ * How a run collects on its C twins. `points`: a full pass at random steps (the proof above).
+ * `touched`: after every ingest, the candidate rule on the registers that envelope wrote and on no
+ * other. `first-op`: the same on the first op's register alone, which leaves the registers a group
+ * of clears wrote, to show the comparison with a full pass has teeth.
+ */
+type Collect = 'points' | 'touched' | 'first-op';
+
+const regKey = (path: readonly Key[]): string => JSON.stringify(path);
+const storeFrom = (regs: Regs): Store => {
+  const st = createRegisterStore();
+  st.load(regs);
+  return st;
+};
+const foldFrom = (regs: Regs, origin: string, floors: Fold): Fold => {
+  const f = createConvergingApply({ origin });
+  f.load(regs);
+  f.restoreFloors(floors.emissionFloors());
+  return f;
+};
+/** The registers a collection after `e` visits. */
+const pathsOf = (e: OpEnvelope, how: Collect): readonly (readonly Key[])[] =>
+  (how === 'first-op' ? e.ops.slice(0, 1) : e.ops).map((op) => op.path);
+/** What a register state retains, in one order: the siblings and watermarks of every register. */
+const retainedOf = (regs: Regs): string =>
+  JSON.stringify(
+    regs
+      .filter((r) => r.siblings.length + Object.keys(r.water).length > 0)
+      .map((r) => ({
+        path: regKey(r.path),
+        siblings: r.siblings
+          .map((x) => `${x.origin}@${x.hlc.p}.${x.hlc.l}:${x.kind}`)
+          .sort(),
+        water: Object.entries(r.water)
+          .map(([o, h]) => `${o}@${h.p}.${h.l}`)
+          .sort(),
+      }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  );
+/** Superseded siblings and watermarks: what a register state holds that no fold reads. */
+const garbageOf = (regs: Regs): number =>
+  regs.reduce(
+    (n, r) =>
+      n +
+      Object.keys(r.water).length +
+      r.siblings.filter((x) => {
+        const w = r.water[x.origin];
+        return !!w && compareHlc(x.hlc, w) <= 0;
+      }).length,
+    0,
+  );
+const local = { garbageU: 0, garbageC: 0, groups: 0, citesAhead: 0, holes: 0 };
+
 function run(
   seed: number,
   steps: number,
   withSettle: boolean,
   rule: Rule = RELAY_RULE,
+  collect: Collect = 'points',
 ): string | null {
   const rnd = mulberry32(seed);
   stamps.clear();
@@ -390,12 +460,71 @@ function run(
     return null;
   };
 
+  /** The store after the candidate rule ran, in place, on the registers `e` wrote. */
+  const storeCollected = (
+    store: Store,
+    settled: Record<string, Hlc>,
+    e: OpEnvelope,
+  ): Store => {
+    store.settle(settled, pathsOf(e, collect));
+    return store;
+  };
+  /** After `to` ingested `e`: collect in place on its C twin; U never collects. */
+  const collectLocal = (to: Replica | RelayPair, e: OpEnvelope): void => {
+    if (collect === 'points') return;
+    if ('origin' in to) to.c.settle(to.settled, pathsOf(e, collect));
+    else to.c = storeCollected(to.c, to.settled, e);
+  };
+  /** A full pass over a locally collected state finds nothing left to take. */
+  const sweepFindsNothing = (): string | null => {
+    if (collect === 'points') return null;
+    for (const r of replicas.values()) {
+      const regs = r.c.checkpoint();
+      const swept = foldFrom(regs, r.origin, r.c);
+      swept.settle(r.settled);
+      if (retainedOf(regs) !== retainedOf(swept.checkpoint()))
+        return `seed ${seed}: ${r.origin} holds what a full pass takes: ${retainedOf(regs)} vs ${retainedOf(swept.checkpoint())}`;
+    }
+    const sides: [string, Store, Record<string, Hlc>][] = [
+      ['relay', relay.c, relay.settled],
+    ];
+    if (relay.r)
+      sides.push(['recovered relay', relay.r.store, relay.r.admission.settled]);
+    for (const [name, store, settled] of sides) {
+      const regs = store.checkpoint();
+      const swept = storeFrom(regs);
+      swept.settle(settled);
+      if (retainedOf(regs) !== retainedOf(swept.checkpoint()))
+        return `seed ${seed}: the ${name} holds what a full pass takes: ${retainedOf(regs)} vs ${retainedOf(swept.checkpoint())}`;
+    }
+    return null;
+  };
+
+  /** Versions the relay refused for good: only their author holds them. */
+  const refused = new Set<string>();
   const deliver = (e: OpEnvelope, to: Replica | RelayPair) => {
-    if (!('origin' in to) && to.r && admit(to.r.admission, e, rule))
+    if (refused.has(keyOfEnv(e))) return;
+    if (!('origin' in to) && to.r && admit(to.r.admission, e, rule)) {
       to.r.store.ingest(e); // C8: the recovered twin keeps pace
+      if (collect !== 'points')
+        to.r.store = storeCollected(to.r.store, to.r.admission.settled, e);
+    }
     if (!admit(to, e, rule)) return; // C5: duplicate or out-of-order refused, never ingested
+    if (collect !== 'points') {
+      if (e.ops.length > 1) local.groups++;
+      const ahead = e.ops.some((op) =>
+        (op.cites ?? []).some((c) => {
+          const done = to.settled[c.origin];
+          return (
+            c.origin !== e.origin && (!done || compareHlc(c.hlc, done) > 0)
+          );
+        }),
+      );
+      if (ahead) local.citesAhead++;
+    }
     to.u.ingest(e);
     to.c.ingest(e);
+    collectLocal(to, e);
     if (!('origin' in to)) to.log.push(e);
   };
 
@@ -440,6 +569,11 @@ function run(
         rep.nextVersion.set(o, v + 1);
         rep.settled[o] = hlc;
       }
+      collectLocal(rep, e);
+      if (rule.refusals && rnd() < 0.08) {
+        refused.add(keyOfEnv(e));
+        local.holes++;
+      }
     } else if (r < 0.42) {
       // the ghost writes: usually its next version, sometimes a stale one from below its entry
       const path = PATHS[Math.floor(rnd() * PATHS.length)];
@@ -477,7 +611,9 @@ function run(
       // collect garbage on one C twin with the candidate rule (or the old rule, to show teeth)
       const targets: (Replica | RelayPair)[] = [...replicas.values(), relay];
       const to = targets[Math.floor(rnd() * targets.length)];
-      if (withSettle) {
+      if (collect !== 'points') {
+        // local collection has no pass of its own: the step is spent
+      } else if (withSettle) {
         to.c.settle(to.settled);
         if (!('origin' in to) && to.r && rnd() < 0.5)
           to.r.store.settle(to.r.admission.settled);
@@ -500,12 +636,15 @@ function run(
           admission: cloneAdmission(relay),
         };
       } else {
-        const store = createRegisterStore();
+        let store = createRegisterStore();
         store.load(relay.checkpoint.registers);
         const admission = cloneAdmission(relay.checkpoint.admission);
         for (const e of relay.log.slice(relay.checkpoint.at)) {
-          if (admit(admission, e, rule)) store.ingest(e);
-          if (rnd() < 0.3) store.settle(admission.settled);
+          if (!admit(admission, e, rule)) continue;
+          store.ingest(e);
+          if (collect !== 'points')
+            store = storeCollected(store, admission.settled, e);
+          else if (rnd() < 0.3) store.settle(admission.settled);
         }
         relay.r = { store, admission };
       }
@@ -532,8 +671,27 @@ function run(
         relay.c = freshStore(relay.c);
       }
     }
-    const violation = observe();
+    const violation = observe() ?? sweepFindsNothing();
     if (violation) return violation + ` (step ${step})`;
+  }
+  if (collect !== 'points') {
+    // drain: everything authored reaches everyone, then nothing dead is left anywhere
+    const everyone: (Replica | RelayPair)[] = [...replicas.values(), relay];
+    for (const [from, queue] of authored) {
+      for (const to of everyone) {
+        if ('origin' in to && to.origin === from) continue;
+        const key = `${from}>${'origin' in to ? to.origin : 'relay'}`;
+        for (let i = cursor.get(key) ?? 0; i < queue.length; i++)
+          deliver(queue[i], to);
+        cursor.set(key, queue.length);
+      }
+    }
+    const violation = observe() ?? sweepFindsNothing();
+    if (violation) return violation + ' (after the drain)';
+    for (const to of everyone) {
+      local.garbageU += garbageOf(to.u.checkpoint());
+      local.garbageC += garbageOf(to.c.checkpoint());
+    }
   }
   for (const r of replicas.values()) {
     collected.u += sizeOf(r.u.checkpoint());
@@ -582,4 +740,80 @@ describe('compaction proof: observational equivalence', () => {
       if (run(seed, 80, true, { orderGate: false }) !== null) seen++;
     expect(seen).toBeGreaterThan(0);
   });
+});
+
+describe('compaction proof: collection local to the write', () => {
+  const reset = (): void => {
+    local.garbageU = 0;
+    local.garbageC = 0;
+    local.groups = 0;
+    local.citesAhead = 0;
+    local.holes = 0;
+  };
+
+  it('collecting only the registers an envelope wrote is unobservable, and leaves a full pass nothing, across 600 seeds × 80 steps', () => {
+    reset();
+    for (let seed = 0; seed < 600; seed++) {
+      expect(run(seed, 80, true, RELAY_RULE, 'touched')).toBeNull();
+    }
+    // the generator reached what makes the claim hard: envelopes that write several registers,
+    // and cites delivered ahead of the write they cite
+    expect(local.groups).toBeGreaterThan(600);
+    expect(local.citesAhead).toBeGreaterThan(600);
+    // once everything is delivered nothing dead is retained, where the uncollected twins hold plenty
+    expect(local.garbageC).toBe(0);
+    expect(local.garbageU).toBeGreaterThan(600);
+  }, 120_000);
+
+  it('collecting at the first op alone leaves what a full pass takes (the comparison has teeth)', () => {
+    let seen = 0;
+    for (let seed = 0; seed < 200; seed++)
+      if (run(seed, 80, true, RELAY_RULE, 'first-op') !== null) seen++;
+    expect(seen).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('without the order gate local collection is observable too', () => {
+    let seen = 0;
+    for (let seed = 0; seed < 200; seed++)
+      if (run(seed, 80, true, { orderGate: false }, 'touched') !== null) seen++;
+    expect(seen).toBeGreaterThan(0);
+  }, 60_000);
+
+  const HOLES: Rule = { orderGate: true, refusals: true };
+  const AT_MAX: Rule = { orderGate: true, refusals: true, settleAtMax: true };
+
+  it('a refused version stops its origin under the contiguous rule: sound, and dead values stay for good', () => {
+    reset();
+    for (let seed = 0; seed < 300; seed++) {
+      expect(run(seed, 80, true, HOLES, 'touched')).toBeNull();
+    }
+    expect(local.holes).toBeGreaterThan(300);
+    expect(local.garbageC).toBeGreaterThan(300);
+  }, 120_000);
+
+  it('settling at the highest admitted version is unobservable with refused versions, under full passes at random points', () => {
+    for (let seed = 0; seed < 600; seed++) {
+      expect(run(seed, 80, true, AT_MAX, 'points')).toBeNull();
+    }
+  }, 120_000);
+
+  it('settling at the highest admitted version, collected locally: unobservable, a full pass finds nothing, and nothing dead stays', () => {
+    reset();
+    for (let seed = 0; seed < 600; seed++) {
+      expect(run(seed, 80, true, AT_MAX, 'touched')).toBeNull();
+    }
+    expect(local.holes).toBeGreaterThan(600);
+    expect(local.garbageC).toBe(0);
+    expect(local.garbageU).toBeGreaterThan(600);
+  }, 120_000);
+
+  it('settling at the highest admitted version rests on the order gate', () => {
+    let seen = 0;
+    for (let seed = 0; seed < 200; seed++)
+      if (
+        run(seed, 80, true, { ...AT_MAX, orderGate: false }, 'touched') !== null
+      )
+        seen++;
+    expect(seen).toBeGreaterThan(0);
+  }, 60_000);
 });

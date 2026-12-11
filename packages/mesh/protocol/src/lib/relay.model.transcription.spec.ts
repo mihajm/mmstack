@@ -47,10 +47,13 @@ import {
  *    (so an admitted write roots the room); a misshapen seed is a marked leaf `set`; a malformed envelope has
  *    an empty path segment; a write the room policy forbids sets a value the test policy refuses; a write the
  *    gates refuse cites a dot the room does not hold (`verifyCitations` on); versions are `schemaVersion`.
+ *    Every envelope is stamped with its version (`hlc: { p: version, l: 0 }`), the model's stamp, so the
+ *    relay's stamp gate is the model's 'order' check and the root register holds each origin's highest stamp.
  *    An envelope drawn under another member's origin goes out on the sender's own connection with the
  *    sender's writer, so only its origin differs; the oracle expects its sender ejected for 'origin-mismatch'.
  *  - cuts: a replay cut is `relay.cut` with reason `compaction`; a discard cut is reason `rollback` with a
- *    rooted seed. An answer is read where it was delivered: a drop frame, the echo to the connection whose
+ *    rooted seed, written by an origin no member has (the model's document none of the senders wrote). An
+ *    answer is read where it was delivered: a drop frame, the echo to the connection whose
  *    receive made the commit (`admitted`), a welcome, the eject frame naming the member's writer.
  *  - the host never deletes what it holds and is never told of an eviction (no hook). The
  *    oracle decides by the rule at every leave and every rejected hello; what the relay chose is read in the
@@ -144,6 +147,10 @@ type Checkpoint = {
   readonly maxV: readonly (readonly [string, number])[];
   readonly refusals: readonly (readonly [string, Reason])[];
   readonly receipts: readonly string[];
+  // per origin: the highest stamp the registers hold, the room ever admitted, the generation started from
+  readonly held: readonly (readonly [string, number])[];
+  readonly everMax: readonly (readonly [string, number])[];
+  readonly floor: readonly (readonly [string, number])[];
 };
 // ---- end of the stored generation record and the checkpoint ----
 
@@ -292,6 +299,24 @@ const flatRanges = (
     ),
   );
 
+const physical = (
+  stamps: Readonly<Record<string, { readonly p: number }>> | undefined,
+): [string, number][] => Object.entries(stamps ?? {}).map(([o, h]) => [o, h.p]);
+
+/** Per origin, the highest stamp among the registers' siblings and watermarks. */
+const heldIn = (
+  registers: readonly RegisterCheckpoint[] | undefined,
+): [string, number][] => {
+  const out = new Map<string, number>();
+  const raise = (o: string, p: number) =>
+    out.set(o, Math.max(out.get(o) ?? 0, p));
+  for (const r of registers ?? []) {
+    for (const s of r.siblings) raise(s.origin, s.hlc.p);
+    for (const [o, p] of physical(r.water)) raise(o, p);
+  }
+  return [...out];
+};
+
 /** The host's checkpoint read in the model's terms, for the oracle's checks and the pins. */
 const viewOf = (cp: RoomSnapshot): Checkpoint => {
   const gen = fourOf(cp.generation);
@@ -309,6 +334,9 @@ const viewOf = (cp: RoomSnapshot): Checkpoint => {
       ([k, why]) => [k.replace('#', '@'), why as Reason] as const,
     ),
     receipts: flatRanges(cp.generation?.receipts),
+    held: heldIn(cp.registers),
+    everMax: physical(cp.everMax),
+    floor: physical(cp.generation?.preCutMax),
   };
 };
 
@@ -727,7 +755,8 @@ class Rig {
 // THE ORACLE. It is built only from the schedule (joins, leaves, sends, cuts with their policy, persists,
 // crashes, hydrates, evictions) and from what the relay delivered or stored. It keeps its own history of
 // rows, never reads the relay's maps, and counts generations, bases and emptiness for itself.
-// what the generation hydrated from a checkpoint without fields had admitted and refused; none of it may count
+// what the generation hydrated from a checkpoint without fields had admitted and refused, and the room's
+// maxima; none of it may count, only the registers that entered with it
 type Old = {
   readonly max: ReadonlyMap<string, number>;
   readonly admitted: ReadonlySet<string>;
@@ -743,8 +772,8 @@ type SLin = {
 };
 
 // the oracle's own reading of the admission order: the generation fence, the schema, an admitted version
-// (duplicate), a remembered refusal, a version below the highest admitted ('order'), the empty test for a
-// marked seed, the room policy, the admission gates
+// (duplicate), a remembered refusal, a version at or below its origin's last stamp ('order'), the empty test
+// for a marked seed, the room policy, the admission gates
 const ORACLE_ORDER = [
   'generation',
   'schema',
@@ -1079,6 +1108,35 @@ class World {
     return this.schemaAt(end).s;
   }
 
+  // an origin's stamps after the rows before `end`, folded from the oracle's own rows (a stamp is its
+  // version): held, the highest the registers hold, which a discard cut's document replaces; ever, the
+  // highest the room admitted, which a restore without fields restarts from what the registers hold
+  private stampsAt(end: number, o: string): { held: number; ever: number } {
+    let held = 0;
+    let ever = 0;
+    for (let i = this.roomStart; i < end; i++) {
+      const r = this.rows[i];
+      if (r.k === 'admit' && r.o === o) {
+        held = Math.max(held, r.v);
+        ever = Math.max(ever, r.v);
+      } else if (r.k === 'cut' && r.g.policy === 'discard') held = 0;
+      else if (r.k === 'restore') ever = held;
+    }
+    return { held, ever };
+  }
+
+  // the stamp generation g started an origin from: the room's highest at a cut, the registers' highest at a
+  // restore without fields, none at creation
+  private floorOf(g: SGen, o: string): number {
+    for (let i = this.roomStart; i < this.rows.length; i++) {
+      const r = this.rows[i];
+      if (!isGenRow(r) || r.g !== g) continue;
+      const { held, ever } = this.stampsAt(i, o);
+      return r.k === 'cut' ? ever : r.k === 'restore' ? held : 0;
+    }
+    return 0;
+  }
+
   private newLineage(
     k: 'gen' | 'restore',
     initialEmpty: boolean,
@@ -1338,6 +1396,7 @@ class World {
         r.k === 'admit' && r.g === g && r.o === env.o ? r.v : 0,
       ),
     );
+    const floor = this.floorOf(g, env.o);
     const roomSchema = this.schema();
     const fails: Record<Check, Reason | 'policy' | null> = {
       generation: env.inst !== this.instId.get(g) ? 'generation' : null,
@@ -1349,7 +1408,7 @@ class World {
         ? 'duplicate'
         : null,
       remembered: refusal?.k === 'refuse' ? refusal.reason : null,
-      order: env.v < top ? 'order' : null,
+      order: env.v <= Math.max(top, floor) ? 'order' : null,
       seeded:
         env.seed && !this.emptyAt(g.lin, this.rows.length) ? 'seeded' : null,
       policy: env.policyOk ? null : 'policy',
@@ -1362,6 +1421,11 @@ class World {
     const first = steps.find((k) => fails[k]);
     const want = first ? (fails[first] as Reason | 'policy') : 'admitted';
     const reaches = !fails.generation && !fails.schema;
+    const started = g.parent ? 'Cut' : g.lin.old ? 'Restore' : null;
+    if (started && first === 'order' && env.v > top)
+      this.reached.add(`stamp:after${started}`);
+    if (started && want === 'admitted')
+      this.reached.add(`admitted:after${started}`);
     this.markRestored(g, env, rows, first);
     const old = g.lin.old;
     if (old && reaches && !fails.duplicate) {
@@ -1657,11 +1721,10 @@ class World {
       if (r.k === 'admit' && r.g.lin === g.lin) {
         const key = keyOf(r.o, r.v);
         if (r.g !== g) receipts.add(key);
-        else {
-          admitted.add(key);
-          max.set(r.o, Math.max(max.get(r.o) ?? 0, r.v));
-        }
+        else admitted.add(key);
       }
+      if (r.k === 'admit' && !max.has(r.o))
+        max.set(r.o, this.stampsAt(this.rows.length, r.o).ever);
       if (r.k === 'refuse' && r.g === g) refused.set(keyOf(r.o, r.v), r.reason);
     }
     return { max, admitted, receipts, refused };
@@ -1821,7 +1884,7 @@ class World {
   }
 
   // an answer the oracle did not expect; in a lineage minted from a checkpoint without fields it is also
-  // evidence that something of the old lineage still counts
+  // evidence that something of the old lineage counts beyond the registers that entered, or that they do not
   private wrong(lin: SLin | undefined, why: string): void {
     this.fail('checkOrder', why);
     if (lin?.old) this.fail('legacyForgets', why);
@@ -2247,7 +2310,9 @@ function schedule(
 // two senders join and the room is cut; each sends one version stamped with the old instance (fenced), then
 // admits two; one has a fourth refused by a gate, the other sends a marked seed into the room they filled; the
 // room is hydrated, both rejoin and resend all eight in a random order: what the generation after the hydrate
-// answers shows what it kept (a fenced version below a kept maximum is an order drop)
+// answers shows what it kept (a fenced version below a kept maximum is an order drop). In a quarter of the
+// rounds a discard cut replaces their document first, so a hydrate without fields finds no trace of either
+// sender in the registers; its one draw comes last, so the round's other draws are as they were
 function hydrateRound(rng: () => number, m: string, n: string): Act[] {
   const s = (who: string, o: Partial<SendSpec>): Act => ({
     t: 'send',
@@ -2275,6 +2340,11 @@ function hydrateRound(rng: () => number, m: string, n: string): Act[] {
     .map(({ who, ago }) =>
       s(who, { fresh: false, ago, gateRefuses: rng() < 0.12 }),
     );
+  const hydrate = hydrateAct(rng, 0.5);
+  const wipe: Act[] =
+    rng() < 0.25
+      ? [{ t: 'cut', policy: 'discard', migrate: false }, ...settle]
+      : [];
   return [
     { t: 'join', m, forget: false },
     { t: 'join', m: n, forget: false },
@@ -2290,7 +2360,8 @@ function hydrateRound(rng: () => number, m: string, n: string): Act[] {
     s(m, { gateRefuses: true }),
     s(n, { seed: true }),
     ...settle,
-    hydrateAct(rng, 0.5),
+    ...wipe,
+    hydrate,
     { t: 'join', m, forget: false },
     { t: 'join', m: n, forget: false },
     ...settle,
@@ -2625,6 +2696,10 @@ const REACHED = [
   'seedBelow:empty',
   'seedBelow:notEmpty',
   'seedRaise:afterBoot',
+  'admitted:afterCut',
+  'admitted:afterRestore',
+  'stamp:afterCut',
+  'stamp:afterRestore',
 ];
 
 // shapes that cannot happen: an order drop before a restore record is durable (no member holds the new
@@ -3477,7 +3552,7 @@ describe('IMPL relay room creation: pinned schedules for checkpoints', () => {
     expect(clean(w)).toEqual([]);
   });
 
-  it('IMPL relay: a checkpoint without the generation fields hydrates a new lineage with a fresh instance, index 0, replayBase 0, no refusals and no receipts, and its old instance is fenced', async () => {
+  it('IMPL relay: a checkpoint without the generation fields hydrates a new lineage with a fresh instance, index 0, replayBase 0, no refusals and no receipts, and its old instance is fenced; the version its registers hold is refused order and the refused one above it is admitted', async () => {
     const w = new World();
     w.join('a');
     await w.settle();
@@ -3505,11 +3580,7 @@ describe('IMPL relay room creation: pinned schedules for checkpoints', () => {
     expect([first.inst, old.inst]).not.toContain(next.inst);
     expect([next.index, next.replayBase, next.empty]).toEqual([0, 0, false]);
     expect(ruleKeeps(w.client('a').tokens[0].f, next)).toBe(false);
-    expect(w.told('a').slice(-3)).toEqual([
-      'generation',
-      'admitted',
-      'admitted',
-    ]);
+    expect(w.told('a').slice(-3)).toEqual(['generation', 'order', 'admitted']);
     expect(clean(w)).toEqual([]);
   });
 
@@ -3663,7 +3734,7 @@ describe('IMPL relay room creation: what a hydrate keeps', () => {
     expect(clean(w)).toEqual([]);
   });
 
-  it('IMPL relay: a checkpoint without the generation fields restores no maxima, admissions, receipts or refusals: a version below the highest admitted one, and every version admitted or refused before, is admitted under the new lineage', async () => {
+  it('IMPL relay: a checkpoint without the generation fields restores no maxima, admissions, receipts or refusals, only its registers: every version at or below the highest they hold is refused order under the new lineage, and the version refused before above it is admitted', async () => {
     const w = new World();
     w.join('a');
     await w.settle();
@@ -3688,12 +3759,65 @@ describe('IMPL relay room creation: what a hydrate keeps', () => {
       'citation',
     ]);
     expect(w.told('a').slice(-4)).toEqual([
-      'admitted',
-      'admitted',
-      'admitted',
+      'order',
+      'order',
+      'order',
       'admitted',
     ]);
     expect(clean(w)).toEqual([]);
+  });
+
+  // a's one admission is replaced by a discard cut's document; b writes after it
+  it("IMPL relay: a checkpoint without the generation fields: an origin its registers hold no trace of is new, so its version below the room's old maximum is admitted, and one they hold is refused order", async () => {
+    const w = new World();
+    w.join('a');
+    w.join('b');
+    await w.settle();
+    const refused = env(w, 'a');
+    w.send('a', refused, true);
+    w.send('a', env(w, 'a'));
+    await w.settle();
+    w.cut('discard');
+    await w.settle();
+    const held = env(w, 'b');
+    w.send('b', held);
+    await w.settle();
+    w.hydrate(true, false);
+    w.join('a');
+    w.join('b');
+    await w.settle();
+    w.send('a', again(w, 'a', refused));
+    w.send('b', again(w, 'b', held));
+    await w.settle();
+    expect([w.told('a').at(-1), w.told('b').at(-1)]).toEqual([
+      'admitted',
+      'order',
+    ]);
+    expect(clean(w)).toEqual([]);
+  });
+});
+
+describe('IMPL relay room creation: the stamp an origin starts a generation from', () => {
+  it('IMPL relay: a version refused before a replay or a discard cut, below one the room admitted, is refused order after it, never judged afresh; the next version is admitted', async () => {
+    for (const policy of ['replay', 'discard'] as const) {
+      const w = new World();
+      w.join('a');
+      await w.settle();
+      const refused = env(w, 'a');
+      w.send('a', refused, true);
+      w.send('a', env(w, 'a'));
+      await w.settle();
+      w.cut(policy);
+      await w.settle();
+      w.send('a', again(w, 'a', refused));
+      w.send('a', env(w, 'a'));
+      await w.settle();
+      expect([policy, w.told('a')]).toEqual([
+        policy,
+        ['citation', 'admitted', 'order', 'admitted'],
+      ]);
+      expect(clean(w)).toEqual([]);
+    }
   });
 });
 

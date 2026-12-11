@@ -145,7 +145,7 @@ export type RelayOptions = {
   readonly ejection?: 'writer' | 'connection';
   readonly policyVersion?: number;
   readonly limits?: RelayLimits;
-  /** Seq-envelopes retained per room for delta answers (default 1000; 0 keeps none, every behind client gets a snapshot). Trimming the tail is also when the room garbage-collects settled register evidence. */
+  /** Seq-envelopes retained per room for delta answers (default 1000; 0 keeps none, every behind client gets a snapshot). */
   readonly journalLimit?: number;
   readonly now?: () => number;
   /**
@@ -170,11 +170,10 @@ export type RelayOptions = {
    *
    * Return `void` to release the envelope at once — the memory-adapter behaviour, and the
    * relay's default. Return a promise and the relay holds every outbound message that carries
-   * the envelope (its echo, the settled notice emitted with it, the `'duplicate'` answer to a
-   * resend of it, and any welcome answered while it is in flight) until that promise resolves,
-   * and every later document answer of the room behind it: a connection is told a write is safe
-   * only once the adapter says it is, the way a database returns from `COMMIT` after its log
-   * is written. Messages that are not document state — presence, signal, direct, membership,
+   * the envelope (its echo, the `'duplicate'` answer to a resend of it, and any welcome answered
+   * while it is in flight) until that promise resolves, and every later document answer of the
+   * room behind it: a connection is told a write is safe only once the adapter says it is, the
+   * way a database returns from `COMMIT` after its log is written. Messages that are not document state — presence, signal, direct, membership,
    * ejection — always pass immediately.
    *
    * A rejected promise STALLS the room: the envelope and everything queued behind it stay
@@ -191,9 +190,9 @@ export type RelayOptions = {
    *
    * The hook may re-enter the relay synchronously (an in-process adapter, a connection that
    * writes, resends or joins from inside it). Document traffic that causes (echoes, welcomes,
-   * settled notices, the `'duplicate'` and journaled refusal answers) is released behind this
-   * envelope, never before it: with a hook that returns `void`, by the time the outermost call
-   * into the relay returns; with a promise, once it resolves. Membership, presence, signal,
+   * the `'duplicate'` and journaled refusal answers) is released behind this envelope, never
+   * before it: with a hook that returns `void`, by the time the outermost call into the relay
+   * returns; with a promise, once it resolves. Membership, presence, signal,
    * direct and ejection messages, and the `'generation'` and `'order'` drops, go out at once,
    * from inside the hook.
    */
@@ -267,8 +266,10 @@ export type RelayOptions = {
    * older than the room's, which waits the same way, since the room's version is committed
    * state; `'seeded'` a marked seed for a room that is not empty, journaled like `'citation'`
    * and `'epoch-bump'`; `'generation'` an envelope written in another room generation;
-   * `'order'` a version below the origin's admitted maximum that was never admitted; those last
-   * two `drop`s go out at once. None of the senders is malicious. Pure
+   * `'order'` a version below the origin's admitted maximum that was never admitted, or one
+   * stamped at or below the origin's last admitted stamp (from the cut's `preCutMax` until the
+   * origin is admitted in the generation); those last two `drop`s go out at once. None of the
+   * senders is malicious. Pure
    * observation, zero semantic effect; fired when the envelope is refused, synchronous and never
    * awaited, like {@link RelayOptions.onCommit}. (`'compacting'` is a host's refusal, never
    * the relay's.)
@@ -356,8 +357,9 @@ export type RoomState = {
    */
   readonly ranges: Readonly<Record<string, readonly VersionRange[]>>;
   /**
-   * Per-origin stamp of the last contiguously admitted version: what register garbage
-   * collection settles against. Persist with the checkpoint; hand back through
+   * Per-origin stamp of the highest admitted version in this generation: with the generation's
+   * `preCutMax`, what register garbage collection settles against and what the next write of the
+   * origin must be stamped above. Persist with the checkpoint; hand back through
    * {@link RoomSnapshot.settled}.
    */
   readonly settled: Readonly<Record<string, Hlc>>;
@@ -419,8 +421,10 @@ export type RoomSnapshot = {
    * Any other checkpoint, one without the record or written by an older protocol included,
    * restores as a new lineage: a fresh lineage and instance at index 0 with replay base 0, its
    * registers, schema version, sequence and `empty`, and nothing of its admission evidence,
-   * settled vector, maxima, refusals, receipts or journal. Such a room owes one restore row
-   * ({@link CutRow}) at the next sequence, handed to `onRow` before the first row or answer the
+   * settled vector, maxima, refusals, receipts or journal. Its registers bound the new
+   * lineage instead: per origin, the highest stamp they hold (siblings and watermarks) becomes
+   * its `preCutMax` and maxima, they get one full pass with it, and the extent is frozen from what
+   * the pass left. Such a room owes one restore row ({@link CutRow}) at the next sequence, handed to `onRow` before the first row or answer the
    * room produces after the restore, never from inside `hydrate`; every welcome and answer of
    * committed state waits for its durability.
    */
@@ -721,7 +725,7 @@ type Room = {
   registers: RegisterStore;
   /** Admitted versions per origin: the admission evidence. */
   ranges: Map<string, Ranges>;
-  /** Per origin, the stamp of the last contiguously admitted version. */
+  /** Per origin, the stamp of the highest admitted version in this generation. */
   settled: Map<string, Hlc>;
   head: Head;
   firstStamps: Map<string, Hlc>;
@@ -1032,6 +1036,46 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     Object.fromEntries([...room.ranges].map(([o, r]) => [o, r.toJSON()]));
   const settledRecord = (room: Room): Record<string, Hlc> =>
     Object.fromEntries(room.settled);
+  /**
+   * Per origin, the stamp nothing new can be admitted at or below: the later of the generation's
+   * `preCutMax` and the settled stamp. Collection settles against it and the stamp gate reads it.
+   */
+  const boundOf = (room: Room): Record<string, Hlc> => {
+    const out = new Map(Object.entries(room.head.preCutMax));
+    for (const [origin, h] of room.settled) {
+      const pre = out.get(origin);
+      if (!pre || !stampLte(h, pre)) out.set(origin, h);
+    }
+    return recordOf(out);
+  };
+  const lastStampOf = (room: Room, origin: string): Hlc | undefined => {
+    const done = room.settled.get(origin);
+    const pre = Object.hasOwn(room.head.preCutMax, origin)
+      ? room.head.preCutMax[origin]
+      : undefined;
+    if (!done) return pre;
+    return pre && stampLte(done, pre) ? pre : done;
+  };
+  /**
+   * Per origin, the highest stamp among the room's maxima and what entered, siblings and
+   * watermarks alike: registers that enter without the evidence that judged them bound every
+   * origin that left a trace in them.
+   */
+  const enteringMax = (
+    everMax: ReadonlyMap<string, Hlc>,
+    entering: readonly RegisterCheckpoint[],
+  ): Map<string, Hlc> => {
+    const out = new Map(everMax);
+    const raise = (origin: string, h: Hlc): void => {
+      const cur = out.get(origin);
+      if (!cur || !stampLte(h, cur)) out.set(origin, h);
+    };
+    for (const r of entering) {
+      for (const x of r.siblings) raise(x.origin, x.hlc);
+      for (const [origin, h] of Object.entries(r.water)) raise(origin, h);
+    }
+    return out;
+  };
 
   const recordOf = (m: ReadonlyMap<string, Hlc>): Record<string, Hlc> =>
     Object.fromEntries(m);
@@ -1179,19 +1223,18 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   ) => {
     const replay = reason === 'compaction' || reason === 'consensus';
     const dropped = room.registers.droppableTombstones();
-    const seed = replay ? room.registers.compactionSeed() : (supplied ?? []);
-    const preCutMax = new Map(room.everMax);
-    for (const r of seed) {
-      for (const x of r.siblings) {
-        const cur = preCutMax.get(x.origin);
-        if (!cur || !stampLte(x.hlc, cur)) preCutMax.set(x.origin, x.hlc);
-      }
-    }
+    const entering = replay
+      ? room.registers.compactionSeed()
+      : (supplied ?? []);
+    const preCutMax = enteringMax(room.everMax, entering);
     room.instance = mintId();
     // a supplied seed is a document: the lineage is no longer empty
     if (!replay) room.empty = false;
     room.registers.reset();
-    room.registers.load(seed);
+    room.registers.load(entering);
+    // nothing at or below `preCutMax` can be admitted any more, so the seed keeps live values only
+    room.registers.settle(recordOf(preCutMax));
+    const seed = room.registers.checkpoint();
     room.ranges.clear();
     room.settled.clear();
     room.firstStamps.clear();
@@ -1415,6 +1458,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           room.everMax.set(origin, h);
         for (const [key, why] of Object.entries(snapshot.refused ?? {}))
           room.refused.set(key, why);
+        // a checkpoint written before collection ran at the write can hold what no later write
+        // would reach
+        room.registers.settle(boundOf(room));
         if (snapshot.journal) {
           const head = room.head.seq;
           const journal = snapshot.journal
@@ -1441,7 +1487,12 @@ export function createRelay(opt: RelayOptions = {}): Relay {
         }
       } else {
         // no evidence that names a lineage: a new one starts here, holding the registers and
-        // nothing that judged them, and its first row is owed before anything names it
+        // nothing that judged them, and its first row is owed before anything names it. What
+        // entered bounds every origin it holds a trace of, and the room starts from that bound
+        const preCutMax = enteringMax(new Map(), room.registers.checkpoint());
+        room.registers.settle(recordOf(preCutMax));
+        const seed = room.registers.checkpoint();
+        for (const [origin, h] of preCutMax) room.everMax.set(origin, h);
         room.instance = mintId();
         room.lineage = mintId();
         room.head = {
@@ -1450,10 +1501,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           replayBase: 0,
           reason: 'restore',
           policy: 'discard',
-          extent: {},
-          preCutMax: {},
+          extent: extentOf(seed),
+          preCutMax: recordOf(preCutMax),
         };
-        const seed = room.registers.checkpoint();
         room.restore = () => {
           const row: CutRow = {
             kind: 'cut',
@@ -1893,6 +1943,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           // below the maximum yet never admitted: not a loss in transit on one FIFO connection
           // with in-order resend, so a configuration that violates that assumption
           if (ranges && env.version < ranges.max()) return refuse('order');
+          // stamps rise with versions: what collection drops is bounded by the last admitted stamp
+          const last = lastStampOf(room, env.origin);
+          if (last && stampLte(env.hlc, last)) return refuse('order');
           // one seed per lineage: a well-formed seed that comes too late is refused, never ejected
           if (env.seed === true && !room.empty) return journal('seeded');
           // after the refusals: a refused envelope never ingests, so neither its epochs and cites
@@ -1974,17 +2027,15 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             cut = cutRoom(room, 'migration', seed, seqEnv);
           } else {
             room.registers.ingest(env);
+            // garbage collection at the write: only the registers it wrote can have changed what
+            // the bound lets go, and it removes only what no future write can observe
+            room.registers.settle(
+              boundOf(room),
+              env.ops.map((op) => op.path),
+            );
           }
-          // garbage collection runs when the delta tail trims, on the settled vector: it removes
-          // only what no future write can observe, so the notice is parity for clients, not a gate
-          let moved: Readonly<Record<string, Hlc>> | undefined;
-          if (room.journal.length > journalLimit) {
+          if (room.journal.length > journalLimit)
             room.journal = keepTail(room.journal);
-            if (room.settled.size > 0) {
-              moved = settledRecord(room);
-              room.registers.settle(moved);
-            }
-          }
           // who gets the echo: the members present at ingest, read BEFORE the commit hook
           // runs. A member that joins later — while the envelope waits for durability, or
           // synchronously inside the hook itself — has it in its welcome already (the
@@ -1998,15 +2049,6 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             const echo: ServerMsg = { t: 'env', room: msg.room, env: seqEnv };
             for (const member of audience) {
               if (room.members.has(member)) deliver(member.socket, echo);
-            }
-            // the settled notice rides BEHIND the envelope that moved it, so no client collects
-            // a watermark before the write it protected has passed
-            if (moved) {
-              broadcast(room, {
-                t: 'settled',
-                room: msg.room,
-                settled: moved,
-              });
             }
             if (cut) rewelcome(msg.room, room, cut)();
           });

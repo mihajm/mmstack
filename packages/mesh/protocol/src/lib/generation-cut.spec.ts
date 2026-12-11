@@ -489,7 +489,7 @@ describe('relay: the compaction cut', () => {
   });
 
   it('an old-generation envelope is fenced; a replayed pre-cut cite is judged by the frozen extent alone', () => {
-    const relay = armed([], 0); // the first lone tombstone (z; y keeps a watermark) crosses it
+    const relay = armed([], 0); // the first lone tombstone crosses it
     const a = member(relay, 'a');
     const b = member(relay, 'b');
     a.hello();
@@ -497,12 +497,12 @@ describe('relay: the compaction cut', () => {
     a.env([set([], { k: 1 })]);
     const x = a.env([set(['x'], 1)]);
     const y = b.env([set(['y'], 1)]);
-    const yDel = b.env([del(['y'], [dotOf(y)])]); // y's set is superseded; a lone tombstone remains
-    const gone = a.env([del(['z'])]); // two lone tombstones > 1: the cut drops both
-    expect(relay.room('r')?.seq).toBe(6);
-    const stale = { ...gone, version: 9 };
+    // y's set is superseded and collected with its watermark at once: a lone tombstone, the cut
+    const yDel = b.env([del(['y'], [dotOf(y)])]);
+    expect(relay.room('r')?.seq).toBe(5);
+    const stale = { ...x, version: 9 };
     a.conn.receive({ t: 'env', room: 'r', env: stale });
-    expect(a.drops().at(-1)).toMatchObject({ reason: 'generation', seq: 6 });
+    expect(a.drops().at(-1)).toMatchObject({ reason: 'generation', seq: 5 });
     // a cite of x (retained in the seed) is covered; a cite of b's dropped tombstone is not
     const inst = relay.room('r')?.instance as string;
     a.conn.receive({
@@ -510,7 +510,7 @@ describe('relay: the compaction cut', () => {
       room: 'r',
       env: env('a', 70, [set(['x'], 2, [dotOf(x)])], 5, inst),
     });
-    expect(relay.room('r')?.seq).toBe(7);
+    expect(relay.room('r')?.seq).toBe(6);
     a.conn.receive({
       t: 'env',
       room: 'r',
@@ -518,7 +518,7 @@ describe('relay: the compaction cut', () => {
     });
     expect(a.drops().at(-1)).toMatchObject({
       reason: 'citation',
-      seq: 8,
+      seq: 7,
       version: 6,
     });
   });

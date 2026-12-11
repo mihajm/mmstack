@@ -13,14 +13,7 @@ export type Ranges = {
   add(version: number): boolean;
   /** The highest admitted version, 0 when none. */
   max(): number;
-  /**
-   * The end of the first range — the origin's first contiguous run of admitted versions — or 0.
-   * The run starts wherever the origin entered the generation: at 1 for a fresh origin, higher
-   * for one that lived through a cut or whose first envelope was the cut. Reading a settled
-   * stamp off it is sound only while a version below an admitted one is never admitted later
-   * (the relay refuses it as out of order); an admission rule that fills holes must anchor this
-   * at the version the origin could first have written, not at the first one that arrived.
-   */
+  /** The end of the first range, the origin's first contiguous run of admitted versions, or 0. */
   prefix(): number;
   toJSON(): readonly VersionRange[];
 };
@@ -74,7 +67,7 @@ export type AdmissionEvidence = {
 
 /**
  * Records one admitted envelope in a room's evidence: its version joins the origin's ranges, and
- * the origin's settled stamp becomes this envelope's when its first contiguous run grew. The
+ * the origin's settled stamp becomes this envelope's when its version is the highest admitted. The
  * relay runs this on every envelope it sequences; anything that rebuilds a room from a checkpoint
  * and the envelopes admitted since (recovery) runs the same step over them, in sequence order,
  * so the two cannot drift apart. The envelope that cuts a generation is not recorded: it belongs
@@ -102,9 +95,8 @@ export function recordAdmission(
   }
   let held = evidence.ranges.get(env.origin);
   if (!held) evidence.ranges.set(env.origin, (held = createRanges()));
-  const before = held.prefix();
   held.add(env.version);
-  // the run grows only by the version just admitted: one below the maximum is refused as out of
-  // order before it gets here, so a hole never fills and no later stamp is owed
-  if (held.prefix() > before) evidence.settled.set(env.origin, env.hlc);
+  // a version below the maximum is refused as out of order before it gets here, so nothing of
+  // this origin at or below the highest admitted version can arrive any more, a hole included
+  if (held.max() === env.version) evidence.settled.set(env.origin, env.hlc);
 }

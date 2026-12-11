@@ -1,5 +1,6 @@
 import {
   createRegisterStore,
+  type Hlc,
   type RegisterCheckpoint,
   type SeqEnvelope,
 } from '@mmstack/mesh-protocol';
@@ -100,9 +101,39 @@ const canonRegisters = (regs: readonly RegisterCheckpoint[]) =>
     .sort((a, b) => (a.path.join('') < b.path.join('') ? -1 : 1));
 
 /**
+ * Per origin, the highest stamp the base and the journal show of it: its registers' siblings and
+ * watermarks, its admitted envelopes and every cite of it. From genesis that is the room's settled
+ * vector (the stamp of each origin's highest admitted version); after a restore it adds what entered,
+ * which is the bound a restore without its record starts from. A cite names only an admitted write
+ * in an honest run, so no stamp here is above what the room itself collects with.
+ */
+const boundOfRecord = (
+  base: readonly RegisterCheckpoint[] | undefined,
+  journal: readonly SeqEnvelope[],
+): Record<string, Hlc> => {
+  const out: Record<string, Hlc> = {};
+  const raise = (origin: string, h: Hlc): void => {
+    const cur = out[origin];
+    if (!cur || h.p > cur.p || (h.p === cur.p && h.l > cur.l)) out[origin] = h;
+  };
+  for (const r of base ?? []) {
+    for (const x of r.siblings) raise(x.origin, x.hlc);
+    for (const [origin, h] of Object.entries(r.water)) raise(origin, h);
+  }
+  for (const env of journal) {
+    raise(env.origin, env.hlc);
+    for (const op of env.ops)
+      for (const c of op.cites ?? []) raise(c.origin, c.hlc);
+  }
+  return out;
+};
+
+/**
  * Invariant 2b (relay half of the audit): the relay's RETAINED register state equals
- * re-ingesting the same journal through the structural twin of the register rules. The relay
- * retains; it never folds — so its whole state must be reproducible from the record alone.
+ * re-ingesting the same journal through the structural twin of the register rules, followed by one
+ * full garbage-collection pass with the room's bound. The relay collects at each write, and only
+ * what no later write can observe, so its state must be reproducible from the record alone: a
+ * value it dropped that is still live, or a superseded one it kept, both show here.
  * (Assumes the journal window was not compacted during the run.)
  */
 export function relayRetainsJournal(
@@ -115,6 +146,7 @@ export function relayRetainsJournal(
   for (const env of [...journal].sort((a, b) => a.seq - b.seq)) {
     twin.ingest(env);
   }
+  twin.settle(boundOfRecord(base, journal));
   const replayed = canonRegisters(twin.checkpoint());
   const retained = canonRegisters(relayRegisters);
   return deepEqual(replayed, retained)

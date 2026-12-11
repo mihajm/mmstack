@@ -1,6 +1,6 @@
 {
   "name": "@mmstack/mesh-protocol",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Zero-dependency relay and wire protocol for @mmstack/mesh.",
   "type": "module",
   "main": "./index.js",

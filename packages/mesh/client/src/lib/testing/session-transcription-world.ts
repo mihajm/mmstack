@@ -9,6 +9,7 @@ import {
   type SyncSibling,
 } from '@mmstack/mesh-protocol';
 import {
+  compareHlc,
   createHlcClock,
   createStoreContext,
   OP_PROTO_VERSION,
@@ -142,6 +143,26 @@ export class Tables {
     const key = this.keyOfEnv(env);
     this.minted.set(key, { env, intent, boot });
     this.dots.set(dotText(env.origin, env.hlc), key);
+    this.stampRises(env);
+  }
+
+  // the model reads an origin's stamps as its versions: they must rise together, or a welcome's stamps say other than
+  // the model's versions. A version minted again (its first mint never stored, so never sent) replaces it and every
+  // version minted after it, which share its fate
+  private readonly stamps = new Map<string, Map<number, Hlc>>();
+  private stampRises(env: OpEnvelope): void {
+    const at = this.stamps.get(env.origin) ?? new Map<number, Hlc>();
+    this.stamps.set(env.origin, at);
+    if (at.has(env.version))
+      for (const v of [...at.keys()]) if (v >= env.version) at.delete(v);
+    at.set(env.version, env.hlc);
+    for (const [v, h] of at) {
+      const c = compareHlc(h, env.hlc);
+      if ((v < env.version && c >= 0) || (v > env.version && c <= 0))
+        throw new Error(
+          `stamps of ${env.origin} do not rise with its versions: ${v} at ${dotText(env.origin, h)}, ${env.version} at ${dotText(env.origin, env.hlc)}`,
+        );
+    }
   }
 
   gen(inst: string): Gen | null {
@@ -184,6 +205,7 @@ export class Tables {
     };
     this.peers.set(key, env);
     this.dots.set(dotText(PEER, hlc), key);
+    this.stampRises(env);
     return env;
   }
 
@@ -1104,8 +1126,10 @@ export class RealClient extends Client {
         RealClient.quietWhileClearing &&
         !!this.handle?.clearing() &&
         this.ending === null;
+      // an outdated session tells nothing more (the real `release` skips the notice once it ended `schema`)
+      const outdated = this.ending === 'schema';
       const list = this.session ? this.conflicts() : [];
-      if (!clearing && list.join() !== this.rNoticed) {
+      if (!clearing && !outdated && list.join() !== this.rNoticed) {
         this.rNoticed = list.join();
         this.host.app.conflicts(this.boot, list);
       }
@@ -1275,9 +1299,7 @@ export class RealClient extends Client {
       versions.set(o, [...(versions.get(o) ?? []), Number(k.slice(i + 1))]);
     }
     const receipts: Record<string, [number, number][]> = {};
-    const wm: Record<string, number> = {};
     for (const [o, vs] of versions) {
-      const ro = t.realOrigin(o);
       const sorted = [...vs].sort((a, b) => a - b);
       const rs: [number, number][] = [];
       for (const v of sorted) {
@@ -1285,42 +1307,32 @@ export class RealClient extends Client {
         if (last && v <= last[1] + 1) last[1] = Math.max(last[1], v);
         else rs.push([v, v]);
       }
-      receipts[ro] = rs;
-      wm[ro] = sorted[sorted.length - 1];
+      receipts[t.realOrigin(o)] = rs;
     }
+    // this generation's evidence as a real relay holds it: its ranges, the stamps of each origin's first and highest
+    // admitted version, and the cut's `preCutMax` and extent, every version read as its write's stamp
+    const ev = d.ev ?? { ranges: [], pre: [], extent: [] };
+    const stampOf = (o: string, v: number): Hlc => this.envFor(keyOf(o, v)).hlc;
+    const ranges: Record<string, [number, number][]> = {};
+    const wm: Record<string, number> = {};
     const settled: Record<string, Hlc> = {};
     const firstStamps: Record<string, Hlc> = {};
-    const prefix = new Map<string, number>();
-    for (const [o, n] of d.settled) {
-      prefix.set(o, n);
+    for (const [o, rs] of ev.ranges) {
+      if (!rs.length) continue;
       const ro = t.realOrigin(o);
-      let best: Hlc | null = null;
-      for (let v = n; v > 0 && !best; v--) {
-        const k = keyOf(o, v);
-        if (t.minted.has(k) || t.peers.has(k) || o === PEER)
-          best = this.envFor(k).hlc;
-      }
-      if (best) {
-        settled[ro] = best;
-        firstStamps[ro] = { p: 0, l: 0 };
-      }
+      const top = rs[rs.length - 1][1];
+      ranges[ro] = rs.map(([a, b]): [number, number] => [a, b]);
+      wm[ro] = top;
+      settled[ro] = stampOf(o, top);
+      firstStamps[ro] = stampOf(o, rs[0][0]);
     }
+    const preCutMax: Record<string, Hlc> = {};
+    for (const [o, v] of ev.pre) preCutMax[t.realOrigin(o)] = stampOf(o, v);
     const extent: Record<string, Record<string, Hlc>> = {};
-    for (const k of d.known) {
-      const i = k.lastIndexOf('@');
-      const o = k.slice(0, i);
-      if (Number(k.slice(i + 1)) <= (prefix.get(o) ?? 0)) continue;
-      const env = this.envFor(k);
-      const at = env.seed ? [] : env.ops[0].path;
-      const pk = pathKey(at);
-      const cur = (extent[pk] ??= {});
-      const was = cur[env.origin];
-      if (
-        !was ||
-        env.hlc.p > was.p ||
-        (env.hlc.p === was.p && env.hlc.l > was.l)
-      )
-        cur[env.origin] = env.hlc;
+    for (const [at, byOrigin] of ev.extent) {
+      const cur: Record<string, Hlc> = {};
+      for (const [o, v] of byOrigin) cur[t.realOrigin(o)] = stampOf(o, v);
+      extent[pathKey(at === '' ? [] : [at])] = cur;
     }
     return {
       ...base,
@@ -1330,10 +1342,10 @@ export class RealClient extends Client {
       reason: d.gen.index === 0 ? 'genesis' : 'compaction',
       policy: 'replay',
       extent,
-      preCutMax: {},
+      preCutMax,
       firstStamps,
       receipts,
-      ranges: receipts,
+      ranges,
       settled,
     };
   }

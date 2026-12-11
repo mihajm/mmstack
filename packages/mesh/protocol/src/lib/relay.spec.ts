@@ -751,8 +751,9 @@ describe('createRelay: persistence seam', () => {
     });
 
     // and writes continue the restored seq space — and the origin's own version sequence: the
-    // restored ranges answer a reused version as a duplicate, never with a second seq
-    back.env([set(['v'], 3)], { version: 4 });
+    // restored ranges answer a reused version as a duplicate, never with a second seq. The
+    // reconnected session's clock is above every stamp it restored
+    back.env([set(['v'], 3)], { version: 4, hlc: { p: 4, l: 0 } });
     const envs = fresh.sock.sent
       .filter((m) => m.t === 'env')
       .map((m) => m.env.seq);
@@ -1435,8 +1436,8 @@ describe('createRelay: room lifecycle', () => {
   });
 });
 
-describe('createRelay: settled notice', () => {
-  it('rides behind the echo of the envelope that trimmed the tail, carrying the per-origin settled stamps', () => {
+describe('createRelay: no settled notice', () => {
+  it('a write that trims the tail and collects is followed by its echo alone', () => {
     const relay = createRelay({ journalLimit: 2 });
     const a = client(relay, 'wa', 'oa');
     const b = client(relay, 'wb', 'ob');
@@ -1445,18 +1446,14 @@ describe('createRelay: settled notice', () => {
 
     a.env([set([], { v: 1 })]); // seq 1
     a.env([set(['v'], 2)]); // seq 2
-    a.env([set(['v'], 3)]); // seq 3 -> the tail (limit 2) trims, collection runs
+    a.env([set(['v'], 3)]); // seq 3 -> the tail (limit 2) trims; collection ran at every write
 
     const kinds = b.sock.sent.map((m) => m.t);
-    const at = kinds.indexOf('settled');
-    expect(at).toBeGreaterThan(0);
-    expect(kinds[at - 1]).toBe('env'); // behind the write, never ahead of it
-    const notice = b.sock.sent[at];
-    expect(notice).toMatchObject({
-      t: 'settled',
-      room: 'r',
-      settled: { oa: { p: 3, l: 0 } },
-    });
+    expect(kinds.filter((t) => t === 'env' || t === 'settled')).toEqual([
+      'env',
+      'env',
+      'env',
+    ]);
   });
 });
 
@@ -4352,7 +4349,7 @@ describe('createRelay: refusals answered with a drop', () => {
     a.hello();
     a.env([set([], {})]);
     a.env([set(['x'], 1)]);
-    a.env([set(['x'], 2)]); // trims: collection ran on settled { oa: 3.0 }
+    a.env([set(['x'], 2)]); // trims the tail; settled { oa: 3.0 }
     expect(saved.ranges).toEqual({ oa: [[1, 3]] });
     expect(saved.settled).toEqual({ oa: { p: 3, l: 0 } });
 
@@ -4368,7 +4365,7 @@ describe('createRelay: refusals answered with a drop', () => {
         .filter((m) => m.t === 'drop')
         .map((m) => (m as { reason: string }).reason),
     ).toEqual(['duplicate']);
-    back.env([set(['x'], 3)], { version: 4 });
+    back.env([set(['x'], 3)], { version: 4, hlc: { p: 4, l: 0 } });
     expect(revived.room('r')?.seq).toBe(4);
     void reasons;
   });

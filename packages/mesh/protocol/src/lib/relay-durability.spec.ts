@@ -1030,7 +1030,7 @@ describe('relay: a throwing socket in a fan-out', () => {
     expect(envSeqs(c.got)).toEqual([1, 2]);
   });
 
-  it('on a settled notice: the other members both read it after its echo, and what follows', () => {
+  it('a settled notice is never sent: the other members read every echo', () => {
     const { b, c } = three({ journalLimit: 1 }, 'settled');
     b.send(envelope(b.got, 'b', 1));
     expect(() => b.send(envelope(b.got, 'b', 2))).not.toThrow();
@@ -1044,13 +1044,7 @@ describe('relay: a throwing socket in a fan-out', () => {
             : [],
       );
     for (const p of [b, c])
-      expect(read(p.got)).toEqual([
-        'env@1',
-        'env@2',
-        'settled',
-        'env@3',
-        'settled',
-      ]);
+      expect(read(p.got)).toEqual(['env@1', 'env@2', 'env@3']);
   });
 
   it('on a cut re-welcome: the other members are both re-welcomed, and read what follows', () => {

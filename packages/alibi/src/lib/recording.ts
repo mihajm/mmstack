@@ -39,6 +39,8 @@ export type TestRecording = {
    * its own (cut short, or a skip that could not be told from being cut short).
    */
   ended?: Ended;
+  /** Calls alibi could not see into ran in the window; present only then. */
+  unseen?: string[];
 };
 
 export type Recording = {
@@ -79,6 +81,8 @@ export type Recording = {
   wrote?: string[];
   /** The worker could not see the file's disk accesses. */
   blind?: true;
+  /** Calls alibi could not see into ran in the file's own window; present only then. */
+  unseen?: string[];
   /**
    * Code that is no single test's read the runner's list of suites and tests: while the file loaded or collected,
    * while a module loaded, in a hook phase, or code no open test owns; present only then.
@@ -262,6 +266,7 @@ export function recording(
       ...(c.shuffled === 1 ? { shuffled: true as const } : {}),
       ...(w?.reflects === 1 ? { reflects: true as const } : {}),
       ...(w?.ended === 'skip' || w?.ended === 'none' ? { ended: w.ended } : {}),
+      ...(w?.unseen === undefined ? {} : { unseen: [...w.unseen] }),
     };
   });
 
@@ -320,5 +325,6 @@ export function recording(
     ...(wrote.length > 0 ? { wrote } : {}),
     ...(file.blind === 1 ? { blind: true as const } : {}),
     ...(file.reflects === 1 ? { reflects: true as const } : {}),
+    ...(file.unseen === undefined ? {} : { unseen: [...file.unseen] }),
   };
 }

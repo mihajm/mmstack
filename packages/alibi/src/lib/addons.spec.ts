@@ -128,7 +128,7 @@ describe('the add-ons a project lists', { timeout: 60_000 }, () => {
     ];
     const got = await run(dir, both);
     expect(got.lines).toContain(
-      'alibi steps aside for this run (addons "alpha" and "zeta" are both tied to project "p"): every test runs and nothing is kept.',
+      'alibi steps aside for project "p" (addons "alpha" and "zeta" are both tied to it): its tests all run and nothing of it is kept.',
     );
     expect(got.states).toEqual({ one: 'passed', two: 'passed' });
     const again = await run(dir, both);
@@ -143,7 +143,7 @@ describe('the add-ons a project lists', { timeout: 60_000 }, () => {
     const listed = [hooked, { name: 'alpha', platform: answering('p') }];
     const got = await run(dir, listed);
     expect(got.lines).toContain(
-      `alibi steps aside for this run (addon "alpha" is tied to project "p" and can't see files included by "beta"): every test runs and nothing is kept.`,
+      `alibi steps aside for project "p" (addon "alpha" is tied to it and can't see files included by "beta"): its tests all run and nothing of it is kept.`,
     );
     expect(got.states).toEqual({ one: 'passed', two: 'passed' });
     expect(await run(dir, listed)).toEqual(got);
@@ -226,7 +226,7 @@ describe('the add-ons a project lists', { timeout: 60_000 }, () => {
     };
     const got = await run(built, [], [building]);
     expect(got.lines).toContain(
-      "alibi steps aside for this run (this project's tests are built before vitest runs them, and no addon handles that): every test runs and nothing is kept.",
+      'alibi steps aside for project "p" (its tests are built before vitest runs them, and no addon handles that): its tests all run and nothing of it is kept.',
     );
     expect(got.states).toEqual({ one: 'passed', two: 'passed' });
     expect(await run(built, [], [building])).toEqual(got);

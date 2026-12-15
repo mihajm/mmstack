@@ -248,7 +248,8 @@ export function alibi(options: Options = {}, version = VERSION): AlibiPlugin {
       await state.build();
       await session.context();
       const root = session.readsRoot();
-      if (root !== undefined) p.provide(ROOT as never, root as never);
+      if (root !== undefined && state.skipped === undefined)
+        p.provide(ROOT as never, root as never);
     },
     transform(code, id) {
       if (id.includes('?') || id.startsWith('\0')) return;

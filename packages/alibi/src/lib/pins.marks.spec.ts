@@ -186,7 +186,7 @@ const OTHER_EDIT: [string, string] = [
 const kept = (module: string) =>
   `alibi: nothing is kept for project "p": a plugin replaces the code of ${module} after alibi has marked it`;
 const aside = (module: string) =>
-  `alibi steps aside for this run (a plugin of project "p" replaces the code of ${module} after alibi has marked it, so alibi can't tell what its tests run): every test runs and nothing is kept.`;
+  `alibi steps aside for project "p" (a plugin replaces the code of ${module} after alibi has marked it, so alibi can't tell what its tests run): its tests all run and nothing of it is kept.`;
 const SERVED = ['dep.ts', 'other.ts'];
 /** The run's own line that it kept nothing for the project, naming one of `modules`. */
 const keptNothing = (lines: string[], modules = SERVED) =>

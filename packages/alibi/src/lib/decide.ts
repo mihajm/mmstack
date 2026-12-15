@@ -219,6 +219,7 @@ export function guard(a: After): Tripped | undefined {
   const lostNow = [
     ...(r.unnamed && !old.unnamed ? ['unnamed'] : []),
     ...(r.blind === true && old.blind !== true ? ['blind'] : []),
+    ...beyond('unseen', old.unseen ?? [], r.unseen ?? []),
     ...beyond('unplaced', old.unplaced, r.unplaced),
     ...beyond('lost', old.lost, r.lost),
   ];

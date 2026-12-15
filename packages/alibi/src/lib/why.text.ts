@@ -63,6 +63,8 @@ function fileText(
       otherWords({ kind: 'why whole', file: name }),
       reason(otherWords({ kind: 'shared worker' })),
     ];
+  if (f.skipped !== undefined)
+    return [otherWords({ kind: 'why whole', file: name }), reason(f.skipped)];
   const plan = f.plan;
   if (plan === undefined)
     return [otherWords({ kind: 'why undecided', file: name })];

@@ -18,6 +18,7 @@ import type { InlineConfig, JsonTestResults, Vitest } from 'vitest/node';
 import { alibi } from './plugin';
 import { Session, WORDS } from './run';
 import { Store, storeDir } from './store';
+import { otherWords } from './words';
 
 const MODULES = resolve(import.meta.dirname, '../../../../node_modules');
 const PLUGIN = resolve(import.meta.dirname, 'plugin.ts');
@@ -687,7 +688,7 @@ describe(
   { timeout: 120_000 },
   () => {
     /** The condition's run is a plain run, says so once, and leaves the store as it was. */
-    const aside = async (why: string, o: Go) => {
+    const aside = async (line: string, o: Go) => {
       const dir = workspace(PAIR());
       await both(dir);
       const before = stored(dir);
@@ -695,37 +696,75 @@ describe(
         true,
       );
       const r = await both(dir, o);
-      expect(alibiLines(r)).toEqual([WORDS.aside(why)]);
+      expect(alibiLines(r)).toEqual([line]);
       expect(r.loaded).toEqual(['a', 'b']);
       expect(stored(dir)).toEqual(before);
     };
+    const project = (why: string) => WORDS.skipped('', why);
+    const run = (why: string) => WORDS.aside(why);
 
     it('the vm pools', async () => {
-      await aside(WORDS.vm(''), { test: { pool: 'vmThreads' } });
-      await aside(WORDS.vm(''), { test: { pool: 'vmForks' } });
+      await aside(project(WORDS.vm('')), { test: { pool: 'vmThreads' } });
+      await aside(project(WORDS.vm('')), { test: { pool: 'vmForks' } });
     });
 
     it('node started with --pending-deprecation or --throw-deprecation, in the workers or the main process', async () => {
-      await aside(WORDS.deprecation, {
+      await aside(project(WORDS.deprecation), {
         test: { execArgv: ['--pending-deprecation'] },
       });
-      await aside(WORDS.deprecation, {
+      await aside(project(WORDS.deprecation), {
         test: { execArgv: ['--throw-deprecation'] },
       });
-      await aside(WORDS.deprecation, {
+      await aside(run(WORDS.deprecation), {
         env: { NODE_OPTIONS: '--pending-deprecation' },
       });
     });
 
     it('the dependency optimizer on for the test environment', () =>
-      aside(WORDS.optimizer(''), {
+      aside(project(WORDS.optimizer('')), {
         test: { deps: { optimizer: { ssr: { enabled: true } } } },
       }));
 
     it("without vite's module runner", () =>
-      aside(WORDS.moduleRunner(''), {
+      aside(project(WORDS.moduleRunner('')), {
         test: { experimental: { viteModuleRunner: false } },
       }));
+
+    it('a reason of one project leaves only that project out: the other one comes from the store', async () => {
+      const dir = workspace({
+        'lib.ts': 'export const one = () => 1;\n',
+        'n/a.spec.ts': spec(
+          'a',
+          t('a', 'expect(one()).toBe(1);'),
+          "import { one } from '../lib.ts';",
+        ),
+        'v/b.spec.ts': spec('b', t('b')),
+      });
+      const o: Go = {
+        test: {
+          include: [],
+          projects: [
+            { extends: true, test: { name: 'n', include: ['n/*.spec.ts'] } },
+            {
+              extends: true,
+              test: { name: 'v', include: ['v/*.spec.ts'], pool: 'vmThreads' },
+            },
+          ],
+        },
+      };
+      const first = await both(dir, o);
+      expect(alibiLines(first)).toEqual([WORDS.skipped('v', WORDS.vm('v'))]);
+      const second = await both(dir, o);
+      expect(second.loaded).toEqual(['b']);
+      expect(second.ran).toEqual(['b']);
+      const store = new Store(storeDir(dir));
+      expect(store.entry('v', 'v/b.spec.ts')).toBeUndefined();
+      expect(store.entry('n', 'n/a.spec.ts')).toBeDefined();
+      edit(dir, 'lib.ts', '=> 1', '=> 2');
+      const third = await both(dir, o);
+      expect([...new Set(third.ran)]).toEqual(['a', 'b']);
+      expect(third.tests['n/a.spec.ts > a']).toMatch(/^failed/);
+    });
 
     it('isolate off in the forks or threads pool: every file runs in full, nothing is kept, said once', async () => {
       for (const pool of ['forks', 'threads'] as const) {
@@ -775,7 +814,11 @@ describe('the reads recorder in the run', { timeout: 120_000 }, () => {
     const before = stored(dir);
     const host = globalThis as unknown as Record<symbol, unknown>;
     const had = host[SELF_TEST];
-    host[SELF_TEST] = Promise.resolve(['readFileSync utf8']);
+    host[SELF_TEST] = Promise.resolve({
+      missed: ['readFileSync utf8'],
+      coarse: [],
+      unknown: [],
+    });
     try {
       const r = await both(dir);
       expect(alibiLines(r)).toEqual([
@@ -786,6 +829,27 @@ describe('the reads recorder in the run', { timeout: 120_000 }, () => {
       host[SELF_TEST] = had;
     }
     expect(stored(dir)).toEqual(before);
+  });
+
+  it('a self-test that sees some reads only as calls, and binding members it does not know, keeps the tool on and says each once', async () => {
+    const dir = workspace(PAIR());
+    const host = globalThis as unknown as Record<symbol, unknown>;
+    const had = host[SELF_TEST];
+    host[SELF_TEST] = Promise.resolve({
+      missed: [],
+      coarse: ['readFile callback'],
+      unknown: ['mkstemp'],
+    });
+    try {
+      const first = await both(dir);
+      expect(alibiLines(first)).toEqual([
+        otherWords({ kind: 'coarse', cases: ['readFile callback'] }),
+        otherWords({ kind: 'unknown members', members: ['mkstemp'] }),
+      ]);
+      await still(dir);
+    } finally {
+      host[SELF_TEST] = had;
+    }
   });
 
   it('the full run that replaces a run in part records what its tests read', async () => {

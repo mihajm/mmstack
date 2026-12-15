@@ -381,6 +381,7 @@ export default class AlibiRunner extends TestRunner {
     const r = this.recorder;
     const sink = (e: ReadEvent) => {
       if (this.own > 0) return;
+      if (e.kind === 'unseen') return r.unseen(e.via);
       const path = count(e.path);
       if (path === undefined) {
         if (e.kind !== 'write' && outsideRoot(root, e.path))
@@ -661,6 +662,7 @@ export default class AlibiRunner extends TestRunner {
       ...(this.blind ? { blind: 1 as const } : {}),
       ...(out.reflects === 1 ? { reflects: 1 as const } : {}),
       ...(out.outside === undefined ? {} : { outside: out.outside }),
+      ...(out.unseen === undefined ? {} : { unseen: out.unseen }),
     };
     for (const file of files) Object.assign(file.meta, { alibi: recording });
   }

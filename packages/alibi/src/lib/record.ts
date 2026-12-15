@@ -41,6 +41,8 @@ export type TestRecord = {
   facts: Facts;
   /** Read keys of the test's last run whose paths that run also wrote: why its result is not kept. */
   written?: string[];
+  /** Calls alibi could not see into that some run of the test made: why no result of it is kept. */
+  unseen?: string[];
   /** At its last collection the runner said a suite around the test shuffles; present only then. */
   shuffled?: true;
 };
@@ -88,6 +90,8 @@ export type SpecRecord = {
   written?: string[];
   /** Some run's worker could not see the file's disk accesses. */
   blind?: boolean;
+  /** Calls alibi could not see into that some run made in the file's own window: why no result of it is kept. */
+  unseen?: string[];
   /** The file ran in another vite environment than the one asked for its project: why nothing of it is kept. */
   elsewhere?: true;
 };
@@ -356,10 +360,12 @@ function fromWindow(
   const access: Record<string, Access> = { ...old?.access };
   for (const [b, a] of Object.entries(w.access)) access[b] = join(access[b], a);
   const unnamed = (old?.unnamed ?? false) || w.unnamed;
+  const unseen = union(old?.unseen ?? [], t.skipped ? [] : (t.unseen ?? []));
   const reusable =
     cacheable(result) &&
     !t.timedOut &&
     !unnamed &&
+    unseen.length === 0 &&
     !fileLost &&
     written.length === 0 &&
     (fs !== undefined || reads.length === 0) &&
@@ -386,6 +392,7 @@ function fromWindow(
     reflects: (old?.reflects ?? false) || told(w).reflects === true,
     facts: {},
     ...(written.length > 0 ? { written } : {}),
+    ...(unseen.length > 0 ? { unseen } : {}),
     ...collectedWord(t),
   };
 }
@@ -402,9 +409,14 @@ const lost = (rec: SpecRecord) =>
   rec.lost.length > 0 ||
   rec.blind === true;
 
-/** A file-level read this run cannot have a fact for: the run wrote its path, or no fact can be taken. */
+/**
+ * A file-level read this run cannot have a fact for: the run wrote its path, no fact can be taken, or the read
+ * went through a call alibi could not see into.
+ */
 const unread = (rec: SpecRecord, fs: FsFact | undefined) =>
-  (rec.written?.length ?? 0) > 0 || (fs === undefined && rec.fs.length > 0);
+  (rec.written?.length ?? 0) > 0 ||
+  (rec.unseen?.length ?? 0) > 0 ||
+  (fs === undefined && rec.fs.length > 0);
 
 const sameSet = (a: string[], b: string[]) =>
   JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
@@ -418,6 +430,8 @@ function mergeFile(rec: SpecRecord, r: Recording, held?: ReadonlySet<string>) {
   rec.lost = union(rec.lost, r.lost);
   rec.fs = union(rec.fs, r.fs ?? []);
   if (r.blind === true) rec.blind = true;
+  const unseen = union(rec.unseen ?? [], r.unseen ?? []);
+  if (unseen.length > 0) rec.unseen = unseen;
   const written = (r.fs ?? []).filter((k) => touches(k, r.wrote ?? [], held));
   if (written.length > 0) rec.written = written;
   else delete rec.written;
@@ -801,6 +815,9 @@ export function record(
         // A test that cannot name what it loads has no "same inputs" to compare two results on.
         !have.unnamed &&
         !t.unnamed &&
+        // Nor one that read through a call alibi could not see into.
+        (have.unseen?.length ?? 0) === 0 &&
+        (t.unseen?.length ?? 0) === 0 &&
         !marked(marks, spec, have.cb, old.dynRoots) &&
         !stale.has(id) &&
         !moved(id) &&
@@ -828,9 +845,10 @@ export function record(
   for (const id of results.keys()) rec.verified[id] = at;
   rec = finish(tree, spec, rec, wholeFile, fs);
   // A record that cannot name what it depends on has no "same inputs" to compare two results on.
-  const flaky = lost(rec)
-    ? []
-    : [...flipsOf(rec), ...(settle.confirmed?.flipped ?? [])];
+  const flaky =
+    lost(rec) || (rec.unseen?.length ?? 0) > 0
+      ? []
+      : [...flipsOf(rec), ...(settle.confirmed?.flipped ?? [])];
   if (flaky.length === 0) return rec;
   for (const id of flaky) if (!rec.flaky.includes(id)) rec.flaky.push(id);
   rec.pinned = true;

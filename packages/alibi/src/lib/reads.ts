@@ -15,9 +15,13 @@ export type ReadKind =
   | 'stat'
   | 'link'
   | 'real'
-  | 'write';
+  | 'write'
+  | 'unseen';
 
-/** `recursive`: the fact covers the whole subtree under `path`. `via`: the wrapped member that saw it. */
+/**
+ * `recursive`: the fact covers the whole subtree under `path`. `via`: the wrapped member that saw it. `unseen`: a
+ * call that may touch the disk and whose path alibi cannot learn; its `path` is empty.
+ */
 export type ReadEvent = {
   kind: ReadKind;
   path: string;
@@ -66,6 +70,7 @@ export const BINDING: Readonly<Record<string, readonly Step[]>> = {
   openFileHandle: [],
   close: [],
   mkdtemp: [],
+  mkstemp: [],
   rename: [P('write'), P('write', 1)],
   link: [P('write'), P('write', 1)],
   symlink: [P('write', 1)],
@@ -130,6 +135,8 @@ type State = {
   saved: Saved[];
   /** The binding's mark of a call that answers with a promise. */
   promised?: unknown;
+  /** The path of the public call running now, for a job of the binding that names none. */
+  pending: string | undefined;
 };
 
 type Binding = Record<string | symbol, unknown>;
@@ -175,6 +182,19 @@ function emit(
   s.depth++;
   try {
     sink({ kind, path, recursive, via });
+  } catch {
+    s.dropped++;
+  } finally {
+    s.depth--;
+  }
+}
+
+function unseen(s: State, via: string) {
+  const sink = s.sink;
+  if (sink === undefined) return;
+  s.depth++;
+  try {
+    sink({ kind: 'unseen', path: '', recursive: false, via });
   } catch {
     s.dropped++;
   } finally {
@@ -288,6 +308,21 @@ const plain = (list: readonly Step[]): Hook => ({
 
 const fdOf = (self: unknown) => (self as { fd?: unknown } | null)?.fd;
 
+/**
+ * A job of the binding reads or writes the path its `run` is handed, or, where node hands the path to the job's
+ * constructor instead (26.15), the path of the public call running now; with neither, the call is unseen.
+ */
+const job = (kind: ReadKind): Hook => ({
+  before: (s, via, _self, args) => {
+    const path = pathOf(args[0]) ?? s.pending;
+    if (path === undefined) unseen(s, via);
+    else emit(s, kind, path, false, via);
+  },
+});
+
+/** Any call alibi cannot read a path from: a binding member or class method that is not in the table. */
+const blindCall: Hook = { before: (s, via) => unseen(s, via) };
+
 const SPECIAL: Readonly<Record<string, Hook>> = {
   open: {
     before: (s, via, _self, args) => void opened(s, via, args),
@@ -307,6 +342,17 @@ const SPECIAL: Readonly<Record<string, Hook>> = {
     after: (s, b, via, _self, args, r) =>
       result(b, args, r, (made) => emit(s, 'write', pathOf(made), false, via)),
   },
+  mkstemp: {
+    after: (s, b, via, _self, args, r) =>
+      result(b, args, r, (made) => {
+        const [raw, fd] = made as readonly [unknown, unknown];
+        const path = pathOf(raw);
+        emit(s, 'write', path, false, via);
+        remember(s, fd, path);
+      }),
+  },
+  'ReadFileJob.run': job('content'),
+  'WriteFileJob.run': job('write'),
   'FileHandle.close': {
     before: (s, _via, self) => {
       const fd = fdOf(self);
@@ -570,6 +616,61 @@ function wrapPublic(s: State, b: Binding, leave: ReadonlySet<string>) {
   }
 }
 
+/** The public calls that start a job of the binding: while one runs, the path it names is the job's. */
+function wrapPending(s: State, leave: ReadonlySet<string>) {
+  const owners: Record<string, [object, string]> = {
+    'fs.readFile': [fs, 'readFile'],
+    'fs.writeFile': [fs, 'writeFile'],
+    'fs.appendFile': [fs, 'appendFile'],
+    'promises.readFile': [fs.promises, 'readFile'],
+    'promises.writeFile': [fs.promises, 'writeFile'],
+    'promises.appendFile': [fs.promises, 'appendFile'],
+  };
+  for (const [via, [owner, key]] of Object.entries(owners)) {
+    if (leave.has(via)) continue;
+    const desc = save(s, owner, key);
+    if (desc === undefined) continue;
+    const proxy = new Proxy(desc.value as (...a: unknown[]) => unknown, {
+      apply(fn, self, args: unknown[]) {
+        if (s.sink === undefined || s.depth > 0)
+          return Reflect.apply(fn, self, args);
+        const before = s.pending;
+        try {
+          s.pending = urlPath(args[0]);
+        } catch {
+          s.pending = undefined;
+        }
+        try {
+          return Reflect.apply(fn, self, args);
+        } finally {
+          s.pending = before;
+        }
+      },
+    });
+    Object.defineProperty(owner, key, { ...desc, value: proxy });
+  }
+}
+
+/** Every function of the binding, and every method of its classes, that the table does not know: unseen calls. */
+function wrapUnknown(s: State, b: Binding, leave: ReadonlySet<string>) {
+  for (const name of unknownMembers()) {
+    if (leave.has(name)) continue;
+    const member = b[name];
+    if (!/^[A-Z]/.test(name)) {
+      wrap(s, b, b, name, name, blindCall);
+      continue;
+    }
+    const proto = (member as { prototype?: object }).prototype;
+    if (proto === undefined) continue;
+    for (const m of Object.getOwnPropertyNames(proto)) {
+      const via = `${name}.${m}`;
+      if (m === 'constructor' || leave.has(via)) continue;
+      const d = Object.getOwnPropertyDescriptor(proto, m);
+      if (typeof d?.value === 'function') wrap(s, b, proto, m, via, blindCall);
+    }
+  }
+}
+
 function wrapAll(s: State, b: Binding, leave: ReadonlySet<string>) {
   for (const [name, list] of Object.entries(BINDING))
     if (!leave.has(name)) wrap(s, b, b, name, name, hookOf(name, list));
@@ -586,7 +687,9 @@ function wrapAll(s: State, b: Binding, leave: ReadonlySet<string>) {
     if (proto !== undefined && !leave.has(via))
       wrap(s, b, proto, method, via, hookOf(via, JOBS[via] ?? []));
   }
+  wrapUnknown(s, b, leave);
   wrapPublic(s, b, leave);
+  wrapPending(s, leave);
   syncBuiltinESMExports();
 }
 
@@ -615,6 +718,7 @@ export function install(sink: ReadSink, leave: readonly string[] = []): void {
     recursive: new WeakMap(),
     saved: [],
     promised: b['kUsePromises'],
+    pending: undefined,
   };
   Object.defineProperty(b, KEY, {
     value: s,
@@ -635,6 +739,7 @@ export function uninstall(): void {
     Object.defineProperty(owner, key, desc);
   s.saved = [];
   s.fds.clear();
+  s.pending = undefined;
   delete b[KEY];
   syncBuiltinESMExports();
 }
@@ -913,17 +1018,28 @@ function cases(at: string): Case[] {
 }
 
 /**
+ * What the self-test found. `missed`: entry points whose read reached nothing alibi watches; the wrap cannot be
+ * trusted while one is named. `coarse`: entry points alibi sees only as an unseen call, so a test that uses one
+ * is not kept. `unknown`: members of the binding the table does not know; a call of one is unseen.
+ */
+export type SelfTest = {
+  missed: string[];
+  coarse: string[];
+  unknown: string[];
+};
+
+/**
  * Reads one known file and one known folder, made in a fresh folder under `dir`, through every
- * family of public entry points, and answers the entry points whose expected events did not
- * arrive; then the binding's members the table does not know. Empty: the wrap can be trusted on
- * this node. It installs the wrap for its own run and takes it off again, so it runs where nothing
- * is installed yet.
+ * family of public entry points, and sorts each entry point by what arrived: its expected events,
+ * only an unseen call, or nothing. It installs the wrap for its own run and takes it off again,
+ * so it runs where nothing is installed yet.
  */
 export async function selfTest(
   dir: string,
   leave: readonly string[] = [],
-): Promise<string[]> {
-  if (binding() === undefined) return ['process.binding'];
+): Promise<SelfTest> {
+  if (binding() === undefined)
+    return { missed: ['process.binding'], coarse: [], unknown: [] };
   if (installed())
     throw new Error('the reads self-test runs before the wrap is installed');
   const at = fs.realpathSync(fs.mkdtempSync(resolve(dir, 'reads-')));
@@ -937,6 +1053,7 @@ export async function selfTest(
   fs.symlinkSync('known.txt', `${at}/link`);
   let seen: ReadEvent[] = [];
   const missed: string[] = [];
+  const coarse: string[] = [];
   install((e) => void seen.push(e), leave);
   try {
     for (const [name, run, want, never = []] of cases(at)) {
@@ -957,13 +1074,13 @@ export async function selfTest(
             e.path === path &&
             (rec === undefined || e.recursive === rec),
         );
-      if (!want.every(arrived) || never.some(arrived)) missed.push(name);
+      if (never.some(arrived)) missed.push(name);
+      else if (want.every(arrived)) continue;
+      else if (seen.some((e) => e.kind === 'unseen')) coarse.push(name);
+      else missed.push(name);
     }
   } finally {
     uninstall();
   }
-  return [
-    ...missed,
-    ...unknownMembers().map((k) => `binding.${k}: not in the table`),
-  ];
+  return { missed, coarse, unknown: unknownMembers() };
 }

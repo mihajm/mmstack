@@ -84,7 +84,34 @@ const withFd = (path: string, flags: string, use: (fd: number) => void) => {
 
 const ids = () => [process.getuid?.() ?? 0, process.getgid?.() ?? 0] as const;
 
+type Mkstemp = (prefix: string) => { path: string; fd: number };
+const mkstempSync = (fs as unknown as { mkstempSync?: Mkstemp }).mkstempSync;
+
+const MKSTEMP_ROWS: readonly Row[] =
+  mkstempSync === undefined
+    ? []
+    : [
+        [
+          'mkstemp',
+          (at) => fs.closeSync(mkstempSync(`${at}/s-`).fd),
+          [['write', 's-*']],
+        ],
+        [
+          'read',
+          (at) => {
+            const { fd } = mkstempSync(`${at}/s-`);
+            try {
+              fs.readSync(fd, Buffer.alloc(2));
+            } finally {
+              fs.closeSync(fd);
+            }
+          },
+          [['content', 's-*']],
+        ],
+      ];
+
 const ROWS: readonly Row[] = [
+  ...MKSTEMP_ROWS,
   ['access', (at) => fs.accessSync(`${at}/f.txt`), [['presence', 'f.txt']]],
   ['existsSync', (at) => fs.existsSync(`${at}/f.txt`), [['presence', 'f.txt']]],
   [
@@ -346,9 +373,24 @@ const ROWS: readonly Row[] = [
     [['content', 'f.txt']],
   ],
   [
+    'ReadFileJob.run',
+    (at) => new Promise((done) => fs.readFile(`${at}/f.txt`, done)),
+    [['content', 'f.txt']],
+  ],
+  [
     'WriteFileJob.run',
     (at) => fsp.writeFile(`${at}/wj`, 'x'),
     [['write', 'wj']],
+  ],
+  [
+    'WriteFileJob.run',
+    (at) => new Promise((done) => fs.appendFile(`${at}/wa`, 'x', done)),
+    [['write', 'wa']],
+  ],
+  [
+    'WriteFileJob.run',
+    (at) => fsp.appendFile(`${at}/wp`, 'x'),
+    [['write', 'wp']],
   ],
   [
     'CpDirJob',
@@ -445,14 +487,25 @@ const hit = (
 };
 
 describe('the classification table', () => {
-  it('knows every function of this node binding, and names nothing the binding lacks', () => {
-    const b = binding()!;
-    const fns = Object.getOwnPropertyNames(b).filter(
-      (k) => typeof b[k] === 'function',
-    );
+  it('knows every function of this node binding', () => {
     expect(unknownMembers()).toEqual([]);
-    expect(Object.keys(BINDING).filter((k) => !fns.includes(k))).toEqual([]);
-    expect(Object.keys(NOT_READS).filter((k) => !fns.includes(k))).toEqual([]);
+  });
+
+  it('wraps every function of the binding but the ones that see no path', () => {
+    const b = binding()!;
+    const fns = () =>
+      Object.getOwnPropertyNames(b).filter(
+        (k) => typeof b[k] === 'function' && !/^[A-Z]/.test(k),
+      );
+    const before = new Map(fns().map((k) => [k, b[k]]));
+    install(() => undefined);
+    const same = fns().filter((k) => b[k] === before.get(k));
+    uninstall();
+    expect(same.sort()).toEqual(
+      Object.keys(NOT_READS)
+        .filter((k) => !/^[A-Z]/.test(k))
+        .sort(),
+    );
   });
 
   it.each(ROWS.map((r, i) => [`${r[0]} #${i}`, r] as const))(
@@ -468,8 +521,11 @@ describe('the classification table', () => {
 
   it('every wrapped member of the table is reached by a row', () => {
     const rowed = new Set(ROWS.map((r) => r[0]));
+    const b = binding()!;
     const wrapped = [
-      ...Object.keys(BINDING).filter((k) => k !== 'close'),
+      ...Object.keys(BINDING).filter(
+        (k) => k !== 'close' && typeof b[k] === 'function',
+      ),
       'ReadFileJob.run',
       'WriteFileJob.run',
       'CpDirJob',
@@ -581,9 +637,95 @@ describe('the classification table', () => {
   });
 });
 
+describe('calls alibi cannot see into', () => {
+  const plant = (name: string, value: unknown) => {
+    Object.defineProperty(binding()!, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+    return () => void delete binding()![name];
+  };
+
+  it('a function of the binding the table does not know is an unseen call, and is called through', async () => {
+    const calls: unknown[][] = [];
+    const remove = plant('readEverything', (...a: unknown[]) => {
+      calls.push(a);
+      return 7;
+    });
+    try {
+      let r: unknown;
+      const events = await seen(() => {
+        r = (binding()!['readEverything'] as (p: string) => unknown)('/x');
+      });
+      expect(events).toEqual([
+        { kind: 'unseen', path: '', recursive: false, via: 'readEverything' },
+      ]);
+      expect(r).toBe(7);
+      expect(calls).toEqual([['/x']]);
+    } finally {
+      remove();
+    }
+  });
+
+  it('a method of a class of the binding the table does not know is an unseen call', async () => {
+    class ReadAllJob {
+      run() {
+        return 'ran';
+      }
+    }
+    const remove = plant('ReadAllJob', ReadAllJob);
+    try {
+      let r: unknown;
+      const events = await seen(() => {
+        const Job = binding()!['ReadAllJob'] as typeof ReadAllJob;
+        r = new Job().run();
+      });
+      expect(events.map((e) => [e.kind, e.via])).toEqual([
+        ['unseen', 'ReadAllJob.run'],
+      ]);
+      expect(r).toBe('ran');
+    } finally {
+      remove();
+    }
+  });
+
+  it('a job with no path of its own and no public call around it is unseen', async () => {
+    const at = fresh();
+    layout(at);
+    const events: ReadEvent[] = [];
+    install((e) => void events.push(e), ['fs.readFile']);
+    await new Promise((done) => fs.readFile(`${at}/f.txt`, done));
+    await settle();
+    uninstall();
+    expect(events.filter((e) => e.via === 'ReadFileJob.run')).toEqual([
+      { kind: 'unseen', path: '', recursive: false, via: 'ReadFileJob.run' },
+    ]);
+  });
+
+  it('a public call that throws before its job runs leaves no path behind for the next job', async () => {
+    const at = fresh();
+    layout(at);
+    const events: ReadEvent[] = [];
+    install((e) => void events.push(e), ['promises.readFile']);
+    expect(() =>
+      fs.readFile(`${at}/f.txt`, 'not a callback' as never),
+    ).toThrow();
+    await fsp.readFile(`${at}/f.txt`);
+    uninstall();
+    expect(events.filter((e) => e.via === 'ReadFileJob.run')).toEqual([
+      { kind: 'unseen', path: '', recursive: false, via: 'ReadFileJob.run' },
+    ]);
+  });
+});
+
 describe('the self-test', () => {
   it('is green on this node', async () => {
-    expect(await selfTest(scratch('self'))).toEqual([]);
+    expect(await selfTest(scratch('self'))).toEqual({
+      missed: [],
+      coarse: [],
+      unknown: [],
+    });
     expect(installed()).toBe(false);
   });
 
@@ -649,11 +791,24 @@ describe('the self-test', () => {
   it.each(families)(
     'fails with %j left out, and names %j',
     async (leave, named) => {
-      expect(await selfTest(scratch('self'), leave)).toEqual(named);
+      expect((await selfTest(scratch('self'), leave)).missed).toEqual(named);
     },
   );
 
-  it('fails on a function of the binding the table does not know', async () => {
+  it('names a public call it sees only as a job with no path as coarse, not as missed', async () => {
+    const got = await selfTest(scratch('self'), [
+      'fs.readFile',
+      'promises.readFile',
+      'promises.writeFile',
+    ]);
+    expect(got).toEqual({
+      missed: [],
+      coarse: ['readFile callback', 'promises.readFile', 'promises.writeFile'],
+      unknown: [],
+    });
+  });
+
+  it('names a function of the binding the table does not know, and still passes', async () => {
     const b = binding()!;
     Object.defineProperty(b, 'readEverything', {
       value: () => undefined,
@@ -661,9 +816,11 @@ describe('the self-test', () => {
       writable: true,
     });
     try {
-      expect(await selfTest(scratch('self'))).toEqual([
-        'binding.readEverything: not in the table',
-      ]);
+      expect(await selfTest(scratch('self'))).toEqual({
+        missed: [],
+        coarse: [],
+        unknown: ['readEverything'],
+      });
     } finally {
       delete b['readEverything'];
     }
@@ -837,7 +994,9 @@ function places(): Place[] {
   const b = binding()!;
   const proto = (name: string) => (b[name] as { prototype: object }).prototype;
   return [
-    ...Object.keys(BINDING).map((k): Place => [b, k]),
+    ...Object.keys(BINDING)
+      .filter((k) => typeof b[k] === 'function')
+      .map((k): Place => [b, k]),
     [proto('ReadFileJob'), 'run'],
     [proto('WriteFileJob'), 'run'],
     [proto('FileHandle'), 'close'],
@@ -847,6 +1006,12 @@ function places(): Place[] {
     [fs.promises, 'opendir'],
     [fs, 'openAsBlob'],
     [fs, 'openAsBlobSync'],
+    [fs, 'readFile'],
+    [fs, 'writeFile'],
+    [fs, 'appendFile'],
+    [fs.promises, 'readFile'],
+    [fs.promises, 'writeFile'],
+    [fs.promises, 'appendFile'],
     [fs.Dir.prototype, 'read'],
     [fs.Dir.prototype, 'readSync'],
     [fs.Dir.prototype, 'entries'],

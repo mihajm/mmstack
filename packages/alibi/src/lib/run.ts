@@ -65,10 +65,10 @@ import {
   type SpecRecord,
 } from './record';
 import type { FileRecording, TestWindow } from './recorder';
+import type { SelfTest } from './reads';
 import { recording, type Recording } from './recording';
 import {
   cachedSummary,
-  canInject,
   dropLogs,
   cutTest,
   injectTree,
@@ -114,7 +114,8 @@ import type {
   NamedFile,
   ProjectPlatform,
 } from './addon';
-import { canMoveErrors, moveErrors } from './errors';
+import { moveErrors } from './errors';
+import { missingInternals, type Internal } from './internals';
 import {
   Cancelled,
   Substitute,
@@ -180,14 +181,16 @@ type Step = {
 /** The sentences the run prints, each from the table of words. */
 export const WORDS = {
   aside: (why: string) => otherWords({ kind: 'aside', why }),
+  skipped: (project: string, why: string) =>
+    otherWords({ kind: 'project aside', project, why }),
   update: aside({ kind: 'update' }),
   changed: aside({ kind: 'changed' }),
   coverage: aside({ kind: 'coverage' }),
   watch: aside({ kind: 'watch' }),
   typecheck: (project: string) => aside({ kind: 'typecheck', project }),
   browser: (project: string) => aside({ kind: 'browser', project }),
-  internals: aside({ kind: 'internals' }),
-  errors: aside({ kind: 'errors' }),
+  internals: (i: Internal) =>
+    aside({ kind: 'internals', name: i.name, for: i.for }),
   lines: aside({ kind: 'lines' }),
   ids: aside({ kind: 'ids' }),
   names: aside({ kind: 'names' }),
@@ -825,6 +828,8 @@ function ownPlatform(state: ProjectState): ProjectPlatform {
 export class ProjectState {
   /** The runner is set and the project's files are instrumented. */
   readonly recorded: boolean;
+  /** Why the tool leaves the project out of this invocation: its files all run and nothing of it is kept. */
+  skipped: string | undefined;
   /** The tree is being built and asks the pipeline to transform files: the tool's own transform stands aside. */
   probing = false;
   /** The hash of each tree file's summary, by its key: what the files a plugin read are kept by. */
@@ -913,6 +918,11 @@ export class ProjectState {
 
   get name(): string {
     return this.project.name;
+  }
+
+  /** The tool decides for the project's files and keeps what they give. */
+  get decided(): boolean {
+    return this.recorded && this.skipped === undefined;
   }
 
   /** The edges hook of each add-on the project lists, and of the one whose platform answers for it, in order of name. */
@@ -1035,7 +1045,7 @@ export class ProjectState {
     });
     if (got === undefined) return;
     if (!got.resolver) {
-      s.stepAside(WORDS.resolver);
+      s.skip(this, WORDS.resolver);
       this.built = got.tree;
       return;
     }
@@ -1059,7 +1069,7 @@ export class ProjectState {
   async buildFromSource(i: Building): Promise<Built | undefined> {
     const s = this.session;
     const builtFirstAside = (): Built => {
-      s.stepAside(WORDS.builtFirst);
+      s.skip(this, WORDS.builtFirst);
       this.built = projectTree(
         this.project,
         relativeOnly,
@@ -1081,7 +1091,7 @@ export class ProjectState {
     );
     const pipeline = pipelineOf(this.project, (path) => src.summaryOf(path));
     if (pipeline === undefined) {
-      s.stepAside(WORDS.resolver);
+      s.skip(this, WORDS.resolver);
       this.built = projectTree(
         this.project,
         relativeOnly,
@@ -1557,6 +1567,8 @@ export type Previewed = {
   entry: Entry | undefined;
   /** The project's workers carry modules from one spec file to the next. */
   shares: boolean;
+  /** Why the tool leaves the file's project out of this invocation. */
+  skipped?: string;
   /** The names of the environment's parts that changed since the record was made. */
   env?: string[];
   /** The file runs because its entry holds no console output and `testOutput` is on. */
@@ -1688,15 +1700,19 @@ const deprecating = (args: readonly string[]) =>
 
 const SELF_TEST = Symbol.for('@mmstack/alibi.selfTest');
 
-/** The reads recorder's self-test, once per process: what it could not see. */
-function selfTestOnce(): Promise<string[]> {
-  const host = globalThis as unknown as Record<symbol, Promise<string[]>>;
+/** The reads recorder's self-test, once per process. */
+function selfTestOnce(): Promise<SelfTest> {
+  const host = globalThis as unknown as Record<symbol, Promise<SelfTest>>;
   return (host[SELF_TEST] ??= (async () => {
     const dir = mkdtempSync(join(tmpdir(), 'alibi-reads-'));
     try {
       return await (await import('./reads')).selfTest(dir);
     } catch (e) {
-      return [e instanceof Error ? e.message : String(e)];
+      return {
+        missed: [e instanceof Error ? e.message : String(e)],
+        coarse: [],
+        unknown: [],
+      };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1982,6 +1998,7 @@ export class Session {
       c.reporters.push(reporter);
       return;
     }
+    const missing = missingInternals(vitest)[0];
     const why = c.watch
       ? WORDS.watch
       : c.snapshotOptions.updateSnapshot === 'all'
@@ -1990,13 +2007,11 @@ export class Session {
           ? WORDS.changed
           : c.coverage.enabled
             ? WORDS.coverage
-            : !canInject(vitest)
-              ? WORDS.internals
-              : !canMoveErrors(vitest)
-                ? WORDS.errors
-                : deprecating(process.execArgv)
-                  ? WORDS.deprecation
-                  : undefined;
+            : missing !== undefined
+              ? WORDS.internals(missing)
+              : deprecating(process.execArgv)
+                ? WORDS.deprecation
+                : undefined;
     if (why !== undefined) this.stepAside(why);
     else c.sequence.sequencer = deciding(this, c.sequence.sequencer);
     if (why === undefined && this.off) vitest.logger.log(WORDS.cacheOff);
@@ -2013,12 +2028,18 @@ export class Session {
 
   private async prepare(): Promise<Context | undefined> {
     const start = performance.now();
-    const missed = await selfTestOnce();
+    const sight = await selfTestOnce();
     const tested = performance.now();
-    if (missed.length > 0) {
-      this.stepAside(WORDS.blind(missed));
+    if (sight.missed.length > 0) {
+      this.stepAside(WORDS.blind(sight.missed));
       return undefined;
     }
+    if (sight.coarse.length > 0)
+      this.once(otherWords({ kind: 'coarse', cases: sight.coarse }));
+    if (sight.unknown.length > 0)
+      this.once(
+        otherWords({ kind: 'unknown members', members: sight.unknown }),
+      );
     const workspace = this.workspaceOf(this.vitest.config.root);
     this.stats = this.store.stats();
     this.shared = contextOf(
@@ -2095,6 +2116,14 @@ export class Session {
     if (this.decides) this.vitest.logger.log(WORDS.aside(why));
   }
 
+  /** Leaves one project out of the deciding: its files all run and nothing of it is kept; the others decide as usual. */
+  skip(state: ProjectState, why: string) {
+    if (state.skipped !== undefined) return;
+    state.skipped = why;
+    if (this.decides && this.aside === undefined)
+      this.vitest.logger.log(WORDS.skipped(state.name, why));
+  }
+
   add(
     project: TestProject,
     arrivals: Arrival[],
@@ -2111,7 +2140,6 @@ export class Session {
         : c.experimental?.viteModuleRunner === false
           ? WORDS.moduleRunner(project.name)
           : undefined;
-    if (off !== undefined) this.stepAside(off);
     const optimized = (
       c.deps.optimizer as Record<string, { enabled?: boolean } | undefined>
     )?.[environmentOf(project)]?.enabled;
@@ -2123,11 +2151,11 @@ export class Session {
           : optimized === true
             ? WORDS.optimizer(project.name)
             : undefined;
-    if (off === undefined && less !== undefined) this.stepAside(less);
     let platform: ProjectPlatform | undefined;
     let unplaced = false;
+    let refused: string | undefined;
     if (off === undefined && unanswered !== undefined) {
-      this.stepAside(unanswered);
+      refused = unanswered;
       unplaced = true;
     } else if (off === undefined && claimed?.platform !== undefined) {
       const got = claimed.platform.open({
@@ -2138,7 +2166,7 @@ export class Session {
         folder: this.store.addon(claimed.name),
       });
       if (typeof got === 'string') {
-        this.stepAside(got);
+        refused = got;
         unplaced = true;
       } else platform = got;
     }
@@ -2153,7 +2181,14 @@ export class Session {
       platform === undefined ? undefined : claimed,
     );
     this.states.set(project.name, state);
-    if (this.decides && this.aside === undefined && state.shares())
+    const skipped = off ?? less ?? refused;
+    if (skipped !== undefined) this.skip(state, skipped);
+    if (
+      this.decides &&
+      this.aside === undefined &&
+      state.skipped === undefined &&
+      state.shares()
+    )
       this.once(WORDS.noIsolate(project.name));
     return state;
   }
@@ -2185,6 +2220,7 @@ export class Session {
   private plan(state: ProjectState, spec: TestSpecification, now?: Disk) {
     if (state.shares()) return undefined;
     const t = state.tree();
+    if (state.skipped !== undefined) return undefined;
     const got = planFile({
       tree: t,
       store: this.store,
@@ -2223,7 +2259,7 @@ export class Session {
     const start = performance.now();
     const ctx = await this.context();
     this.keyed(ctx);
-    if (this.servedUnmarkedBefore()) return sorted;
+    this.servedUnmarkedBefore();
     const keyed = performance.now();
     const now = ctx && disk(ctx.workspace, this.stats);
     if (now !== undefined) this.disks.push(now);
@@ -2231,7 +2267,7 @@ export class Session {
     const drop: RunnerTestFile[] = [];
     for (const spec of sorted) {
       const state = this.states.get(spec.project.name);
-      const planned = state?.recorded ? this.plan(state, spec, now) : undefined;
+      const planned = state?.decided ? this.plan(state, spec, now) : undefined;
       if (planned === undefined) {
         keep.push(spec);
         continue;
@@ -2269,7 +2305,7 @@ export class Session {
     }
     for (const state of this.states.values()) {
       const absent =
-        this.decides && state.recorded ? state.platform.absent?.() : undefined;
+        this.decides && state.decided ? state.platform.absent?.() : undefined;
       if (absent === undefined || this.unbuiltDone.has(state.name)) continue;
       this.unbuiltDone.add(state.name);
       const owed: string[] = [];
@@ -2321,16 +2357,14 @@ export class Session {
     return keep;
   }
 
-  /** Steps aside when a project's plugins served a module without the tool's marks under its environment key now. */
-  private servedUnmarkedBefore(): boolean {
+  /** Leaves out each project whose plugins served a module without the tool's marks under its environment key now. */
+  private servedUnmarkedBefore() {
     for (const state of this.states.values()) {
       if (state.env === undefined) continue;
       const fact = this.store.unmarked(state.name);
       if (fact === undefined || fact.env !== state.env.key) continue;
-      this.stepAside(WORDS.unmarked(state.name, fact.module));
-      return true;
+      this.skip(state, WORDS.unmarked(state.name, fact.module));
     }
-    return false;
   }
 
   /**
@@ -2340,7 +2374,7 @@ export class Session {
   private servedUnmarkedNow(): Set<string> {
     const found = new Set<string>();
     for (const state of this.states.values()) {
-      if (!state.recorded || state.env === undefined) continue;
+      if (!state.decided || state.env === undefined) continue;
       const module = state.servedUnmarked();
       if (module === undefined) continue;
       found.add(state.name);
@@ -2375,15 +2409,16 @@ export class Session {
     const ctx = await this.context();
     if (this.aside !== undefined) return { aside: this.aside, files: [] };
     this.keyed(ctx);
-    if (this.servedUnmarkedBefore()) return { aside: this.aside!, files: [] };
+    this.servedUnmarkedBefore();
     const now = ctx && disk(ctx.workspace, this.stats);
     const files = specs.map((spec): Previewed => {
       const state = this.states.get(spec.project.name);
-      const planned = state?.recorded ? this.plan(state, spec, now) : undefined;
+      const planned = state?.decided ? this.plan(state, spec, now) : undefined;
       const base = {
         project: spec.project.name,
         moduleId: spec.moduleId,
         shares: state?.shares() ?? false,
+        ...(state?.skipped === undefined ? {} : { skipped: state.skipped }),
       };
       if (state === undefined || planned === undefined)
         return { ...base, plan: undefined, entry: undefined };
@@ -3107,6 +3142,7 @@ export class Session {
   ): Promise<boolean> {
     const unmarked = this.servedUnmarkedNow();
     if (this.aside !== undefined) return false;
+    if (![...this.states.values()].some((s) => s.decided)) return false;
     const loud = (key: string, out: Settled) => {
       if (out === undefined || !('tripped' in out)) return;
       this.vitest.logger.error(
@@ -3139,7 +3175,7 @@ export class Session {
       for (const state of this.states.values()) {
         if (unmarked.has(state.name)) continue;
         for (const [hash, list] of state.readsFound) lists.set(hash, list);
-        const t = state.recorded ? state.builtTree() : undefined;
+        const t = state.decided ? state.builtTree() : undefined;
         if (t === undefined || state.hashes === undefined) continue;
         for (const [key, hash] of state.hashes) {
           const list = this.kept.has(hash) && state.unpredicted(key, t);
@@ -3159,7 +3195,7 @@ export class Session {
       this.store.writeWatched(lists);
     }
     for (const state of this.states.values()) {
-      if (unmarked.has(state.name)) continue;
+      if (unmarked.has(state.name) || state.skipped !== undefined) continue;
       if (state.resolved !== undefined)
         this.store.writeResolutions(
           state.name,
@@ -3233,7 +3269,7 @@ export class Session {
   private changes(keep: boolean, running?: ReadonlySet<string>): string[] {
     const byPlace = new Map<string, ProjectState[]>();
     for (const s of this.states.values()) {
-      if (!s.recorded || s.shares()) continue;
+      if (!s.decided || s.shares()) continue;
       byPlace.set(s.place, [...(byPlace.get(s.place) ?? []), s]);
     }
     const out = new Set<string>();

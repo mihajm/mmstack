@@ -28,6 +28,7 @@ import type {
 import { alibi, type Options } from './plugin';
 import { SUMMARY_WORDS, type StoredTask } from './report';
 import { VERSION, relativeOnly } from './plugin';
+import { INTERNALS } from './internals';
 import { Session, WORDS, linksUnder, projectTree } from './run';
 import { Store, storeDir } from './store';
 
@@ -1527,7 +1528,7 @@ describe('stepping aside', { timeout: 120_000 }, () => {
     expect(entries(dir).length).toBeGreaterThan(0);
     const r = await both(dir, o);
     expect(r.out.split('\n').filter((l) => l.startsWith('alibi'))).toEqual([
-      WORDS.aside(why),
+      why.startsWith('alibi ') ? why : WORDS.aside(why),
     ]);
     expect(stored(dir)).toEqual(before);
     return r;
@@ -1537,7 +1538,9 @@ describe('stepping aside', { timeout: 120_000 }, () => {
     condition(WORDS.update, { test: { update: true } }));
 
   it('steps aside for a project that typechecks', () =>
-    condition(WORDS.typecheck(''), { test: { typecheck: { enabled: true } } }));
+    condition(WORDS.skipped('', WORDS.typecheck('')), {
+      test: { typecheck: { enabled: true } },
+    }));
 
   it('steps aside in watch mode', () =>
     condition(WORDS.watch, { watch: true }));
@@ -1599,7 +1602,7 @@ describe('stepping aside', { timeout: 120_000 }, () => {
   });
 
   it('steps aside for a vitest that cannot report a file it does not run', () =>
-    condition(WORDS.internals, {
+    condition(WORDS.internals(INTERNALS[0]!), {
       before: [
         {
           name: 'old',

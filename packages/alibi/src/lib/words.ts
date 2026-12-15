@@ -43,6 +43,7 @@ export type NotReusable =
   | { kind: 'not reusable: flaky' }
   | { kind: 'not reusable: lost'; where: string }
   | { kind: 'not reusable: unnamed' }
+  | { kind: 'not reusable: unseen'; via: string }
   | { kind: 'not reusable: written'; path: string }
   | { kind: 'not reusable: threw'; error: string }
   | { kind: 'not reusable: failures off' }
@@ -96,8 +97,7 @@ export type Aside =
   | { kind: 'watch' }
   | { kind: 'typecheck'; project: string }
   | { kind: 'browser'; project: string }
-  | { kind: 'internals' }
-  | { kind: 'errors' }
+  | { kind: 'internals'; name: string; for: string }
   | { kind: 'lines' }
   | { kind: 'ids' }
   | { kind: 'names' }
@@ -129,6 +129,7 @@ export type UnitSaid =
 export type OtherSaid =
   | { kind: 'line'; test: string; says: string }
   | { kind: 'aside'; why: string }
+  | { kind: 'project aside'; project: string; why: string }
   | { kind: 'uncovered'; unit: string }
   | { kind: 'shared worker' }
   | { kind: 'flaky'; test: string }
@@ -139,6 +140,8 @@ export type OtherSaid =
   | { kind: 'cached note' }
   | { kind: 'glob covers all'; key: string; glob: string }
   | { kind: 'said'; says: string }
+  | { kind: 'coarse'; cases: readonly string[] }
+  | { kind: 'unknown members'; members: readonly string[] }
   | { kind: 'not built'; setting: string }
   | {
       kind: 'tripped';
@@ -280,6 +283,10 @@ export const WORDS: Words = {
       () =>
         'last result cannot be reused: it ran a dynamic import whose specifier alibi cannot name',
     ),
+    'not reusable: unseen': final(
+      (r) =>
+        `last result cannot be reused: it called ${r.via}, which alibi cannot see into on this node`,
+    ),
     'not reusable: written': final(
       (r) =>
         `last result cannot be reused: it read ${r.path}, which its own run wrote`,
@@ -368,28 +375,22 @@ export const WORDS: Words = {
     changed: final(() => '--changed is not supported yet'),
     coverage: final(() => 'coverage is on'),
     watch: final(() => 'watch mode is not supported yet'),
-    typecheck: final((a) => `project "${a.project}" typechecks`),
-    browser: final((a) => `project "${a.project}" runs in a browser`),
-    internals: final(() => 'this vitest cannot report a file it does not run'),
-    errors: final(
-      () =>
-        "this vitest keeps a run's unhandled errors where alibi cannot reach them",
+    typecheck: final(() => 'it typechecks'),
+    browser: final(() => 'it runs in a browser'),
+    internals: final(
+      (a) => `this vitest has no ${a.name}, which alibi needs to ${a.for}`,
     ),
     lines: final(() => 'tests are chosen by line'),
     ids: final(() => 'tests are chosen by id'),
     names: final(() => 'tests are chosen by full name'),
     tags: final(() => 'tests are chosen by tag'),
-    vm: final((a) => `project "${a.project}" runs in a vm pool`),
+    vm: final(() => 'it runs in a vm pool'),
     deprecation: final(
       () =>
         'node runs with --pending-deprecation or --throw-deprecation, under which the way alibi sees disk reads warns',
     ),
-    optimizer: final(
-      (a) => `project "${a.project}" pre-bundles its dependencies`,
-    ),
-    'module runner': final(
-      (a) => `project "${a.project}" runs without vite's module runner`,
-    ),
+    optimizer: final(() => 'it pre-bundles its dependencies'),
+    'module runner': final(() => "it runs without vite's module runner"),
     resolver: final(
       () => 'this vitest does not show how it resolves an import',
     ),
@@ -398,20 +399,19 @@ export const WORDS: Words = {
         `alibi cannot see every disk read on this node (${a.missed.join('; ')})`,
     ),
     'claimed twice': final(
-      (a) =>
-        `addons "${a.addons[0]}" and "${a.addons[1]}" are both tied to project "${a.project}"`,
+      (a) => `addons "${a.addons[0]}" and "${a.addons[1]}" are both tied to it`,
     ),
     'unseen edges': final(
       (a) =>
-        `addon "${a.addon}" is tied to project "${a.project}" and can't see files included by "${a.other}"`,
+        `addon "${a.addon}" is tied to it and can't see files included by "${a.other}"`,
     ),
     'built first': final(
       () =>
-        "this project's tests are built before vitest runs them, and no addon handles that",
+        'its tests are built before vitest runs them, and no addon handles that',
     ),
     unmarked: final(
       (a) =>
-        `a plugin of project "${a.project}" replaces the code of ${a.module} after alibi has marked it, so alibi can't tell what its tests run`,
+        `a plugin replaces the code of ${a.module} after alibi has marked it, so alibi can't tell what its tests run`,
     ),
   },
   unit: {
@@ -435,6 +435,10 @@ export const WORDS: Words = {
     aside: final(
       (o) =>
         `alibi steps aside for this run (${o.why}): every test runs and nothing is kept.`,
+    ),
+    'project aside': final(
+      (o) =>
+        `alibi steps aside for ${o.project === '' ? 'this project' : `project "${o.project}"`} (${o.why}): its tests all run and nothing of it is kept.`,
     ),
     flaky: final(
       (o) => `"${o.test}" is flaky: it gave another result on the same inputs`,
@@ -476,6 +480,14 @@ export const WORDS: Words = {
         `alibi does not know the reporter event ${o.event}: it is passed on as it comes, also for a file that runs again in full.`,
     ),
     unrecorded: final((o) => `alibi: nothing is kept for ${o.file}: ${o.why}`),
+    coarse: final(
+      (o) =>
+        `alibi sees ${o.cases.join(', ')} only as a call on this node: no result of a test that uses ${o.cases.length === 1 ? 'it' : 'them'} is kept.`,
+    ),
+    'unknown members': final(
+      (o) =>
+        `alibi does not know ${o.members.map((m) => `binding.${m}`).join(', ')} of this node: no result of a test that calls ${o.members.length === 1 ? 'it' : 'them'} is kept.`,
+    ),
     unmarked: final(
       (o) =>
         `alibi: nothing is kept for project "${o.project}": a plugin replaces the code of ${o.module} after alibi has marked it`,
@@ -808,6 +820,8 @@ export function notReusable(
     };
   }
   if (t.unnamed || rec.unnamed) return { kind: 'not reusable: unnamed' };
+  const via = t.unseen?.[0] ?? rec.unseen?.[0];
+  if (via !== undefined) return { kind: 'not reusable: unseen', via };
   const written = t.written?.[0] ?? rec.written?.[0];
   if (written !== undefined)
     return {

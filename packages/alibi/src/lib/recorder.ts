@@ -56,6 +56,8 @@ export type TestWindow = {
   reflects?: 1;
   /** Present only when the test ended without its window being closed after its last attempt. */
   ended?: Ended;
+  /** The calls alibi could not see into while the window was open; present only when there are some. */
+  unseen?: string[];
 };
 /** A collected test; `line` and `column` are 0 when vitest reported no location. */
 export type Collected = {
@@ -98,6 +100,8 @@ export type FileRecording = {
   wrote?: string[];
   /** The root was named and this worker could not see its disk accesses. */
   blind?: 1;
+  /** The calls alibi could not see into that went to the file's own window; present only when there are some. */
+  unseen?: string[];
   /** Code that is no single test's read one of the runner's lists of suites and tests; present only then. */
   reflects?: 1;
   /**
@@ -116,6 +120,7 @@ type Win = {
   access: Map<string, Access>;
   reads: Set<string>;
   reflects: boolean;
+  unseen: Set<string>;
 };
 
 type FileState = {
@@ -172,6 +177,7 @@ const win = (): Win => ({
   access: new Map(),
   reads: new Set(),
   reflects: false,
+  unseen: new Set(),
 });
 
 const fresh = (modulesBefore: number): FileState => ({
@@ -440,6 +446,11 @@ export class Recorder {
     for (const w of at(this.s)) w.reads.add(key);
   }
 
+  /** A call that may touch the disk and whose path alibi cannot learn, where a read would go. */
+  unseen(via: string) {
+    for (const w of at(this.s)) w.unseen.add(via);
+  }
+
   /** A path read outside the workspace, kept unless vitest's own code read it. */
   outside(path: string) {
     const by = firstFrame(this.outside, 32, true);
@@ -524,6 +535,7 @@ export class Recorder {
       ...(w.reads.size > 0 ? { reads: [...w.reads] } : {}),
       ...(w.reflects ? { reflects: 1 as const } : {}),
       ...(ended !== undefined ? { ended } : {}),
+      ...(w.unseen.size > 0 ? { unseen: [...w.unseen].sort() } : {}),
     };
   }
 
@@ -553,6 +565,7 @@ export class Recorder {
     wrote: string[];
     reflects?: 1;
     outside?: string[];
+    unseen?: string[];
   } {
     const s = this.s;
     return {
@@ -570,6 +583,7 @@ export class Recorder {
       wrote: [...s.wrote],
       ...(s.reflects ? { reflects: 1 as const } : {}),
       ...(s.outside.size > 0 ? { outside: [...s.outside].sort() } : {}),
+      ...(s.file.unseen.size > 0 ? { unseen: [...s.file.unseen].sort() } : {}),
     };
   }
 }

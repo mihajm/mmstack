@@ -82,6 +82,7 @@ const TEST_FACTS: [string, string][] = [
   ['fs', 'the files it read'],
   ['access', 'the bindings it read or wrote'],
   ['unnamed', 'a dynamic import alibi cannot name'],
+  ['unseen', 'calls alibi cannot see into'],
   ['reflects', "a read of the runner's list of tests"],
   ['skipped', 'whether it was skipped'],
   ['timedOut', 'whether it timed out'],
@@ -108,6 +109,7 @@ const FILE_FACTS: [string, string][] = [
   ['unnamed', 'a dynamic import alibi cannot name'],
   ['reflects', "a read of the runner's list of tests"],
   ['blind', 'whether its disk reads could be seen'],
+  ['unseen', 'calls alibi cannot see into'],
 ];
 
 /** One value as bytes that do not depend on key order or on the order of a list of plain values. */

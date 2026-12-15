@@ -108,6 +108,10 @@ const SAID: Record<string, string> = {
   'test not reusable: unnamed': test['not reusable: unnamed'].say({
     kind: 'not reusable: unnamed',
   }),
+  'test not reusable: unseen': test['not reusable: unseen'].say({
+    kind: 'not reusable: unseen',
+    via: 'ReadFileJob.run',
+  }),
   'test not reusable: written': test['not reusable: written'].say({
     kind: 'not reusable: written',
     path: 'data.txt',
@@ -220,8 +224,11 @@ const SAID: Record<string, string> = {
     project: 'p',
   }),
   'aside browser': WORDS.aside.browser.say({ kind: 'browser', project: 'p' }),
-  'aside internals': WORDS.aside.internals.say({ kind: 'internals' }),
-  'aside errors': WORDS.aside.errors.say({ kind: 'errors' }),
+  'aside internals': WORDS.aside.internals.say({
+    kind: 'internals',
+    name: 'Vitest._reportFileTask',
+    for: 'report a file it does not run',
+  }),
   'aside lines': WORDS.aside.lines.say({ kind: 'lines' }),
   'aside ids': WORDS.aside.ids.say({ kind: 'ids' }),
   'aside names': WORDS.aside.names.say({ kind: 'names' }),
@@ -286,6 +293,11 @@ const SAID: Record<string, string> = {
     kind: 'aside',
     why: 'coverage is on',
   }),
+  'other project aside': otherWords({
+    kind: 'project aside',
+    project: 'p',
+    why: 'it runs in a vm pool',
+  }),
   'other flaky': WORDS.other.flaky.say({ kind: 'flaky', test: 'a' }),
   'other shadow mismatch': otherWords({ kind: 'shadow mismatch', test: 'a' }),
   'other verified': otherWords({ kind: 'verified', runs: 3 }),
@@ -309,6 +321,14 @@ const SAID: Record<string, string> = {
   'other not held': otherWords({ kind: 'not held' }),
   'other no report': otherWords({ kind: 'no report' }),
   'other unknown event': otherWords({ kind: 'unknown event', event: 'onX' }),
+  'other coarse': otherWords({
+    kind: 'coarse',
+    cases: ['readFile callback', 'promises.readFile'],
+  }),
+  'other unknown members': otherWords({
+    kind: 'unknown members',
+    members: ['mkstemp'],
+  }),
   'other unrecorded': otherWords({
     kind: 'unrecorded',
     file: 'a.spec.ts',
@@ -498,6 +518,8 @@ const EXPECTED: Record<string, string> = {
     'last result cannot be reused: its last run held code alibi could not place (src/wait.ts:4)',
   'test not reusable: unnamed':
     'last result cannot be reused: it ran a dynamic import whose specifier alibi cannot name',
+  'test not reusable: unseen':
+    'last result cannot be reused: it called ReadFileJob.run, which alibi cannot see into on this node',
   'test not reusable: written':
     'last result cannot be reused: it read data.txt, which its own run wrote',
   'test not reusable: threw':
@@ -554,29 +576,28 @@ const EXPECTED: Record<string, string> = {
   'aside changed': '--changed is not supported yet',
   'aside coverage': 'coverage is on',
   'aside watch': 'watch mode is not supported yet',
-  'aside typecheck': 'project "p" typechecks',
-  'aside browser': 'project "p" runs in a browser',
-  'aside internals': 'this vitest cannot report a file it does not run',
-  'aside errors':
-    "this vitest keeps a run's unhandled errors where alibi cannot reach them",
+  'aside typecheck': 'it typechecks',
+  'aside browser': 'it runs in a browser',
+  'aside internals':
+    'this vitest has no Vitest._reportFileTask, which alibi needs to report a file it does not run',
   'aside lines': 'tests are chosen by line',
   'aside ids': 'tests are chosen by id',
   'aside names': 'tests are chosen by full name',
   'aside tags': 'tests are chosen by tag',
-  'aside vm': 'project "p" runs in a vm pool',
+  'aside vm': 'it runs in a vm pool',
   'aside deprecation':
     'node runs with --pending-deprecation or --throw-deprecation, under which the way alibi sees disk reads warns',
-  'aside optimizer': 'project "p" pre-bundles its dependencies',
-  'aside module runner': `project "p" runs without vite's module runner`,
+  'aside optimizer': 'it pre-bundles its dependencies',
+  'aside module runner': `it runs without vite's module runner`,
   'aside resolver': 'this vitest does not show how it resolves an import',
-  'aside claimed twice': 'addons "a" and "b" are both tied to project "p"',
-  'aside unseen edges': `addon "a" is tied to project "p" and can't see files included by "b"`,
+  'aside claimed twice': 'addons "a" and "b" are both tied to it',
+  'aside unseen edges': `addon "a" is tied to it and can't see files included by "b"`,
   'aside built first':
-    "this project's tests are built before vitest runs them, and no addon handles that",
+    'its tests are built before vitest runs them, and no addon handles that',
   'aside blind':
     'alibi cannot see every disk read on this node (fs.readFileSync; fs.statSync)',
   'aside unmarked':
-    'a plugin of project "p" replaces the code of src/a.ts after alibi has marked it, so alibi can\'t tell what its tests run',
+    "a plugin replaces the code of src/a.ts after alibi has marked it, so alibi can't tell what its tests run",
   'unit code': 'relay.ts#x',
   'unit file read': 'data.json',
   'unit twins': 'the order of the tests that share its name',
@@ -590,6 +611,8 @@ const EXPECTED: Record<string, string> = {
   'other line': '"a > b": new',
   'other aside':
     'alibi steps aside for this run (coverage is on): every test runs and nothing is kept.',
+  'other project aside':
+    'alibi steps aside for project "p" (it runs in a vm pool): its tests all run and nothing of it is kept.',
   'other flaky': '"a" is flaky: it gave another result on the same inputs',
   'other shadow mismatch':
     '"a" is flaky: reported from the cache, it gave another result when run again, so the run fails and its file runs as a whole next time',
@@ -607,6 +630,10 @@ const EXPECTED: Record<string, string> = {
   'other no report': 'that run reported no file with the same id',
   'other unknown event':
     'alibi does not know the reporter event onX: it is passed on as it comes, also for a file that runs again in full.',
+  'other coarse':
+    'alibi sees readFile callback, promises.readFile only as a call on this node: no result of a test that uses them is kept.',
+  'other unknown members':
+    'alibi does not know binding.mkstemp of this node: no result of a test that calls it is kept.',
   'other unrecorded': 'alibi: nothing is kept for a.spec.ts: why',
   'other unmarked':
     'alibi: nothing is kept for project "p": a plugin replaces the code of src/a.ts after alibi has marked it',
@@ -1080,8 +1107,13 @@ describe('fileLines and whyLines', () => {
   });
 
   it('words the line of a run that steps aside', () => {
-    expect(asideLine({ kind: 'typecheck', project: 'web' })).toBe(
-      'alibi steps aside for this run (project "web" typechecks): every test runs and nothing is kept.',
+    expect(asideLine({ kind: 'coverage' })).toBe(
+      'alibi steps aside for this run (coverage is on): every test runs and nothing is kept.',
+    );
+    expect(
+      otherWords({ kind: 'project aside', project: '', why: 'it typechecks' }),
+    ).toBe(
+      'alibi steps aside for this project (it typechecks): its tests all run and nothing of it is kept.',
     );
   });
 });

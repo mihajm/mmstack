@@ -81,7 +81,10 @@ export const builderPlatform = (options: BuilderOptions = {}): Platform => ({
     const name = at.project.name;
     const h = handed(name);
     if (h === undefined) return builtAside({ kind: 'direct', project: name });
-    const specs = [...(h.specs ?? specsOf(at.project.config.include))];
+    const specs = [
+      ...(h.specs ??
+        specsOf(at.project.config.include, at.project.config.root)),
+    ];
     const layout = h.layout ?? layoutOf(at.workspace);
     const got = placeOf(at.workspace, specs, {
       project: name,

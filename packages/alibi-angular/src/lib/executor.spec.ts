@@ -332,13 +332,15 @@ function bundles(dir: string, prefix = 'spec-'): string[] {
   const cache = join(dir, '.angular/cache');
   const out: string[] = [];
   for (const version of existsSync(cache) ? readdirSync(cache) : []) {
-    const files = join(cache, version, 'p/unit-test/output-files');
-    if (existsSync(files))
-      out.push(
-        ...readdirSync(files).filter(
-          (f) => f.startsWith(prefix) && f.endsWith('.js'),
-        ),
-      );
+    for (const folder of ['unit-test', 'nx-angular-unit-test']) {
+      const files = join(cache, version, 'p', folder, 'output-files');
+      if (existsSync(files))
+        out.push(
+          ...readdirSync(files).filter(
+            (f) => f.startsWith(prefix) && f.endsWith('.js'),
+          ),
+        );
+    }
   }
   return out.sort();
 }

@@ -303,13 +303,15 @@ function bundles(dir: string): string[] {
   const cache = join(dir, '.angular/cache');
   const out: string[] = [];
   for (const version of existsSync(cache) ? readdirSync(cache) : []) {
-    const files = join(cache, version, 'p/unit-test/output-files');
-    if (existsSync(files))
-      out.push(
-        ...readdirSync(files).filter(
-          (f) => f.startsWith('spec-') && f.endsWith('.js'),
-        ),
-      );
+    for (const folder of ['unit-test', 'nx-angular-unit-test']) {
+      const files = join(cache, version, 'p', folder, 'output-files');
+      if (existsSync(files))
+        out.push(
+          ...readdirSync(files).filter(
+            (f) => f.startsWith('spec-') && f.endsWith('.js'),
+          ),
+        );
+    }
   }
   return out.sort();
 }
@@ -374,7 +376,7 @@ describe(
         const { tool, full } = both(dir, { MY_T: '100' });
         expect(full.code).toBe(1);
         expect(full.tests['slow']).toMatch(
-          /^failed: Error: Test timed out in 100ms/,
+          /^failed: (?:TestTimeout)?Error: Test timed out in 100ms/,
         );
         expect(tool.built).toBe(true);
         expect(tool.code).toBe(full.code);

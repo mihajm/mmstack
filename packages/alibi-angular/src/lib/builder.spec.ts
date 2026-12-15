@@ -92,15 +92,23 @@ describe('being under the builder, the project, the spec list', () => {
     expect(underBuilder([{ name: 'vite:oxc' }, { name: 'alibi' }])).toBe(false);
   });
 
-  it('the spec files are the absolute paths of the builder’s include, sorted, once each', () => {
+  it('the spec files are the builder’s include, absolute, sorted, once each: an absolute path as it is, a relative one when it names a file', () => {
+    const files = new Set(['/w/p/b.spec.ts', '/w/p/[id]/c.spec.ts']);
+    const file = (p: string) => files.has(p);
     expect(
-      specsOf([
-        '/w/p/b.spec.ts',
-        '**/*.spec.ts',
-        '/w/p/a.spec.ts',
-        '/w/p/b.spec.ts',
-      ]),
+      specsOf(
+        ['/w/p/b.spec.ts', '**/*.spec.ts', '/w/p/a.spec.ts', '/w/p/b.spec.ts'],
+        '/w',
+        file,
+      ),
     ).toEqual(['/w/p/a.spec.ts', '/w/p/b.spec.ts']);
+    expect(
+      specsOf(
+        ['p/b.spec.ts', '**/*.spec.ts', 'p/[id]/c.spec.ts', '/w/p/b.spec.ts'],
+        '/w',
+        file,
+      ),
+    ).toEqual(['/w/p/[id]/c.spec.ts', '/w/p/b.spec.ts']);
   });
 
   it('the project is the nearest project.json above every spec file, else the nearest package.json', () => {

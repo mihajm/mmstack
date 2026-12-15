@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { readJsonc } from '@mmstack/alibi/addon';
 
 /** The plugin the Angular unit-test builder serves its in-memory build through: a project that has it runs under the builder. */
@@ -46,9 +54,30 @@ export function underBuilder(plugins: readonly { name?: unknown }[]): boolean {
   return plugins.some((p) => p?.name === IN_MEMORY);
 }
 
-/** The spec files of a builder run: the absolute paths the builder hands vitest as `include`, sorted. */
-export function specsOf(include: readonly string[]): string[] {
-  return [...new Set(include.filter((p) => isAbsolute(p)).map(posix))].sort();
+const isFile = (path: string) => {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The spec files of a builder run: the files the builder hands vitest as `include`, as absolute paths, sorted.
+ * Up to 22.2 it handed absolute paths; from 22.3 it hands them relative to `root`, the workspace root it gives
+ * vitest. A relative entry that names no file is a pattern of the project's own config and is left out.
+ */
+export function specsOf(
+  include: readonly string[],
+  root: string,
+  file: (path: string) => boolean = isFile,
+): string[] {
+  const paths = include.flatMap((p) => {
+    if (isAbsolute(p)) return [p];
+    const at = resolve(root, p);
+    return file(at) ? [at] : [];
+  });
+  return [...new Set(paths.map(posix))].sort();
 }
 
 /** The deepest folder that holds every one of the paths. */

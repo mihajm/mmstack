@@ -16,7 +16,14 @@ import { knownGlobals } from './forms';
 import { parse } from './parse';
 import { record, type SpecRecord } from './record';
 import { DECISION_FORMAT, decisionPath, type SpecDecision } from './decision';
-import { FORMAT, Store, serialize, storeDir, type Entry } from './store';
+import {
+  FORMAT,
+  Store,
+  fresh as askedFresh,
+  serialize,
+  storeDir,
+  type Entry,
+} from './store';
 import { summarize, type FileSummary } from './summary';
 import { SOURCE_FACTS, tree, type Project } from './tree';
 
@@ -716,4 +723,14 @@ describe('the store beside other processes (node child processes, 60 s limit eac
       readdirSync(join(s.dir, 'records')).filter((f) => !f.endsWith('.json')),
     ).toEqual([]);
   }, 70_000);
+});
+
+describe('ALIBI_FRESH', () => {
+  it('is asked by ALIBI_FRESH set to anything but empty, 0 or false', () => {
+    expect(askedFresh({})).toBe(false);
+    for (const v of ['', '0', 'false'])
+      expect(askedFresh({ ALIBI_FRESH: v })).toBe(false);
+    for (const v of ['1', 'true', 'yes'])
+      expect(askedFresh({ ALIBI_FRESH: v })).toBe(true);
+  });
 });

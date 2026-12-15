@@ -775,7 +775,7 @@ async function decideFor(
   Object.assign(pt.tree.p, { env: env.key });
   const now = L.core.disk(ctx.workspace, store.stats());
   const globs = L.core.globsOf(h.settings, workspace, root);
-  const off = store.off();
+  const off = store.off() || L.core.fresh();
   const envs = store.envs(project);
   const decided: Previewed[] = specs.map((moduleId) => {
     const got = L.core.planFile({

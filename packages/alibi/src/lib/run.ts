@@ -103,7 +103,13 @@ import {
   staleness,
   type Reported,
 } from './shadow';
-import { FORMAT as STORE_FORMAT, Store, storeDir, type Entry } from './store';
+import {
+  FORMAT as STORE_FORMAT,
+  Store,
+  fresh as askedFresh,
+  storeDir,
+  type Entry,
+} from './store';
 import { settingsRoot } from './workspace';
 import type {
   Addon,
@@ -1953,6 +1959,7 @@ export class Session {
   private shared: Context | undefined;
   /** The last run saw sharing where the configuration says there is none: nothing is reused this time. */
   private readonly off: boolean;
+  private readonly fresh: boolean;
   private parts: Record<string, number> = {};
   private disks: Disk[] = [];
   private stats: StatCache | undefined;
@@ -1971,7 +1978,8 @@ export class Session {
     const c = vitest.config;
     this.store = new Store(storeDir(c.root), scope);
     this.decides = mode === 'decide' && owner === undefined;
-    this.off = this.decides && this.store.off();
+    this.fresh = this.decides && askedFresh();
+    this.off = this.fresh || (this.decides && this.store.off());
     this.totals = new Totals(vitest);
     const reporter = this.reporter();
     const line = cachedSummary();
@@ -2014,7 +2022,8 @@ export class Session {
                 : undefined;
     if (why !== undefined) this.stepAside(why);
     else c.sequence.sequencer = deciding(this, c.sequence.sequencer);
-    if (why === undefined && this.off) vitest.logger.log(WORDS.cacheOff);
+    if (why === undefined && this.off && !this.fresh)
+      vitest.logger.log(WORDS.cacheOff);
     c.reporters.push(reporter, summary);
   }
 
@@ -2536,8 +2545,8 @@ export class Session {
 
   /**
    * Runs the named functions of a phase, in order; one skipped while its key is the one of its last success, unless
-   * it always runs. `keep`: keys are read and written (not while the tool steps aside: nothing is kept then). One
-   * that throws or rejects fails the run.
+   * it always runs or the run is fresh. `keep`: keys are read and written (not while the tool steps aside: nothing
+   * is kept then). One that throws or rejects fails the run.
    */
   private async steps(phase: Phase, keep: boolean) {
     for (const step of this.stepsOf(phase)) {
@@ -2547,7 +2556,7 @@ export class Session {
         ...step.states.map((s) => s.name).sort(),
       ].join('\n');
       const key = keep && !step.always ? this.stepKey(step) : undefined;
-      if (key !== undefined && this.store.step(id) === key) {
+      if (key !== undefined && !this.fresh && this.store.step(id) === key) {
         this.vitest.logger.log(WORDS.stepSkipped(phase, step.name));
         continue;
       }

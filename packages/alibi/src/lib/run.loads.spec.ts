@@ -802,6 +802,23 @@ describe(
       expect(store.off()).toBe(false);
       await still(dir);
     });
+
+    it('ALIBI_FRESH runs every test once and keeps what they give; the run after reuses again', async () => {
+      const dir = workspace(PAIR());
+      await both(dir);
+      await still(dir);
+      const was = process.env['ALIBI_FRESH'];
+      process.env['ALIBI_FRESH'] = '1';
+      try {
+        const full = await both(dir);
+        expect(full.loaded).toEqual(['a', 'b']);
+        expect(alibiLines(full)).toEqual([]);
+      } finally {
+        if (was === undefined) delete process.env['ALIBI_FRESH'];
+        else process.env['ALIBI_FRESH'] = was;
+      }
+      await still(dir);
+    });
   },
 );
 

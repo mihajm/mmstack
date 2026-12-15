@@ -50,6 +50,12 @@ export type Entry = {
 /** A project's environment key now, and the one before it, each with its parts. */
 export type Envs = { current: EnvKey; previous?: EnvKey };
 
+/** `ALIBI_FRESH` is set: this run runs every test and keeps what they give, as after `alibi clear`, store kept. */
+export const fresh = (env: NodeJS.ProcessEnv = process.env) => {
+  const v = env['ALIBI_FRESH'];
+  return v !== undefined && v !== '' && v !== '0' && v !== 'false';
+};
+
 /** Where a workspace keeps its store, from the root it was found at. */
 export const storeDir = (root: string) =>
   join(root, 'node_modules', '.cache', 'alibi');

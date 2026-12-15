@@ -67,7 +67,7 @@ export {
   type Hasher,
 } from './envkey';
 export { VERSION } from './plugin';
-export { FORMAT, Store, serialize, storeDir, type Entry } from './store';
+export { FORMAT, Store, fresh, serialize, storeDir, type Entry } from './store';
 export { cachedSummary, dropLogs, injectTree, rebuildTree } from './report';
 export { reason, whyText } from './why.text';
 export type { Io } from './why';

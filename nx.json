@@ -35,6 +35,7 @@
         "^production",
         "{workspaceRoot}/alibi.runner.mts",
         "{workspaceRoot}/alibi.config.*",
+        { "env": "ALIBI_FRESH" },
         { "dependentTasksOutputFiles": "**/*", "transitive": false }
       ],
       "options": {

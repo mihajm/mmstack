@@ -1286,7 +1286,7 @@ describe('K4′ — positional three-way when safe (positionalRef as the array p
     );
   });
 
-  it(`[PROVEN→impl] (c′) shape-only scenarios — every writer's array is a PERMUTATION of the base or has a different length (reorders, inserts, removes, duplications; a remove + insert that keeps the length is a replacement and excluded): the soup predicate is FALSE in every run; PREMISE-2 folds to the winner whole (${NUM_RUNS} runs)`, () => {
+  it(`[PROVEN→impl] (c′) shape-only scenarios — every writer's array is a PERMUTATION of the base or has a different length (reorders, inserts, removes, duplications; a remove + insert that keeps the length is a replacement and excluded): the soup predicate is FALSE in every run and the converged array is the total-order winner's, whole; PREMISE-2 folds to the winner whole (${NUM_RUNS} runs)`, () => {
     const p2 = run(premise2, 'unit', positionalPolicy());
     const out2 = expectConverged(p2);
     expect(
@@ -1315,6 +1315,8 @@ describe('K4′ — positional three-way when safe (positionalRef as the array p
         const out = expectConverged(r);
         expect(isSoup(r, out, sc.base), 'soup').toBe(false);
         expect(isWritersArray(r, out, sc.base)).toBe(true);
+        if (r.ordered.length)
+          expect(structEq(out, r.arrays[r.ordered[0]])).toBe(true);
       }),
       { numRuns: NUM_RUNS },
     );

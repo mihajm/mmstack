@@ -11,7 +11,7 @@ Built on the store op-log from [`@mmstack/primitives`](https://www.npmjs.com/pac
 ## Highlights
 
 - **Main renders, worker computes.** The worker owns stores and derivations and runs off the main thread. The main thread holds a live replica of each owned store (a real, writable signal store), so heavy work makes the UI pending, not frozen.
-- **Deltas, not snapshots.** State mirrors as op batches (one `set`/`delete` per changed path), diffed by reference identity. The initial hydration is the only snapshot; everything after is a minimal delta.
+- **Deltas, not snapshots.** State mirrors as op batches (one `set`/`delete` per changed path). Records are diffed by reference identity; an array is compared by value and travels as one op when it changed. The initial hydration is the only snapshot; everything after is a minimal delta.
 - **One owner, provable convergence.** Each store subtree has exactly one owner (the worker). Writes apply optimistically on the main thread and route to that owner, which folds them in and echoes them back. The main thread and the worker run the same convergent sync the mesh uses, so interleaved writes from several components land on identical state, and an authoritative owner correction wins wherever it meets a concurrent write.
 - **Optimistic by default, composable.** A write is visible immediately and its promise resolves once the owner confirms; fork the store if you want honest hide-until-confirmed. And because an owned store is a writable op-log endpoint, `persist` and `@mmstack/mesh`'s `meshSync` attach to it directly: a persisted, meshed, worker-owned graph with no bridge.
 - **The resource surface you already know.** `workerResource` runs a function off-main and exposes `value` / `status` / `error` / `isLoading`, so it drops into `latest()` / `use()` and Suspense boundaries with no adapter.
@@ -379,6 +379,6 @@ So reach for a worker when the data lives there and the main thread reads a repl
 ## Notes and limits
 
 - Store values that cross the wire must be structured-clonable. Class instances, functions, and `opaque()` values do not serialize.
-- Same-length array reorders diff by value, not identity. Length changes travel as a whole-array op.
+- An array is one unit by default. A rebuilt array with equal contents sends nothing; an edit, a reorder or a length change sends the whole array as one `set`, so the merge of two concurrent writes sees both arrays whole. Pass `emit: { arrays: 'index' }` (to `createWorkerHost` for owner writes, to `workerStore` for replica writes) to send a same-length change per index instead. A length change still travels whole, and per-index ops skip that array merge.
 - A single owner per subtree, always. If a subtree needs to move threads, that is a new owner and a re-hydrate, not a protocol feature.
 - Store values must be structured-clonable; a dev-mode guard names the offending store if not.

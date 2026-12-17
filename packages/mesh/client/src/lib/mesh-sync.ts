@@ -316,11 +316,8 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
   readonly health: Signal<SyncHealth>;
   /**
    * Everything written through this handle is saved as the room's: nothing is pending or still
-   * being saved and no conflict is held. The signal follows the sync engine, which takes a store
-   * write up a moment later, at its next tick: read in the same turn as a write, it still gives
-   * the earlier answer. `whenAcked()` counts a write made in this turn, and from that call this
-   * signal counts it too. To ask whether everything is saved, including what was just written,
-   * call `whenAcked()`. `false` until the outbox has
+   * being saved and no conflict is held. It counts a store write from the moment the write is made:
+   * read in the same turn as the write, it already reads `false`. `false` until the outbox has
    * loaded (what is pending is not known before), while a write waits for the room or for storage,
    * while a conflict is held (until it is discarded or written again), and for good once a write
    * can no longer land: a write after an eject, or a write the emit-side policy
@@ -543,6 +540,29 @@ type Ending = {
   readonly storage: string | null;
 };
 
+type Shell = {
+  readonly status: MeshStatus;
+  /** The ending's reason, once the handle has ended. */
+  readonly reason: string | undefined;
+  readonly ended: Ending | null;
+  readonly closedClean: boolean | undefined;
+  readonly phase: 'ready' | 'lock' | 'load' | 'open' | 'run';
+  readonly stored: JournalState | null;
+  /** Why a write through this handle can no longer land, when one cannot. */
+  readonly lost: string | undefined;
+  /** A clear after the ending resolved: the outbox was wiped through this handle. */
+  readonly wiped: boolean;
+  readonly unreadable: boolean;
+  readonly lastSyncedAt: number | undefined;
+  readonly droppedOffline: number;
+  readonly droppedInvalid: number;
+  /** The session's own answer to `acked`; null before there is a session. */
+  readonly answer: boolean | null;
+  readonly storing: number;
+  /** What the session shows; kept as it was at close. */
+  readonly view: SessionView | undefined;
+};
+
 // a clear after an ending: its own lock, its own fresh journal, the calls joined to it
 type Attempt = {
   readonly owed: Owed[];
@@ -553,6 +573,17 @@ type Attempt = {
 
 const sameTip = (a: JournalTip | null, b: JournalTip): boolean =>
   !!a && a.rank === b.rank && a.instance === b.instance;
+
+type ShellProbe = {
+  /** Set at every change of the handle. */
+  readonly changed: Signal<unknown>;
+  /** The reason of the handle's ending, once it has one. */
+  reason(): string | undefined;
+};
+const probes = new WeakMap<object, ShellProbe>();
+/** For specs only (not exported by the package): what a handle shows of its changes. */
+export const shellProbe = (ref: MeshSyncRef<any>): ShellProbe | undefined =>
+  probes.get(ref);
 
 /**
  * Replicates a signal store across clients through a relay room: local writes emit stamped
@@ -566,7 +597,6 @@ export function meshSync<T extends object>(
   opt: MeshSyncOptions,
 ): MeshSyncRef<T> {
   const injector = opt.injector ?? inject(Injector);
-  const status = signal<MeshStatus>('connecting');
   const origin = signal<string | null>(null);
   const members = signal<readonly string[]>([]);
   let membership: readonly string[] | undefined;
@@ -595,28 +625,44 @@ export function meshSync<T extends object>(
     }
     for (const cb of [...signalingListeners]) guarded(() => cb(msg));
   };
-  const lastReason = signal<string | undefined>(undefined);
-  const lastSyncedAt = signal<number | undefined>(undefined);
-  const droppedOffline = signal(0);
-  const droppedInvalid = signal(0);
-  // every change of what `acked` and `health` derive from; they read the facts themselves
-  const changes = signal(0);
-  const changed = (): void => changes.update((n) => n + 1);
-  // what the session shows, read at each of its changes; undefined until it exists
-  const view = signal<SessionView | undefined>(undefined);
+  // everything the handle shows of itself derives from this one state
+  const state = signal<Shell>({
+    status: 'connecting',
+    reason: undefined,
+    ended: null,
+    closedClean: undefined,
+    phase: 'ready',
+    stored: null,
+    lost: undefined,
+    wiped: false,
+    unreadable: false,
+    lastSyncedAt: undefined,
+    droppedOffline: 0,
+    droppedInvalid: 0,
+    answer: null,
+    storing: 0,
+    view: undefined,
+  });
+  const now = (): Shell => untracked(state);
+  const put = (patch: Partial<Shell>): void =>
+    state.set({ ...now(), ...patch });
+  // a change the session or its journal may have answered: their answers enter the state with it
+  const changed = (patch: Partial<Shell> = {}): void =>
+    put({
+      ...patch,
+      answer: session ? session.acked() : null,
+      storing: handle?.storing() ?? 0,
+    });
   const hold = bootHold(() => untracked(source), opt.emit);
   const peerMap = signal<ReadonlyMap<string, MeshPeer>>(new Map());
   const compaction = signal<CompactionState | undefined>(undefined);
   const peers = computed(() => [...peerMap().values()]);
+  const status = computed(() => state().status);
+  const view = computed(() => state().view);
   // a clear after the ending wipes the outbox past the session, so the view still lists them
-  const conflicts = computed(() => {
-    changes();
-    return wiped ? [] : (view()?.conflicts ?? []);
-  });
-  const unstored = computed(() => {
-    changes();
-    return wiped ? [] : (view()?.unstored ?? []);
-  });
+  const shown = computed(() => (state().wiped ? undefined : view()));
+  const conflicts = computed(() => shown()?.conflicts ?? []);
+  const unstored = computed(() => shown()?.unstored ?? []);
   const generation = computed(() => view()?.generation);
   const policyVersion = opt.policyVersion ?? 0;
   const lockName = opt.outbox
@@ -632,22 +678,13 @@ export function meshSync<T extends object>(
   let destroyed = false;
   // the view keeps what it showed at close
   let frozen = false;
-  let phase: 'ready' | 'lock' | 'load' | 'open' | 'run' = 'ready';
   let booting = false;
   let memory = false;
-  let unreadableOutbox = false;
-  let stored: JournalState | null = null;
-  let ended: Ending | null = null;
   let appClosed = false;
   // ended while its load's reads were out: the waiters are answered from what the reads find
   let loadOut = false;
   let heldWrites = false;
-  let closedClean: boolean | undefined;
-  // why a write through this handle can no longer land, when one cannot
-  let lost: string | undefined;
   let clearing = false;
-  // a clear after the ending resolved: the outbox was wiped through this handle
-  let wiped = false;
   let pendingPresence: { data: unknown } | undefined;
   // the boot's ask of the page's lock broker: ending it lets go of the lock, or stops waiting
   let lockAsk: (() => void) | null = null;
@@ -658,46 +695,43 @@ export function meshSync<T extends object>(
   // every journal this handle opened: the one it ran over, and each fresh one of a clear after it
   const ownInstances = new Set<string>();
 
-  const ackedNow = (): boolean => {
-    if (lost !== undefined || wiped) return false;
-    if (session) return session.acked();
-    if (ended) return closedClean === true;
-    return (
-      phase === 'open' &&
-      stored !== null &&
-      holdsNothingOutstanding(stored) &&
-      !hold.written()
-    );
-  };
   const acked = computed(() => {
-    changes();
+    const s = state();
+    if (s.lost !== undefined || s.wiped) return false;
+    // a store write the engine has not taken up yet is outstanding from the moment it is made
+    if (s.answer !== null)
+      return s.answer && (s.ended !== null || !sync.behind());
+    if (s.ended) return s.closedClean === true;
+    if (s.phase !== 'open') return false;
     // before the session, a write into the hold changes the answer
-    if (!session && !ended && phase === 'open') source();
-    return ackedNow();
+    source();
+    return (
+      s.stored !== null && holdsNothingOutstanding(s.stored) && !hold.written()
+    );
   });
 
   const health = computed<SyncHealth>(() => {
-    changes();
-    const at = lastSyncedAt();
-    const dropped = droppedOffline();
-    const invalid = droppedInvalid();
+    const s = state();
+    const at = s.lastSyncedAt;
+    const dropped = s.droppedOffline;
+    const invalid = s.droppedInvalid;
     const extra = {
-      storing: handle?.storing() ?? 0,
+      storing: s.storing,
       ...(dropped > 0 ? { droppedOfflineWrites: dropped } : undefined),
-      ...(unreadableOutbox ? { outboxUnreadable: true as const } : undefined),
+      ...(s.unreadable ? { outboxUnreadable: true as const } : undefined),
       ...(invalid > 0 ? { droppedInvalidEnvelopes: invalid } : undefined),
     };
-    const reason = lastReason();
-    if (ended?.storage)
+    const reason = s.reason;
+    if (s.ended?.storage)
       return {
         status: 'storage',
-        reason: ended.storage,
+        reason: s.ended.storage,
         lastSyncedAt: at,
         ...extra,
       };
     if (reason && OUTDATED_REASONS.has(reason))
       return { status: 'outdated', reason, lastSyncedAt: at, ...extra };
-    switch (status()) {
+    switch (s.status) {
       case 'live':
         return { status: 'live', lastSyncedAt: at, ...extra };
       case 'waiting':
@@ -711,15 +745,13 @@ export function meshSync<T extends object>(
 
   const refresh = (): void => {
     if (frozen || !session) return;
-    view.set(sessionView(session, untracked(view)));
-    changed();
+    changed({ view: sessionView(session, now().view) });
   };
 
   // nothing about the status is told once the handle has ended, or while it clears
   const setStatus = (s: MeshStatus): void => {
-    if (ended || clearing) return;
-    status.set(s);
-    changed();
+    if (now().ended || clearing) return;
+    changed({ status: s });
   };
 
   const releaseLock = (): void => {
@@ -728,15 +760,17 @@ export function meshSync<T extends object>(
     endAsk?.();
   };
 
-  const waitReason = (): string =>
-    wiped
+  const waitReason = (): string => {
+    const { wiped, ended } = now();
+    return wiped
       ? 'cleared'
       : !ended || (ended.status === 'closed' && ended.reason === undefined)
         ? 'closed'
         : (ended.reason ?? 'closed');
+  };
 
   const answerWaiters = (): void => {
-    const clean = closedClean === true && !wiped;
+    const clean = now().closedClean === true && !now().wiped;
     for (const w of waiters.splice(0))
       if (clean) w.resolve();
       else w.reject(new Error(waitReason()));
@@ -750,20 +784,23 @@ export function meshSync<T extends object>(
     reason: string | undefined,
     storage: string | null,
   ): void => {
-    if (ended) return;
-    ended = { status: s, reason, storage };
+    if (now().ended) return;
+    put({ ended: { status: s, reason, storage } });
     const pre = !session;
     if (pre) {
       heldWrites = hold.written();
       hold.drop();
       loadOut = !!boot?.reading();
+      const { phase, stored } = now();
       if (!loadOut)
-        closedClean =
-          s === 'closed' &&
-          reason === undefined &&
-          !heldWrites &&
-          (phase !== 'open' ||
-            (stored !== null && holdsNothingOutstanding(stored)));
+        put({
+          closedClean:
+            s === 'closed' &&
+            reason === undefined &&
+            !heldWrites &&
+            (phase !== 'open' ||
+              (stored !== null && holdsNothingOutstanding(stored))),
+        });
     }
     boot?.end();
     releaseLock();
@@ -774,9 +811,7 @@ export function meshSync<T extends object>(
     for (const c of liveClears.splice(0))
       if (cleared) c.resolve();
       else c.reject(new Error(reason ?? 'closed'));
-    status.set(s);
-    lastReason.set(reason);
-    changed();
+    changed({ status: s, reason });
     if (s === 'ejected' || cleared) guarded(() => opt.onEject?.(reason ?? s));
   };
 
@@ -784,13 +819,15 @@ export function meshSync<T extends object>(
   const answerFromLoad = (read: JournalState | null): void => {
     if (!loadOut) return;
     loadOut = false;
-    closedClean =
-      ended?.status === 'closed' &&
-      ended.reason === undefined &&
-      !heldWrites &&
-      read !== null &&
-      holdsNothingOutstanding(read);
-    changed();
+    const { ended } = now();
+    changed({
+      closedClean:
+        ended?.status === 'closed' &&
+        ended.reason === undefined &&
+        !heldWrites &&
+        read !== null &&
+        holdsNothingOutstanding(read),
+    });
     answerWaiters();
   };
 
@@ -838,7 +875,7 @@ export function meshSync<T extends object>(
       emit: opt.emit,
       emissionFloor: (path) => floorAt(journal.state(), path),
       onReject: (_env, reason) => {
-        droppedInvalid.update((n) => n + 1);
+        put({ droppedInvalid: now().droppedInvalid + 1 });
         if (isDevMode()) {
           console.warn(
             `[@mmstack/mesh] dropped malformed envelope from a peer (${reason})`,
@@ -849,7 +886,7 @@ export function meshSync<T extends object>(
     started = true;
     const dropped = judgeIncompatible(journal, sendable);
     if (dropped > 0) {
-      droppedOffline.set(dropped);
+      put({ droppedOffline: dropped });
       if (isDevMode()) {
         console.warn(
           `[@mmstack/mesh] ${dropped} saved offline write(s) cannot be sent by this build: recorded under a different writer, from an older protocol or policy version, malformed, or rejected by the room policy. They are listed in unstored as 'incompatible' (citations are never fabricated)`,
@@ -913,7 +950,7 @@ export function meshSync<T extends object>(
         },
         onDisconnect: (code, reason) =>
           guarded(() => opt.onDisconnect?.(code, reason)),
-        onSynced: () => lastSyncedAt.set(Date.now()),
+        onSynced: () => put({ lastSyncedAt: Date.now() }),
         onPeers: (map) => peerMap.set(map),
         onCompaction: (state) => compaction.set(state),
         onChange: refresh,
@@ -930,8 +967,7 @@ export function meshSync<T extends object>(
         },
         onCallbackError: reportThrown,
         onLocalReject: (violation) => {
-          lost ??= violation.reason;
-          changed();
+          changed({ lost: now().lost ?? violation.reason });
           if (isDevMode()) {
             console.warn(
               '[@mmstack/mesh] local write violates the room policy — not sent',
@@ -941,14 +977,14 @@ export function meshSync<T extends object>(
         },
       },
     });
-    phase = 'run';
+    put({ phase: 'run' });
     // a write changes `acked`, also one made after the session ended
-    sync.subscribe(changed);
+    sync.subscribe(() => changed());
     refresh();
     mintHeld(sync, observed, heldSegments, session.recordTogether);
     const s = session;
     for (const w of waiters.splice(0)) s.whenAcked().then(w.resolve, w.reject);
-    if (ended) return;
+    if (now().ended) return;
     if (queuedClears.length) {
       beginClear(queuedClears.splice(0));
       return;
@@ -995,10 +1031,7 @@ export function meshSync<T extends object>(
     const release = a.release;
     a.release = null;
     release?.();
-    if (ok) {
-      wiped = true;
-      changed();
-    }
+    if (ok) changed({ wiped: true });
     for (const o of a.owed.splice(0))
       if (ok) o.resolve();
       else o.reject(new Error(reason ?? 'closed'));
@@ -1089,9 +1122,9 @@ export function meshSync<T extends object>(
   // the boot; after every await the boot asks whether the handle has ended, and does nothing more if
   // it has.
   const runBoot = async (durable: boolean): Promise<void> => {
-    if (ended || booting) return;
+    if (now().ended || booting) return;
     booting = true;
-    phase = 'load';
+    put({ phase: 'load' });
     const outbox =
       durable && opt.outbox
         ? { store: opt.outbox.store, key: opt.outbox.key }
@@ -1104,8 +1137,7 @@ export function meshSync<T extends object>(
           // a memory journal takes no place in the outbox: the lock goes to the next tab now
           memory = true;
           releaseLock();
-          unreadableOutbox = true;
-          changed();
+          changed({ unreadable: true });
         },
       },
       opt.originPrefix,
@@ -1115,33 +1147,31 @@ export function meshSync<T extends object>(
     try {
       read = await b.loaded;
     } catch {
-      if (ended) return answerFromLoad(null);
+      if (now().ended) return answerFromLoad(null);
       return end('ejected', 'storage', 'storage');
     }
-    if (ended) return answerFromLoad(read.stored);
+    if (now().ended) return answerFromLoad(read.stored);
     memory = read.memory;
-    stored = read.stored;
-    phase = 'open';
-    changed();
-    if (ackedNow()) for (const w of waiters.splice(0)) w.resolve();
+    changed({ stored: read.stored, phase: 'open' });
+    if (untracked(acked)) for (const w of waiters.splice(0)) w.resolve();
     const j = b.open();
     handle = j.journal;
-    j.journal.onChange(changed);
+    j.journal.onChange(() => changed());
     changed();
     try {
       await j.born;
     } catch (e: unknown) {
-      if (ended) return;
+      if (now().ended) return;
       const why = shellReason(e);
       return end('ejected', why, why);
     }
-    if (ended) return;
+    if (now().ended) return;
     initCore(j);
   };
 
   const beginConnect = (): void => {
-    if (ended) return;
-    phase = 'lock';
+    if (now().ended) return;
+    put({ phase: 'lock' });
     // the lock and the outbox's read hold the boot
     hold.start();
     if (!opt.outbox) return void runBoot(false);
@@ -1168,25 +1198,25 @@ export function meshSync<T extends object>(
     const endAsk = askLock(locks, lockName as string, {
       waits: mode === 'queue',
       granted: () => {
-        if (ended) return;
+        if (now().ended) return;
         if (waited) setStatus('connecting');
         void runBoot(true);
       },
       // another tab (or another handle of this page) owns the outbox
       refused: () => {
-        if (ended || booting) return;
+        if (now().ended || booting) return;
         if (mode === 'ephemeral') return void runBoot(false);
         waited = true;
         setStatus('waiting');
       },
       // a broken lock manager: boot without a lock
       broken: () => {
-        if (ended || booting) return;
+        if (now().ended || booting) return;
         if (waited) setStatus('connecting');
         void runBoot(true);
       },
     });
-    if (ended) endAsk();
+    if (now().ended) endAsk();
     else lockAsk = endAsk;
   };
 
@@ -1203,6 +1233,7 @@ export function meshSync<T extends object>(
 
   const whenAcked = (): Promise<void> => {
     if (started && !destroyed) sync.flush(); // a write made this tick counts as outstanding
+    const { lost, wiped, ended, closedClean } = now();
     if (lost !== undefined) return Promise.reject(new Error(lost));
     if (wiped) return Promise.reject(new Error('cleared'));
     if (session) return session.whenAcked();
@@ -1210,7 +1241,7 @@ export function meshSync<T extends object>(
       return closedClean
         ? Promise.resolve()
         : Promise.reject(new Error(waitReason()));
-    if (!ended && ackedNow()) return Promise.resolve();
+    if (!ended && untracked(acked)) return Promise.resolve();
     // what is pending is not known before the load
     const w = owed();
     waiters.push(w.owed);
@@ -1219,7 +1250,7 @@ export function meshSync<T extends object>(
 
   const clearOutbox = (): Promise<void> => {
     const o = owed();
-    if (ended) {
+    if (now().ended) {
       if (appClosed || memory || !boot?.instance())
         o.owed.reject(new Error('closed'));
       else if (attempt && !attempt.done) attempt.owed.push(o.owed);
@@ -1229,8 +1260,8 @@ export function meshSync<T extends object>(
     return o.promise;
   };
 
-  return {
-    status: status.asReadonly(),
+  const ref: MeshSyncRef<T> = {
+    status,
     origin: origin.asReadonly(),
     members: members.asReadonly(),
     signaling: {
@@ -1301,4 +1332,6 @@ export function meshSync<T extends object>(
         if (!appClosed) teardown();
       }),
   };
+  probes.set(ref, { changed: state, reason: () => now().reason });
+  return ref;
 }

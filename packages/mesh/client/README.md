@@ -585,14 +585,12 @@ own and close the handle when it fires.
 and a live socket with an unacknowledged tail answers no. Two members do:
 
 ```ts
-mesh.acked(); // signal: nothing the engine has taken up is pending, unsaved, or held as a conflict
+mesh.acked(); // signal: nothing written is pending, unsaved, or held as a conflict
 await mesh.whenAcked(); // resolves once nothing written is outstanding, a write made this turn included
 ```
 
-`acked` follows the sync engine, which takes a store write up a moment later, at its next tick.
-Read in the same turn as a write, it still gives the earlier answer. `whenAcked()` counts a write
-made in this turn, and from that call `acked()` counts it too. To ask whether everything is saved,
-including what you just wrote, call `whenAcked()`.
+`acked` counts a store write from the moment it is made: read in the same turn as the write, it
+already reads `false`. `whenAcked()` counts that write too.
 
 `whenAcked()` resolves immediately when nothing is outstanding and rejects with the terminal reason
 if the session is ejected or closed while writes remain — those never reached the room, so every

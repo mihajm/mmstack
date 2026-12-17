@@ -1,9 +1,11 @@
 import {
+  computed,
   effect,
   inject,
   Injector,
   isDevMode,
   signal,
+  type Signal,
   untracked,
   type WritableSignal,
 } from '@angular/core';
@@ -1906,6 +1908,12 @@ export type OpSync<T = unknown> = {
   /** Synchronously emit any pending local delta now. */
   flush(): void;
   /**
+   * `true` while a local write has not reached `subscribe` yet: the source holds a write the
+   * engine has not taken up, or an envelope minted during a `receive` waits for the next tick.
+   * `flush()` settles both. Not kept after `destroy()`.
+   */
+  readonly behind: Signal<boolean>;
+  /**
    * Emit raw ops as ONE envelope, stamped like any local write: cites and epochs from the current
    * registers (`bump`: as an authority override), expansion clears included. For re-writing a
    * recorded intent as a new write. The store then shows what the registers hold after the write,
@@ -2123,7 +2131,7 @@ export function opSync<T extends object>(
 
   const canDefer = !opt.driver;
   // deferred local envelopes, each beside the root it was minted with (never on the envelope)
-  const outbox: { env: OpEnvelope; ctx: EmitContext }[] = [];
+  const outbox = signal<readonly { env: OpEnvelope; ctx: EmitContext }[]>([]);
   let receiving = false;
   let bumping = false;
   // set while a synced fork's commit is emitting: freezes emission cites to what the fork observed
@@ -2131,18 +2139,16 @@ export function opSync<T extends object>(
   // the ingest seq at scope entry: own writes registered after it are observed by later emissions
   let scopeEntry: number | undefined;
 
-  // a signal the drain reaction tracks; bumping it schedules an outbox drain for the next tick
-  const drainTick = signal(0);
-  const scheduleDrain = (): void => drainTick.update((v) => v + 1);
-
   const notify = (env: OpEnvelope, ctx: EmitContext): void => {
     for (const cb of [...subscribers]) cb(env, ctx);
   };
   const drainOutbox = (): void => {
-    // in place (never a spliced copy): a nested flush() or a mid-drain local write keeps FIFO order
-    while (outbox.length) {
-      const next = outbox.shift();
-      if (next) notify(next.env, next.ctx);
+    // one at a time off the live queue: a nested flush() or a mid-drain local write keeps FIFO order
+    for (;;) {
+      const [next, ...rest] = untracked(outbox);
+      if (!next) return;
+      outbox.set(rest);
+      notify(next.env, next.ctx);
     }
   };
 
@@ -2201,9 +2207,8 @@ export function opSync<T extends object>(
     recentLocal.push(env);
     if (recentLocal.length > RECENT_LOCAL_CAP) recentLocal.shift();
     // mid-receive, or a drain still owed → queue (frozen stamp verbatim) instead of emitting now
-    if (canDefer && (receiving || outbox.length)) {
-      outbox.push({ env, ctx });
-      scheduleDrain();
+    if (canDefer && (receiving || untracked(outbox).length)) {
+      outbox.update((q) => [...q, { env, ctx }]);
       return;
     }
     notify(env, ctx);
@@ -2246,11 +2251,11 @@ export function opSync<T extends object>(
     emitLocal(batch.ops, ctx?.root ?? untracked(source), ctx?.from),
   );
 
-  // fires on the tick after `scheduleDrain`: emits frozen local envelopes outside any receive frame
+  // fires on the tick after an envelope was queued: emits frozen local envelopes outside any receive frame
   const drainRun = (): void => {
-    drainTick();
-    untracked(drainOutbox);
+    if (outbox().length) untracked(drainOutbox);
   };
+  const behind = computed(() => log.behind() || outbox().length > 0);
   const drainRef = canDefer
     ? effect(drainRun, { injector: resolvedInjector as Injector })
     : null;
@@ -2302,6 +2307,7 @@ export function opSync<T extends object>(
       drainOutbox();
       log.flush();
     },
+    behind,
     emitOps: (ops, o) => {
       const fault = validateOps(ops);
       if (fault)

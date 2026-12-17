@@ -4135,6 +4135,56 @@ describe('T0 across time: a signal graph under independently paired histories', 
     expect(observeGraph(nodes, h(0))).toEqual(observeGraph(nodes, h('x')));
   });
 
+  // Seed 240017299 of the graph T0 fuzz, reduced. A node that depends on a secret without its value
+  // carrying a label gets a fresh container on every recompute, and whether it recomputed is the
+  // secret. That identity is plain, so it shows wherever identity is read outside the graph's own
+  // change propagation. Both tests assert today's behavior and invert when the rule lands.
+  describe('[FINDING] a fresh container from a labeled recompute is a plain identity', () => {
+    const FRESH: Expr = {
+      t: 'aware',
+      fn: 'ifLoading',
+      args: [
+        { t: 'obj', a: { t: 'lit', v: 0 }, b: { t: 'lit', v: [] } },
+        { t: 'src', i: 0 },
+      ],
+    };
+    const WHOLE = (v: Plain): SourceSpec => ({
+      kind: 'value',
+      v,
+      sens: 'whole',
+    });
+    const STASH: Write = { i: 1, action: 'stash', from: 0 };
+    const h = (x: Plain, y: Plain, after: Write[]) => ({
+      initial: [WHOLE(x), PLAIN0, PLAIN0],
+      writes: [STASH, { i: 0, spec: WHOLE(y) }, ...after] as Write[],
+    });
+
+    it('a host action carries it into a source: the second stash is a public change only in the run whose secret changed', () => {
+      const nodes: Expr[] = [FRESH, { t: 'src', i: 1 }, { t: 'lit', v: 0 }];
+      const same = observeGraph(nodes, h(1, 1, [STASH]));
+      const changed = observeGraph(nodes, h(2, 3, [STASH]));
+      expect(changed.views).toEqual(same.views);
+      const recomputesOf1 = (o: { trace: unknown[] }) =>
+        o.trace.filter((e) => (e as { kind: string; node?: number }).node === 1)
+          .length;
+      expect(recomputesOf1(same)).toBe(2);
+      expect(recomputesOf1(changed)).toBe(3);
+    });
+
+    it('`===` against a stashed copy reads it: true while the secret stayed, false once it changed', () => {
+      const nodes: Expr[] = [
+        FRESH,
+        { t: 'bin', op: '===', a: { t: 'dep', j: 0 }, b: { t: 'src', i: 1 } },
+        { t: 'lit', v: 0 },
+      ];
+      const same = observeGraph(nodes, h(1, 1, []));
+      const changed = observeGraph(nodes, h(2, 3, []));
+      expect(changed.trace).toEqual(same.trace);
+      expect(same.views.map((v) => v[1])).toEqual([false, true, true]);
+      expect(changed.views.map((v) => v[1])).toEqual([false, true, false]);
+    });
+  });
+
   it('[PIN] the stale-window graph: label-aware passes; slot and structural pulls fail T0; the high-water pull fails freshness', () => {
     const nodes: Expr[] = [
       {

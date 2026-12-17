@@ -574,6 +574,26 @@ function placing(
   };
 }
 
+/**
+ * Options under which the step never answers for the run, so the builder runs: the run is not one
+ * pass over every test (watch, debug, ui, a filter, a list), it measures the build (coverage), tests
+ * share state (isolate off), or the runner is given arguments the step cannot read.
+ */
+export function alwaysBuilds(options: Options): boolean {
+  const watch = options['watch'] ?? process.stdout.isTTY === true;
+  const runnerArgs = options['runnerArgs'];
+  return (
+    watch === true ||
+    options['debug'] === true ||
+    options['listTests'] === true ||
+    options['ui'] === true ||
+    options['coverage'] === true ||
+    options['isolate'] === false ||
+    options['filter'] !== undefined ||
+    (Array.isArray(runnerArgs) && runnerArgs.length > 0)
+  );
+}
+
 /** `before` behind a door; a step whose door cannot name its project does not decide. */
 export async function decide(
   options: Options,
@@ -597,17 +617,7 @@ export async function decide(
   });
   if (door?.folder === undefined) return unplaced('project');
   const workspace = real(door.root);
-  const watch = options['watch'] ?? process.stdout.isTTY === true;
-  if (
-    watch === true ||
-    options['debug'] === true ||
-    options['listTests'] === true ||
-    options['ui'] === true ||
-    options['coverage'] === true ||
-    options['isolate'] === false ||
-    options['filter'] !== undefined
-  )
-    return { kind: 'build' };
+  if (alwaysBuilds(options)) return { kind: 'build' };
   const folder = join(workspace, door.folder);
   const sourceRoot =
     door.sourceRoot === undefined

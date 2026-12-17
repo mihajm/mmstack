@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
-import { builderDefaults } from './executor';
+import { alwaysBuilds, builderDefaults } from './executor';
 
 const PACKAGE = resolve(import.meta.dirname, '../..');
 const workspace = createRequire(join(PACKAGE, '../../package.json'));
@@ -81,4 +81,39 @@ describe('the builder’s defaults', () => {
       expect(builderDefaults(given)).toStrictEqual(cli.data);
       expect(given).toEqual(options);
     });
+});
+
+describe('the options under which the step leaves the run to the builder', () => {
+  const quiet = { watch: false };
+
+  it('none of them given: the step decides', () => {
+    expect(alwaysBuilds(quiet)).toBe(false);
+    expect(alwaysBuilds({ ...quiet, runnerArgs: [] })).toBe(false);
+    expect(alwaysBuilds({ ...quiet, isolate: true, coverage: false })).toBe(
+      false,
+    );
+  });
+
+  const forcing: Record<string, Record<string, unknown>> = {
+    watch: { watch: true },
+    debug: { debug: true },
+    listTests: { listTests: true },
+    ui: { ui: true },
+    coverage: { coverage: true },
+    'isolate off': { isolate: false },
+    filter: { filter: 'a name' },
+    'runner arguments': { runnerArgs: ['--bail=1'] },
+  };
+  for (const [name, options] of Object.entries(forcing))
+    it(`${name}: the builder runs`, () => {
+      expect(alwaysBuilds({ ...quiet, ...options })).toBe(true);
+    });
+
+  it('every option that forces the builder is one the shipped schema names', () => {
+    const named = Object.keys(
+      read(join(PACKAGE, 'builder.schema.json')).properties ?? {},
+    );
+    for (const options of Object.values(forcing))
+      for (const key of Object.keys(options)) expect(named).toContain(key);
+  });
 });

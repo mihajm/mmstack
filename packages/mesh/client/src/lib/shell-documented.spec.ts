@@ -297,7 +297,7 @@ describe('acked() and whenAcked() after an ending, then a write', () => {
 });
 
 describe('acked() in the turn of a write', () => {
-  it('meshSync, a documented limit: acked() still reads true in the turn of a store write, false once the engine has taken it up; whenAcked() counts the write at once', async () => {
+  it('meshSync: acked() reads false from the turn of a store write until the room has it; whenAcked() counts the write at once', async () => {
     const relay = createRelay();
     const { s, mesh } = onRelay(relay, 'a');
     await settle();
@@ -320,7 +320,7 @@ describe('acked() in the turn of a write', () => {
       final: mesh.acked(),
       wait: wait.v,
     }).toEqual({
-      sameTurn: true,
+      sameTurn: false,
       nextTick: false,
       landed: true,
       afterWhenAcked: false,

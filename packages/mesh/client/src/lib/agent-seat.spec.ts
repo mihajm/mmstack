@@ -874,6 +874,63 @@ describe('agentSeat schema honesty (scripted relay)', () => {
       warn.mockRestore();
     }
   });
+
+  it('a sequenced envelope of another op protocol is never narrated; the stable snapshot at its seq is the document without it', async () => {
+    const wire = scripted();
+    const events: SeatEvent[] = [];
+    const a = agentSeat<Doc>(initial(), {
+      room: 'case-1',
+      writer: 'agent-a',
+      transport: wire.factory,
+    });
+    a.changes((e) => events.push(e));
+    await settle();
+    wire.push(snapshotWelcome(0, wire.rid(), 'init', 0));
+    await settle();
+    expect(a.status()).toBe('live');
+
+    const env = (over: object): ServerMsg => ({
+      t: 'env',
+      room: 'case-1',
+      env: {
+        proto: OP_PROTO_VERSION,
+        instance: 'i1',
+        version: 1,
+        hlc: { p: 1, l: 0 },
+        policyVersion: 0,
+        ...over,
+      } as SeqEnvelope,
+    });
+    const title = (next: string) => [
+      { kind: 'set', path: ['title'], next, cites: [], epoch: 0 },
+    ];
+    wire.push(
+      env({
+        proto: OP_PROTO_VERSION + 1,
+        origin: 'peer-odd',
+        writer: 'odd',
+        seq: 1,
+        ops: title('NOPE'),
+      }),
+    );
+    await settle();
+
+    expect(a.snapshot().title).toBe('init');
+    expect(changes(events)).toHaveLength(0);
+    // every seat of this op protocol drops it, so the document at this seq is one document
+    expect(a.stableSnapshot()).toEqual({ seq: 1, doc: a.snapshot() });
+
+    wire.push(
+      env({ origin: 'peer-ok', writer: 'honest', seq: 2, ops: title('legit') }),
+    );
+    await settle();
+    const got = changes(events);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ seq: 2, writer: 'honest' });
+    expect(a.stableSnapshot()).toEqual({ seq: 2, doc: a.snapshot() });
+    expect(a.snapshot().title).toBe('legit');
+    a.close();
+  });
 });
 
 describe('agentSeat interop with meshSync (one wire contract, two shells)', () => {

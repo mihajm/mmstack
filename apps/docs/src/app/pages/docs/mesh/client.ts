@@ -94,16 +94,15 @@ import { DocSection } from '../../../layout/doc-section';
           <code>status</code> describes the connection.
           <code>mesh.acked()</code> answers whether what you wrote is the
           room's: nothing pending, nothing still being saved, no conflict held.
-          It follows the sync engine, which takes a store write up at its next
-          tick, so read in the same turn as a write it still gives the earlier
-          answer. <code>whenAcked()</code> counts a write made in this turn and
-          resolves once nothing is outstanding, so await it before publishing
-          anything that must contain every edit. Before the outbox has loaded it
-          waits for the load. It rejects with the reason when the session ends
-          with writes outstanding, with <code>'storage'</code>,
-          <code>'moved'</code> or <code>'exhausted'</code> once the outbox can
-          no longer save, and with <code>'cleared'</code> after
-          <code>clearOutbox()</code>.
+          It counts a store write from the moment it is made, so read in the
+          same turn as a write it already reads <code>false</code>.
+          <code>whenAcked()</code> resolves once nothing is outstanding, so
+          await it before publishing anything that must contain every edit.
+          Before the outbox has loaded it waits for the load. It rejects with
+          the reason when the session ends with writes outstanding, with
+          <code>'storage'</code>, <code>'moved'</code> or
+          <code>'exhausted'</code> once the outbox can no longer save, and with
+          <code>'cleared'</code> after <code>clearOutbox()</code>.
         </p>
         <p>
           A write the room will never hold (refused by the relay, discarded with

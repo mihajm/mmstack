@@ -5,7 +5,6 @@ import {
 } from '@angular/core';
 import {
   SIGNAL,
-  setPostProducerCreatedFn,
   setPostSignalSetFn,
   type ReactiveNode,
 } from '@angular/core/primitives/signals';
@@ -23,7 +22,7 @@ import {
   type OpEnvelope,
 } from '@mmstack/primitives/core';
 import { lockBrokerState } from '../lock-broker';
-import { meshSync, type MeshSyncRef } from '../mesh-sync';
+import { meshSync, shellProbe, type MeshSyncRef } from '../mesh-sync';
 import type { JournalRecord } from '../session-journal';
 import { directTransport, type MeshTransport } from '../transport';
 import type { Act, CbKind, Mode, SEv, Thrown } from './shell-model';
@@ -301,7 +300,7 @@ export class RealShell {
   conn: Conn | null = null;
   ref!: MeshSyncRef<Doc>;
   doc!: { (): Doc; set(v: Doc): void };
-  reasonNode!: ReactiveNode & { value: unknown };
+  reason!: () => string | undefined;
   /** The records the application wrote through this shell, and those the room's echo brought back on its connection. */
   readonly written = new Set<number>();
   readonly echoed = new Set<number>();
@@ -342,7 +341,7 @@ export class RealShell {
       const h = this.ref.health();
       return {
         status: this.ref.status(),
-        reason: (this.reasonNode.value as string | undefined) ?? null,
+        reason: this.reason() ?? null,
         storing: h.storing,
         storage: h.status === 'storage' ? (h.reason ?? null) : null,
         unreadable: !!h.outboxUnreadable,
@@ -638,30 +637,21 @@ export class RealWorld {
     sh.doc = TestBed.runInInjectionContext(() =>
       store<Doc>({}),
     ) as unknown as RealShell['doc'];
-    const nodes: ReactiveNode[] = [];
-    const prev = setPostProducerCreatedFn((n) => nodes.push(n));
-    try {
-      sh.ref = meshSync(sh.doc as never, {
-        room: 'r',
-        writer: 'w',
-        transport: () => this.factory(sh),
-        injector,
-        onEject: (reason) => this.callback(sh, 'eject', [reason]),
-        outbox: { key: 'k', store: this.storeOf(sh), crossTab: mode },
-      }) as MeshSyncRef<Doc>;
-    } finally {
-      setPostProducerCreatedFn(prev);
-    }
-    const sigs = nodes.filter(
-      (n) => (n as { kind?: string }).kind === 'signal',
-    ) as (ReactiveNode & { value: unknown })[];
-    const statusNode = (sh.ref.status as unknown as Record<symbol, unknown>)[
-      SIGNAL
-    ];
-    if (sigs[0] !== statusNode || sigs[3].value !== undefined)
-      throw new Error('the shell signals are not where the adapter reads them');
-    sh.reasonNode = sigs[3];
-    this.byNode.set(sigs[7], sh);
+    sh.ref = meshSync(sh.doc as never, {
+      room: 'r',
+      writer: 'w',
+      transport: () => this.factory(sh),
+      injector,
+      onEject: (reason) => this.callback(sh, 'eject', [reason]),
+      outbox: { key: 'k', store: this.storeOf(sh), crossTab: mode },
+    }) as MeshSyncRef<Doc>;
+    const probe = shellProbe(sh.ref);
+    if (!probe) throw new Error('the shell has no probe');
+    sh.reason = probe.reason;
+    this.byNode.set(
+      (probe.changed as unknown as Record<symbol, ReactiveNode>)[SIGNAL],
+      sh,
+    );
     // an observer begins at the end of the construction: what changed inside it (the broker's own "not available") is heard then
     sh.changed();
     return sh;

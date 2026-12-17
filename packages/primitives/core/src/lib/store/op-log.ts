@@ -1,4 +1,5 @@
 import {
+  computed,
   effect,
   inject,
   Injector,
@@ -122,6 +123,12 @@ export type OpLog<T extends object> = {
    * {@link OpLog.apply}. Independent of the driver: a later scheduled run simply finds no diff.
    */
   flush(): void;
+  /**
+   * `true` while the source holds a write this log has not taken up yet: from the write until the
+   * next emission (the driver's run or a `flush()`). A write that changes no value still reads
+   * `true` until then. Not kept after `destroy()`.
+   */
+  readonly behind: Signal<boolean>;
   /**
    * Applies ops (a remote batch, a persisted journal entry, an {@link invertBatch} result)
    * atomically: ONE `set`, one notification wave. Also advances this log's diff baseline in
@@ -439,7 +446,9 @@ export function opLog<T extends object>(
 
   const added = policyOf(opt?.emit);
   const unit = opt?.emit?.arrays === 'unit';
-  let prevRoot: T = untracked(source);
+  // the root the last emission or apply left off at
+  const baseline = signal<T>(untracked(source), { equal: Object.is });
+  const behind = computed(() => !Object.is(source(), baseline()));
   let version = 0;
   let destroyed = false;
   const subscribers = new Set<(batch: OpBatch, ctx?: EmitContext) => void>();
@@ -449,11 +458,11 @@ export function opLog<T extends object>(
   const flush = () => {
     if (destroyed) return;
     const next = untracked(source);
-    if (Object.is(prevRoot, next)) return;
+    const from = untracked(baseline);
+    if (Object.is(from, next)) return;
     const ops: StoreOp[] = [];
-    const from = prevRoot;
     diffNode(from, next, [], ops, added, unit);
-    prevRoot = next;
+    baseline.set(next);
     if (!ops.length) return; // fresh refs, equal values — spurious-write tolerance
     const batch: OpBatch = { origin, version: ++version, ops };
     latest.set(batch);
@@ -481,6 +490,7 @@ export function opLog<T extends object>(
     // the emission core, callable on demand — reads the source untracked, so it never disturbs the
     // driver's subscription; a subsequent scheduled run just finds the baseline already advanced
     flush: () => flush(),
+    behind,
     apply: (batchOrOps) => {
       const ops = Array.isArray(batchOrOps)
         ? (batchOrOps as readonly StoreOp[])
@@ -490,7 +500,7 @@ export function opLog<T extends object>(
       flush();
       const root = applyOps(untracked(source), ops); // one atomic root, structural-shared
       source.set(root);
-      prevRoot = root; // baseline advance: an applied batch never echoes
+      baseline.set(root); // an applied batch never echoes
     },
     destroy: () => {
       destroyed = true;

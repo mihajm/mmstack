@@ -37,6 +37,13 @@
       "executor": "@nx/angular:unit-test",
       "options": {
         "include": ["**/*.model.spec.ts", "**/*.model.*.spec.ts"],
+        "exclude": ["**/*.browser.spec.ts", "**/*.nightly.spec.ts"]
+      }
+    },
+    "test-model-nightly": {
+      "executor": "@nx/angular:unit-test",
+      "options": {
+        "include": ["**/*.nightly.spec.ts"],
         "exclude": ["**/*.browser.spec.ts"]
       }
     },

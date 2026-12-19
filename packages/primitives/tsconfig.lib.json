@@ -10,6 +10,7 @@
     "core/**/*.test.ts",
     "core/src/lib/semantics/testing/**",
     "core/src/lib/concurrent/testing/**",
+    "core/src/lib/store/testing/**",
     "algebra/**/*.spec.ts",
     "algebra/**/*.test.ts",
     "testing/**/*.spec.ts",

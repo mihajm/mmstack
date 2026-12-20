@@ -41,6 +41,10 @@ vi.setConfig({ testTimeout: 60_000 });
 // once the same third replica is merged into both. A hit means the derived value has dropped something
 // a later merge needs. No hit in a bounded search is evidence, not a proof.
 //
+// Every search compares replicas of ONE world, where a stamp names one envelope and so one past. That
+// one way of merging works for every world is a stronger claim, and for the live writes alone it is
+// false: the pinned two-world case shows it, and why a register keeps its citation watermarks.
+//
 // The worlds, the states compared and what they do not reach: `testing/replica-worlds.ts`. On top of
 // that this search does not reach garbage collection (`settle`), checkpoints, `hydrate`, `restore` and
 // emission floors across a reload.
@@ -189,7 +193,7 @@ const liveSetsOnly =
 
 const [SET_X, DROP_X] = [0, 1];
 const SET_Y = 1;
-const [SET_LEAF, , SET_RECORD_TO_SCALAR] = [0, 1, 2];
+const [SET_LEAF, DROP_LEAF, SET_RECORD_TO_SCALAR] = [0, 1, 2];
 
 describe('derived values under merge', () => {
   describe('the search reaches what it must', () => {
@@ -352,6 +356,47 @@ describe('derived values under merge', () => {
 
     it('the live writes of the register merge on their own', () => {
       merges(TREE, liveAt(['s', 't']));
+    });
+
+    it('pinned: in two worlds the same live writes on both sides merge to different values, and only the watermark tells the worlds apart', () => {
+      const rest = [
+        deliver(2, 1),
+        write(2, SET_RECORD_TO_SCALAR, 0),
+        write(2, SET_LEAF, 9),
+      ];
+      const seen = run(
+        [write(0, SET_LEAF, 1), deliver(1, 0), write(1, DROP_LEAF, 0), ...rest],
+        TREE,
+      );
+      const unseen = run(
+        [write(0, SET_LEAF, 1), write(1, DROP_LEAF, 0, 1), ...rest],
+        TREE,
+      );
+      // the delete cites the leaf write in one world only; every other envelope is the same in both
+      expect(seen.envs[1].ops[0].cites).toHaveLength(1);
+      expect(unseen.envs[1].ops[0].cites).toHaveLength(0);
+      expect(unseen.envs[0]).toEqual(seen.envs[0]);
+      expect(unseen.envs.slice(2)).toEqual(seen.envs.slice(2));
+
+      // one replica holds the last write with its whole past, the other holds the leaf write alone
+      const [last, lastUnseen, leaf] = [0b1111, 0b1110, 0b0001];
+      expect(closedSets(seen)).toEqual(expect.arrayContaining([last, leaf]));
+      expect(closedSets(unseen)).toEqual(
+        expect.arrayContaining([lastUnseen, leaf]),
+      );
+      const live = (world: World, mask: number) =>
+        replay(world, mask).liveUnder([]);
+      expect(live(unseen, lastUnseen)).toEqual(live(seen, last));
+      expect(live(unseen, leaf)).toEqual(live(seen, leaf));
+
+      const read = valueAt(['s', 't']);
+      expect(read(replay(seen, last | leaf))).toBe(9);
+      expect(read(replay(unseen, lastUnseen | leaf))).toBe(1);
+
+      const water = liveAndWaterAt(['s', 't']);
+      expect(water(replay(unseen, lastUnseen))).not.toEqual(
+        water(replay(seen, last)),
+      );
     });
 
     it('but not with the clears left out', () => {

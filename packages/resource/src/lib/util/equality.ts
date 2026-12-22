@@ -4,7 +4,7 @@ import {
   type HttpResourceRequest,
 } from '@angular/common/http';
 import { type ValueEqualityFn } from '@angular/core';
-import { hash } from './hash-unknown';
+import { hashBody, hasOpaqueBody } from './hash-request';
 
 function equalTransferCache(
   a: HttpResourceRequest['transferCache'],
@@ -101,13 +101,35 @@ function equalParams(
   });
 }
 
+function bytesOf(body: unknown): Uint8Array | null {
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body))
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  return null;
+}
+
+function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  return a.every((byte, i) => byte === b[i]);
+}
+
 function equalBody(
   a: HttpResourceRequest['body'],
   b: HttpResourceRequest['body'],
 ): boolean {
   if (a == null && b == null) return true;
   if (a == null || b == null) return false;
-  return hash(a) === hash(b);
+  if (a === b) return true;
+
+  const aBytes = bytesOf(a);
+  const bBytes = bytesOf(b);
+  if (aBytes && bBytes)
+    return a.constructor === b.constructor && equalBytes(aBytes, bBytes);
+
+  // the content of a Blob, a File or a FormData holding one cannot be read here
+  if (hasOpaqueBody(a) || hasOpaqueBody(b)) return false;
+
+  return hashBody(a) === hashBody(b);
 }
 
 function equalHeaders(

@@ -50,7 +50,8 @@ export function noDedupe(ctx: HttpContext = new HttpContext()) {
  *                  Defaults to `['GET', 'DELETE', 'HEAD', 'OPTIONS', 'QUERY']`.
  * @param keyFn - Optional function to compute the dedupe key from a request.
  *                Defaults to `hashRequest`, which includes method, URL,
- *                response type, params, and body. With the default, a request whose
+ *                response type, params, body and the body's `Content-Type` header.
+ *                With the default, a request whose
  *                body is binary is never deduped: the key covers its size, not its content.
  *
  * @returns An `HttpInterceptorFn` that implements the request deduplication logic.

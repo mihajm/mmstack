@@ -454,6 +454,10 @@ export type SelfKeyedContainer<T extends object, E extends object = T> = Omit<
  * With no extractor, `insert` takes the key: `keyedContainer<Node>()`. A duplicate key OVERWRITES,
  * taking a fresh position at the requested index. An element's identity field is immutable while it
  * is resident — re-keying is a remove plus an insert, never an edit.
+ *
+ * A key names one element for good: never give a removed element's key to a new element, or a
+ * concurrent edit to the old one lands in the new one. Mint keys that cannot come back (an id, not
+ * a name, a date or a counter that restarts).
  */
 export function keyedContainer<T extends object>(config: {
   key: (value: T) => string;

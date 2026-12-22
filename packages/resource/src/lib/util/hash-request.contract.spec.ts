@@ -73,6 +73,76 @@ describe('hashRequest bodies', () => {
   });
 });
 
+describe('hashRequest content type', () => {
+  const query = (type?: string | HttpHeaders, body: unknown = 'a=1') =>
+    hashRequest({
+      url,
+      method: 'QUERY',
+      body,
+      headers:
+        type === undefined || type instanceof HttpHeaders
+          ? type
+          : { 'Content-Type': type },
+    });
+
+  it('one body under two content types gets two keys', () => {
+    expect(query('application/sql')).not.toBe(
+      query('application/x-www-form-urlencoded'),
+    );
+    expect(query('application/sql')).not.toBe(query());
+  });
+
+  it('one body under one content type gets one key, however the header is given', () => {
+    const key = query('application/sql');
+    expect(query('application/sql')).toBe(key);
+    expect(query(new HttpHeaders({ 'content-type': 'application/sql' }))).toBe(
+      key,
+    );
+    expect(
+      hashRequest({
+        url,
+        method: 'QUERY',
+        body: 'a=1',
+        headers: { 'CONTENT-TYPE': 'application/sql', 'X-Other': '1' },
+      }),
+    ).toBe(key);
+  });
+
+  it('keeps the content type apart from the body and from a vary header', () => {
+    expect(query('a', 'b')).not.toBe(query('b', 'a'));
+    expect(query('application/sql')).not.toBe(
+      hashRequest(
+        {
+          url,
+          method: 'QUERY',
+          body: 'a=1',
+          headers: { 'X-T': 'application/sql' },
+        },
+        ['X-T'],
+      ),
+    );
+  });
+
+  it('a body with no content type header keeps the key it had', () => {
+    expect(query()).toBe(hashRequest({ url, method: 'QUERY', body: 'a=1' }));
+    expect(query(new HttpHeaders({ Accept: 'text/plain' }))).toBe(query());
+  });
+
+  it('a request with no body ignores the header', () => {
+    const plain = hashRequest({ url });
+    expect(
+      hashRequest({ url, headers: { 'Content-Type': 'application/json' } }),
+    ).toBe(plain);
+    expect(
+      hashRequest({
+        url,
+        body: null,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ).toBe(plain);
+  });
+});
+
 describe('hash of Maps and Sets', () => {
   it('a Map with structurally equal keys hashes the same in any insertion order', () => {
     const a = new Map<unknown, string>([

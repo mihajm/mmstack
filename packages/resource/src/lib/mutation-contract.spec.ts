@@ -290,6 +290,21 @@ describe('mutationResource contract: equality, hooks, invalidation', () => {
       expect(calls.length).toBe(1);
     });
 
+    it('sends another upload fired while one is in flight', async () => {
+      const upload = (content: string) => {
+        const form = new FormData();
+        form.append('file', new Blob([content]));
+        return form;
+      };
+      const res = make((form: FormData) => post()(form));
+      const second = upload('cd');
+      res.mutate(upload('ab'));
+      await flush();
+      res.mutate(second);
+      await flush();
+      expect(calls.at(-1)?.body).toBe(second);
+    });
+
     it('triggerOnSameRequest re-sends an equal value', async () => {
       const res = make((b: { id: number }) => post()(b), {
         triggerOnSameRequest: true,

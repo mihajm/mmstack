@@ -131,7 +131,9 @@ All three return a signal-typed ref — `value()`, `status()`, `error()`, `heade
 
 When the cache interceptor is registered (`createCacheInterceptor()`) and a query resource opts in via `cache`, responses are stored in the shared `Cache` keyed by a string derived from the request.
 
-**Default key**: produced by `hashRequest()` (`util/hash-request.ts`). Composition is `${method}${SEP}${url}${SEP}${responseType}[${SEP}params][${SEP}body][${SEP}vary]`, where `SEP` is a control-character delimiter (treat keys as opaque) — sorted query params, stable body hashing (incl. `File`/`Blob`/`FormData`/`URLSearchParams`/`ArrayBuffer` markers). **It does not include headers or `HttpContext` by default.**
+**Default key**: produced by `hashRequest()` (`util/hash-request.ts`). Composition is `${method}${SEP}${url}${SEP}${responseType}[${SEP}params][${SEP}body[${SEP}type]][${SEP}vary]`, where `SEP` is a control-character delimiter (treat keys as opaque) — sorted query params, stable body hashing (incl. `File`/`Blob`/`FormData`/`URLSearchParams`/`ArrayBuffer` markers). **It does not include headers or `HttpContext` by default**, with one exception: a request with a body carries the `Content-Type` header set on it, so the same body under another content type is another request.
+
+A request with a binary body (`Blob`/`File`, `ArrayBuffer`, a typed array, or a `FormData` holding one) is never cached or deduped: the key covers the body's size and type, not its content.
 
 If responses differ per header — different `Authorization` users, `Accept-Language`, a tenant header — opt those headers into the key with `varyHeaders`:
 
@@ -510,7 +512,7 @@ readonly pct = computed(() => {
 });
 ```
 
-`FormData`, `File`, and `Blob` bodies are hashed structurally for dedup/cache keys (a `File` by name + type + size + lastModified), so distinct files never collide. To re-upload the **same** file while one is already in flight, pair it with `triggerOnSameRequest: true`.
+A `File`, a `Blob` or a `FormData` holding one is the same request only when it is the same object, so another file is always sent, also while one is in flight. To send the **same** `FormData` object again while it is in flight, pair it with `triggerOnSameRequest: true`.
 
 ### Return shape (`MutationResourceRef<T, TMutation>`)
 
@@ -693,7 +695,7 @@ cache.clear(); // drop EVERYTHING — memory, persisted rows, other tabs
 cache.store(key, new HttpResponse({ body: value }), staleTime, ttl); // imperative write
 ```
 
-Auto-generated keys have the shape `${method}${SEP}${url}${SEP}${responseType}[${SEP}params][${SEP}body][${SEP}vary]`, where `SEP` is a content-rare control-character delimiter (treat keys as opaque — don't hand-build them). `invalidateUrlPrefix(urlPrefix)` is the common move: it recovers the URL field structurally, so it matches **any** HTTP method and even keys a custom `cache.hash` prepends a namespace to. For a fully-custom key scheme it takes an optional `match` (`(urlPrefix) => (key) => boolean`). Call `clear()` on logout so no prior user's responses survive. For observability there's a read-only `cache.stats()` signal (`{ size, hits, misses }`) — handy for a debug panel; it deliberately exposes no mutation surface.
+Auto-generated keys have the shape `${method}${SEP}${url}${SEP}${responseType}[${SEP}params][${SEP}body[${SEP}type]][${SEP}vary]`, where `SEP` is a content-rare control-character delimiter (treat keys as opaque — don't hand-build them). `invalidateUrlPrefix(urlPrefix)` is the common move: it recovers the URL field structurally, so it matches **any** HTTP method and even keys a custom `cache.hash` prepends a namespace to. For a fully-custom key scheme it takes an optional `match` (`(urlPrefix) => (key) => boolean`). Call `clear()` on logout so no prior user's responses survive. For observability there's a read-only `cache.stats()` signal (`{ size, hits, misses }`) — handy for a debug panel; it deliberately exposes no mutation surface.
 
 Prefer the declarative [`invalidates`](#declarative-invalidation-invalidates) option on `mutationResource` for the common "mutation succeeded → refresh related queries" case.
 

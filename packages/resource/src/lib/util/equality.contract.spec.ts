@@ -261,10 +261,144 @@ const pairs: [string, Req, Req, boolean][] = [
   ],
 ];
 
+const bytes = (...values: number[]) => new Uint8Array(values).buffer;
+const form = (entries: [string, string | Blob][]) => {
+  const data = new FormData();
+  for (const [key, value] of entries) data.append(key, value);
+  return data;
+};
+const post = (body: unknown): Req => r({ method: 'POST', body });
+
+const blob = new Blob(['ab']);
+const file = new File(['ab'], 'a.txt', { lastModified: 1 });
+const upload = form([['file', file]]);
+
+const bodyPairs: [string, unknown, unknown, boolean][] = [
+  ['ArrayBuffers of one length, other bytes', bytes(1, 2), bytes(9, 9), false],
+  ['ArrayBuffers of another length', bytes(1, 2), bytes(1, 2, 3), false],
+  ['ArrayBuffers holding the same bytes', bytes(1, 2), bytes(1, 2), true],
+  [
+    'typed arrays of one length, other values',
+    new Uint8Array([1, 2]),
+    new Uint8Array([9, 9]),
+    false,
+  ],
+  [
+    'typed arrays holding the same values',
+    new Uint16Array([1, 2]),
+    new Uint16Array([1, 2]),
+    true,
+  ],
+  [
+    'a view over part of a buffer and the same bytes alone',
+    new Uint8Array(bytes(0, 1, 2, 0), 1, 2),
+    new Uint8Array([1, 2]),
+    true,
+  ],
+  [
+    'typed arrays of another kind over the same bytes',
+    new Uint8Array([1, 0]),
+    new Uint16Array(bytes(1, 0)),
+    false,
+  ],
+  ['a typed array and its buffer', new Uint8Array([1, 2]), bytes(1, 2), false],
+  [
+    'Blobs of one size and type, other content',
+    new Blob(['ab']),
+    new Blob(['cd']),
+    false,
+  ],
+  ['the same Blob', blob, blob, true],
+  [
+    'Files alike in everything but content',
+    new File(['ab'], 'a.txt', { lastModified: 1 }),
+    new File(['cd'], 'a.txt', { lastModified: 1 }),
+    false,
+  ],
+  ['the same File', file, file, true],
+  [
+    'FormData holding other files',
+    form([['file', new Blob(['ab'])]]),
+    form([['file', new Blob(['cd'])]]),
+    false,
+  ],
+  ['the same FormData holding a file', upload, upload, true],
+  [
+    'FormData of strings, other values',
+    form([['a', '1']]),
+    form([['a', '2']]),
+    false,
+  ],
+  [
+    'FormData of strings, same entries in another order',
+    form([
+      ['a', '1'],
+      ['b', '2'],
+    ]),
+    form([
+      ['b', '2'],
+      ['a', '1'],
+    ]),
+    true,
+  ],
+  [
+    'URLSearchParams with other values',
+    new URLSearchParams('a=1'),
+    new URLSearchParams('a=2'),
+    false,
+  ],
+  [
+    'URLSearchParams with the same pairs in another order',
+    new URLSearchParams('a=1&b=2'),
+    new URLSearchParams('b=2&a=1'),
+    true,
+  ],
+  [
+    'URLSearchParams and the same text',
+    new URLSearchParams('a=1'),
+    'a=1',
+    false,
+  ],
+  ['a binary body and a plain one', bytes(), {}, false],
+];
+
 describe('createEqualRequest contract', () => {
   it.each(pairs)('%s', (_, a, b, expected) => {
     expect(equalRequest(a, b)).toBe(expected);
     expect(equalRequest(b, a)).toBe(expected);
+  });
+
+  it.each(bodyPairs)('bodies: %s', (_, a, b, expected) => {
+    expect(equalRequest(post(a), post(b))).toBe(expected);
+    expect(equalRequest(post(b), post(a))).toBe(expected);
+  });
+
+  it('calls two binary bodies equal only when they are one kind with the same bytes, and then they share a key', () => {
+    const kinds = {
+      buffer: (content: number[]) => bytes(...content),
+      view: (content: number[]) => new Uint8Array(content),
+      blob: (content: number[]) => new Blob([new Uint8Array(content)]),
+      form: (content: number[]) =>
+        form([['file', new Blob([new Uint8Array(content)])]]),
+    };
+    const sample = fc.record({
+      kind: fc.constantFrom<keyof typeof kinds>(
+        'buffer',
+        'view',
+        'blob',
+        'form',
+      ),
+      content: fc.array(fc.integer({ min: 0, max: 2 }), { maxLength: 3 }),
+    });
+    fc.assert(
+      fc.property(sample, sample, (a, b) => {
+        const x = post(kinds[a.kind](a.content));
+        const y = post(kinds[b.kind](b.content));
+        if (!equalRequest(x, y)) return;
+        expect(a).toEqual(b);
+        expect(hashRequest(x as never)).toBe(hashRequest(y as never));
+      }),
+    );
   });
 
   it('agrees with hashRequest on params, bodies and methods', () => {

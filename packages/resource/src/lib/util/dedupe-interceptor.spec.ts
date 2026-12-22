@@ -2,6 +2,7 @@ import {
   HttpContext,
   type HttpEvent,
   type HttpHandlerFn,
+  HttpHeaders,
   HttpRequest,
   HttpResponse,
 } from '@angular/common/http';
@@ -69,6 +70,27 @@ describe('dedupe-interceptor', () => {
       interceptor(query({ q: 'a' }), mockNext).subscribe();
       expect(callCount).toBe(1);
       interceptor(query({ q: 'b' }), mockNext).subscribe();
+      expect(callCount).toBe(2);
+    });
+
+    it('keys a request with a body by its content type: one body under two types is sent twice', () => {
+      let callCount = 0;
+      const interceptor = createDedupeRequestsInterceptor();
+      const mockNext: HttpHandlerFn = () => {
+        callCount++;
+        return new Subject<HttpEvent<unknown>>();
+      };
+      const query = (type: string) =>
+        new HttpRequest('QUERY' as 'POST', '/api/search', 'a=1', {
+          headers: new HttpHeaders({ 'Content-Type': type }),
+        });
+      interceptor(query('application/sql'), mockNext).subscribe();
+      interceptor(query('application/sql'), mockNext).subscribe();
+      expect(callCount).toBe(1);
+      interceptor(
+        query('application/x-www-form-urlencoded'),
+        mockNext,
+      ).subscribe();
       expect(callCount).toBe(2);
     });
 

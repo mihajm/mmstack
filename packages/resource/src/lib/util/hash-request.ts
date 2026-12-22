@@ -168,7 +168,16 @@ function normalizeParams(
     .join('&');
 }
 
-function hashBody(body: unknown): string {
+// the content type says how the server reads a body, so one body under two types is two requests
+function bodyContentType(headers: HashableRequest['headers']): string {
+  const value = readHeader(headers, 'content-type');
+  return value === null
+    ? ''
+    : `${KEY_DELIMITER}type(${encodeURIComponent(value)})`;
+}
+
+/** @internal */
+export function hashBody(body: unknown): string {
   // File extends Blob — check File first
   if (typeof File !== 'undefined' && body instanceof File) {
     return `File:${body.name}:${body.type}:${body.size}:${body.lastModified}`;
@@ -231,7 +240,7 @@ export function hasOpaqueBody(body: unknown): boolean {
  * Builds a stable cache/dedupe key from an HTTP request shape (accepts both
  * `HttpRequest` and `HttpResourceRequest`).
  *
- * Key composition: `${method}␟${url}␟${responseType}[␟${params}][␟${body}][␟${vary}]`,
+ * Key composition: `${method}␟${url}␟${responseType}[␟${params}][␟${body}[␟${type}]][␟${vary}]`,
  * where `␟` is {@link KEY_DELIMITER} (ASCII Unit Separator) — a content-rare top-level
  * separator. Sub-fields inside `params`/`vary` keep their own `&`/`=` delimiters.
  * - `method` defaults to `'GET'`, `responseType` to `'json'` (Angular defaults).
@@ -239,6 +248,9 @@ export function hasOpaqueBody(body: unknown): boolean {
  * - Body hashing handles `File`/`Blob`/`FormData`/`URLSearchParams`/`ArrayBuffer`
  *   and typed arrays explicitly; everything else flows through key-sorted
  *   `JSON.stringify` via `hash()`.
+ * - A request with a body and a `Content-Type` header set on it carries that header as
+ *   `type(...)`: the same body under another content type is another request. A request
+ *   with no body ignores the header.
  * - `varyHeaders` (opt-in) mixes the named request headers into the key so responses
  *   that differ per header (e.g. `Authorization` → per-user, `Accept-Language`) get
  *   separate entries. Known-safe content-negotiation headers (`Accept`,
@@ -257,7 +269,10 @@ export function hashRequest(
   const params = req.params
     ? `${KEY_DELIMITER}${normalizeParams(req.params)}`
     : '';
-  const body = req.body != null ? `${KEY_DELIMITER}${hashBody(req.body)}` : '';
+  const body =
+    req.body != null
+      ? `${KEY_DELIMITER}${hashBody(req.body)}${bodyContentType(req.headers)}`
+      : '';
   const vary = varyHeaders?.length
     ? `${KEY_DELIMITER}vary(${normalizeVaryHeaders(req.headers, varyHeaders)})`
     : '';

@@ -77,6 +77,36 @@ beforeEach(() => {
 });
 
 describe('queryResource cache composition', () => {
+  it('a cached QUERY is keyed by its content type: one body under two types is two entries', async () => {
+    const type = signal('application/sql');
+    const res = run(() =>
+      queryResource<{ type: string }>(
+        () => ({
+          url: 'https://x/search',
+          method: 'QUERY',
+          body: 'a=1',
+          headers: { 'Content-Type': type() },
+        }),
+        { cache: { staleTime: 60_000 } },
+      ),
+    );
+    auto = false;
+    const answer = async () => {
+      await settle();
+      const call = calls.at(-1)!;
+      call.respond({ type: call.req.headers.get('Content-Type') });
+      await settle();
+    };
+    await answer();
+    type.set('application/x-www-form-urlencoded');
+    await answer();
+    expect(res.value()?.type).toBe('application/x-www-form-urlencoded');
+    type.set('application/sql');
+    await settle();
+    expect(res.value()?.type).toBe('application/sql');
+    expect(calls.length).toBe(2);
+  });
+
   it('varyHeaders partitions the cache by header', async () => {
     const make = (auth: string) =>
       run(() =>

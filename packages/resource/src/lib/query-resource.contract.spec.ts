@@ -92,6 +92,38 @@ describe('queryResource request contract', () => {
     expect(calls.length).toBe(1);
   });
 
+  it.each<[string, () => unknown, () => unknown]>([
+    [
+      'an ArrayBuffer',
+      () => new Uint8Array([1, 2]).buffer,
+      () => new Uint8Array([9, 9]).buffer,
+    ],
+    ['a Blob', () => new Blob(['ab']), () => new Blob(['cd'])],
+    [
+      'URLSearchParams',
+      () => new URLSearchParams('q=a'),
+      () => new URLSearchParams('q=b'),
+    ],
+  ])(
+    'a body that changes to another %s of the same size refetches',
+    async (_, first, second) => {
+      const body = signal(first());
+      run(() =>
+        queryResource(() => ({
+          url: 'https://x/search',
+          method: 'QUERY',
+          body: body(),
+        })),
+      );
+      await settle();
+      const next = second();
+      body.set(next);
+      await settle();
+      expect(calls.map((c) => c.body)).toEqual([expect.anything(), next]);
+      expect(calls[1].body).toBe(next);
+    },
+  );
+
   it('a custom equalRequest only sees defined requests', async () => {
     const url = signal<string | undefined>(undefined);
     const res = run(() =>

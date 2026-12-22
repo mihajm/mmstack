@@ -1282,13 +1282,18 @@ export function createConvergingApply(opt?: {
    * Grafts one write into `tree`, under the same length rule as `applyOps`: it never creates an
    * array, writes an index an array does not hold, writes a non-index key into an array or deletes
    * in an array. Such a write leaves `tree` as it was, records vivified on the way included.
+   *
+   * `made` holds the containers this rebuild copied or created itself. A graft writes into those in
+   * place and copies any other container once before writing, so a record with many keys is copied
+   * once per rebuild, not once per key. A register's value and an earlier result are never in it.
    */
   const graft = (
     tree: unknown,
     rel: readonly Key[],
     res: FoldResult,
+    made: Set<unknown>,
   ): unknown => {
-    const out = graftAt(tree, rel, res);
+    const out = graftAt(tree, rel, res, made);
     return out === UNGRAFTED ? tree : out;
   };
 
@@ -1296,6 +1301,7 @@ export function createConvergingApply(opt?: {
     tree: unknown,
     rel: readonly Key[],
     res: FoldResult,
+    made: Set<unknown>,
   ): unknown => {
     if (!isContainer(tree)) return tree;
     const head = String(rel[0]);
@@ -1308,35 +1314,40 @@ export function createConvergingApply(opt?: {
         (rel.length === 1 && res.kind === 'delete'))
     )
       return UNGRAFTED;
-    const copyOf = (): Record<string, unknown> =>
-      (isPlainArray(tree) ? tree.slice() : { ...tree }) as Record<
+    // a container made here sits only inside containers made here, so writing into it is unseen
+    const writable = (): Record<string, unknown> => {
+      if (made.has(tree)) return tree;
+      const copy = (isPlainArray(tree) ? tree.slice() : { ...tree }) as Record<
         string,
         unknown
       >;
+      made.add(copy);
+      return copy;
+    };
     if (rel.length === 1) {
       if (res.kind === 'delete') {
         if (!Object.hasOwn(tree, head)) return tree;
-        const copy = copyOf();
+        const copy = writable();
 
         delete copy[head];
         return copy;
       }
-      const copy = copyOf();
+      const copy = writable();
       copy[head] = (res as { value: unknown }).value;
       return copy;
     }
     if (!Object.hasOwn(tree, head)) {
       if (typeof rel[1] === 'number') return UNGRAFTED;
-      const vivified = graftAt({}, rel.slice(1), res);
+      const vivified = graftAt({}, rel.slice(1), res, made);
       if (vivified === UNGRAFTED) return UNGRAFTED;
-      const copy = copyOf();
+      const copy = writable();
       copy[head] = vivified;
       return copy;
     }
-    const child = graftAt(tree[head], rel.slice(1), res);
+    const child = graftAt(tree[head], rel.slice(1), res, made);
     if (child === UNGRAFTED) return UNGRAFTED;
     if (child === tree[head]) return tree;
-    const copy = copyOf();
+    const copy = writable();
     copy[head] = child;
     return copy;
   };
@@ -1421,11 +1432,12 @@ export function createConvergingApply(opt?: {
   const materializeAt = (base: PathReg): unknown => {
     const res = base.result;
     let tree: unknown = res && res.kind === 'set' ? res.value : undefined;
+    const made = new Set<unknown>();
     for (const d of descendantsOf(keyOf(base.path))) {
       const r = d.result;
       if (!r || r.kind === 'clear') continue;
       if (!shows(d)) continue; // dropped under a deleted/scalar ancestor, or skipped (matches applied deltas)
-      tree = graft(tree, d.path.slice(base.path.length), r);
+      tree = graft(tree, d.path.slice(base.path.length), r, made);
     }
     return tree;
   };
@@ -1619,12 +1631,13 @@ export function createConvergingApply(opt?: {
       const root = registers.get('');
       const res = root?.result;
       let tree: unknown = res && res.kind === 'set' ? res.value : undefined;
+      const made = new Set<unknown>();
       for (const d of descendantsOf('')) {
         const r = d.result;
         if (!r || r.kind === 'clear') continue;
         if (!shows(d)) continue; // dropped under a deleted/scalar ancestor, or skipped (matches applied deltas)
         if (tree === undefined) tree = {}; // vivify: deeper registers materialize without a root write
-        tree = graft(tree, d.path, r);
+        tree = graft(tree, d.path, r, made);
       }
       return tree;
     },

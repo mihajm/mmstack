@@ -138,7 +138,8 @@ export type RelayOptions = {
    * room for as long as the room stays loaded: every connection it holds is closed and every later
    * hello is refused `'unauthorized'`. The blacklist is not persisted (`unload` drops it); a durable
    * ban belongs at authentication, fed by {@link RelayOptions.onViolation}. `'connection'` closes
-   * only the offending connection.
+   * only the offending connection. A rule of the policy that THREW ejects the connection alone under
+   * either: it has not judged the writer.
    * Neither scope prevents flooding: adapters must enforce ingress and connection limits,
    * with principal-level budgets that survive reconnects, even when every connection is authenticated.
    */
@@ -155,6 +156,18 @@ export type RelayOptions = {
    * it causes), that error is the one the caller gets.
    */
   readonly onViolation?: (room: string, violation: PolicyViolation) => void;
+  /**
+   * A rule of {@link RelayOptions.policy} threw. The write is not let in, and the error goes here: it
+   * never reaches the caller of the relay. Without this it goes to `console.error`. What the hook
+   * throws is dropped. A throw of `canBump` refuses the write as a denial does. A throw of `canWrite`,
+   * `validate` or `canMigrate` ejects the connection the write came on, never the writer
+   * (`onViolation` is called as well, with the detail `'threw'`).
+   */
+  readonly onPolicyError?: (
+    room: string,
+    error: unknown,
+    rule: 'canWrite' | 'validate' | 'canBump' | 'canMigrate',
+  ) => void;
   /**
    * A room this relay arms cuts for cannot be cut as it stands: hydrated with no live `set` in
    * its root register (`'unrooted'`), the precondition of a cut that keeps dots. The room is
@@ -969,6 +982,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     violation: PolicyViolation,
   ): void => {
     const writer = member.ctx.writer;
+    // a rule that threw has said nothing of the writer, so it never bans one
+    const scope = violation.detail === 'threw' ? 'connection' : ejection;
     const notice = {
       t: 'eject',
       room: name,
@@ -977,12 +992,12 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     } as const;
     // marked first, so a hello the hook sends is refused; the host hears before anyone else, and a
     // throw from it still lets the ejection complete
-    if (ejection === 'writer') room.ejected.add(writer);
+    if (scope === 'writer') room.ejected.add(writer);
     else member.ejected = true;
     try {
       opt.onViolation?.(name, violation);
     } finally {
-      if (ejection === 'writer') {
+      if (scope === 'writer') {
         broadcast(room, notice);
         // every connection goes before the census runs, so a cut never re-welcomes one of them
         for (const held of [...room.members]) {
@@ -1330,6 +1345,86 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     else if (room.noticed !== percentOf(room, count)) notice(name, room);
   };
 
+  // a rule that throws has not allowed the write: it is refused, and the host is told of the error
+  const policyThrew = (
+    name: string,
+    rule: Parameters<NonNullable<RelayOptions['onPolicyError']>>[2],
+    error: unknown,
+  ): void => {
+    try {
+      if (opt.onPolicyError) opt.onPolicyError(name, error, rule);
+      else
+        console.error(
+          `[@mmstack/mesh-protocol] the room policy's ${rule} threw for a write in room ${JSON.stringify(name)}: the write is refused.`,
+          error,
+        );
+    } catch {
+      // the host's own failure changes nothing
+    }
+  };
+  const allows = (
+    name: string,
+    rule: Parameters<typeof policyThrew>[1],
+    ask: () => boolean | undefined,
+    threw?: () => void,
+  ): boolean => {
+    try {
+      return !!ask();
+    } catch (error) {
+      threw?.();
+      policyThrew(name, rule, error);
+      return false;
+    }
+  };
+  const judge = (
+    name: string,
+    env: OpEnvelope,
+    ctx: PrincipalCtx,
+    info: PolicyRoomInfo,
+  ): PolicyViolation | null => {
+    const policy = opt.policy;
+    let didThrow = false;
+    const threw = (): void => void (didThrow = true);
+    const violation = checkEnvelope(
+      policy && {
+        canWrite: (...a) =>
+          !policy.canWrite ||
+          allows(name, 'canWrite', () => policy.canWrite?.(...a), threw),
+        validate: (...a) =>
+          !policy.validate ||
+          allows(name, 'validate', () => policy.validate?.(...a), threw),
+      },
+      env,
+      ctx,
+      name,
+      info,
+    );
+    return violation && didThrow
+      ? { ...violation, detail: 'threw' }
+      : violation;
+  };
+  const migrationDenied = (
+    ctx: PrincipalCtx,
+    name: string,
+    change: Parameters<NonNullable<OpPolicy['canMigrate']>>[2],
+  ): PolicyViolation | null => {
+    const policy = opt.policy;
+    if (!policy?.canMigrate) return null;
+    let didThrow = false;
+    const isAllowed = allows(
+      name,
+      'canMigrate',
+      () => policy.canMigrate?.(ctx, name, change),
+      () => (didThrow = true),
+    );
+    if (isAllowed) return null;
+    return {
+      writer: ctx.writer,
+      reason: 'can-migrate',
+      ...(didThrow ? { detail: 'threw' } : {}),
+    };
+  };
+
   /**
    * The admission gate after the refusals that eject nobody: an epoch raised past the room's
    * baseline by a writer the policy does not allow, then a cite the generation does not cover.
@@ -1347,7 +1442,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
       for (const op of env.ops) {
         if (
           op.epoch > room.registers.maxEpoch(op.path) &&
-          !policy.canBump(ctx, op.path, op.epoch, name, info)
+          !allows(name, 'canBump', () =>
+            policy.canBump?.(ctx, op.path, op.epoch, name, info),
+          )
         ) {
           return 'epoch-bump';
         }
@@ -1958,7 +2055,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             empty: room.empty,
             siblings: (path) => room.registers.siblings(path),
           };
-          const judged = checkEnvelope(opt.policy, env, ctx, msg.room, info);
+          const judged = judge(msg.room, env, ctx, info);
           if (judged) {
             eject(msg.room, room, member, judged);
             return;
@@ -1982,14 +2079,11 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                   reason: 'can-migrate',
                   detail: 'unrooted',
                 }
-              : opt.policy?.canMigrate &&
-                  !opt.policy.canMigrate(ctx, msg.room, {
-                    from: room.schemaVersion,
-                    to: env.schemaVersion,
-                    seed,
-                  })
-                ? { writer: ctx.writer, reason: 'can-migrate' }
-                : null;
+              : migrationDenied(ctx, msg.room, {
+                  from: room.schemaVersion,
+                  to: env.schemaVersion,
+                  seed,
+                });
             if (denied) {
               eject(msg.room, room, member, denied);
               return;

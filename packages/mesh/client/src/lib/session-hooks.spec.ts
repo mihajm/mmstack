@@ -531,7 +531,7 @@ const shape = (records: readonly JournalRecord[]) =>
   );
 
 describe('meshSession: recordTogether', () => {
-  it('fn writes through the store without a flush, then throws: nothing of it is ever recorded or sent', async () => {
+  it('fn writes through the store without a flush, then throws: the error reaches the caller, and the write is recorded and sent once', async () => {
     const c = await live();
     expect(() =>
       c.session.recordTogether(() => {
@@ -545,7 +545,7 @@ describe('meshSession: recordTogether', () => {
       sent: sentEnvs(c.wire).length,
       recordedWrites: c.disk.records().filter((r) => r.k === 'write').length,
       unacked: c.session.hasUnacked(),
-    }).toEqual({ sent: 0, recordedWrites: 0, unacked: true });
+    }).toEqual({ sent: 1, recordedWrites: 1, unacked: true });
     c.session.close();
   });
 

@@ -375,6 +375,12 @@ fire, the client ejects itself with the same reason the relay would have used: t
 saves the room a round trip, but it is an optimization, not the enforcement. The relay validates
 every envelope on arrival no matter what the client claims to have checked.
 
+A rule answers and does nothing else; one that writes the document and flushes before it answers has
+the write it was asked about refused. A rule that throws has not answered. Here the write is recorded
+and sent for the relay to judge, and the error reaches whoever made the write. At the relay the write
+is not let in and this client is ejected; the writer is not banned, so their other tabs stay, and
+after a reload a write saved in the outbox is sent and judged again.
+
 ```ts
 meshSync(store, {
   room,
@@ -426,7 +432,9 @@ start are held and sent once it starts; until then `acked()` reads `false` and `
 Like `meshSync`, a seat lists the writes that will never land in `unstored`, and has a
 `clearOutbox()`. Its `onEject` is called once when the seat ends by itself, with the reason, and
 when a `clearOutbox()` ends it, with `'cleared'`; never for `close()`. Inside it the seat reads as
-ended: `status()` reads `'ejected'`, or `'closed'` after a clear.
+ended: `status()` reads `'ejected'`, or `'closed'` after a clear. The reason `'boot'` means the seat
+could not start: code the start asked (`emit.added`, the write policy)
+raised, and the raise was reported.
 
 ### Review a branch
 
@@ -563,6 +571,14 @@ handle's writes. The session has ended and nothing more is sent; `status()` read
 in this handle's place), `'exhausted'` (the outbox ran out of sequence numbers) or `'storage'`
 (a save failed, or the outcome of a write is not known: it is reported neither as saved nor as
 lost). A first read of the outbox that fails does not end the handle: see `outboxUnreadable`.
+
+`ejected` with the reason `'boot'` means the handle could not start: code the boot asked (the
+document, `emit.added`, the write policy) raised, and the raise was
+reported, or the saved writes could not be continued. `onEject` is called with `'boot'`, `acked()`
+reads `false` and `whenAcked()` rejects with `'boot'`. When the saved writes could not be continued,
+the next boot over the same outbox ends the same way. `clearOutbox()` is the way on, and it drops the
+saved writes that were pending. This handle cannot list them: `conflicts` and `unstored` read empty.
+
 Three optional fields report what was set aside:
 
 - `droppedOfflineWrites`: saved writes this build cannot send (another writer, protocol or policy
@@ -601,8 +617,9 @@ acknowledged also means stored. `agentSeat` exposes the same pair as plain funct
 
 Before the outbox has loaded, `acked()` reads `false` and `whenAcked()` waits for the load, since
 what is pending is not known yet. `whenAcked()` also rejects with `'storage'`, `'moved'` or
-`'exhausted'` once the outbox can no longer save, with `'cleared'` after `clearOutbox()`, and with `'schema'` when this client's data shape
-is older than the room's. After a storage failure or `clearOutbox()`, `acked()` reads `false`.
+`'exhausted'` once the outbox can no longer save, with `'boot'` once the handle could not start, with
+`'cleared'` after `clearOutbox()`, and with `'schema'` when this client's data shape is older than
+the room's. After a storage failure or `clearOutbox()`, `acked()` reads `false`.
 
 The same holds for writes made at the edges of a session. A write made after an eject is never
 sent, so it turns `acked()` to `false` and `whenAcked()` rejects with the terminal reason. A write
@@ -626,11 +643,18 @@ or for `acked()` to read `true`, before you close. A save in storage's hands at 
 land later, and the outbox stays whole either way: when it lands after the next tab has read the
 outbox, that tab's next save is refused and it ends `ejected` with the reason `'moved'`.
 
+A close can throw, and has closed all the same: every step of it runs, then the first error of your
+own code that it asked on the way (`emit.added`, a merge function) reaches the caller of `close()`.
+When a write could not be taken up for it, `acked()` reads `false` and `whenAcked()` rejects, for
+good. Destroying the injector reports the error instead of throwing it. Do not call `close()` from
+`emit.added` or a merge function: the sync engine refuses to be destroyed there.
+
 `closeWhenAcked()` does that wait for you: it closes once `whenAcked()`, called at that moment,
-settles, and its promise settles the same way after the close. A seat needs it for a last write:
-a seat keeps nothing on storage, so a write followed by `close()` in the same turn is never sent.
-Nothing times out. Against a relay that does not answer, or while offline, call `close()` when you
-have waited long enough. Destroying the injector still closes at once.
+settles, and its promise settles the same way after the close, or rejects with the error the close
+threw. A seat needs it for a last write: a seat keeps nothing on storage, so a write followed by
+`close()` in the same turn is never sent. Nothing times out. Against a relay that does not answer,
+or while offline, call `close()` when you have waited long enough. Destroying the injector still
+closes at once.
 
 The relay answers every write it neither echoes nor ejects, so the tail is always classified one
 round trip after a welcome. A resend of a write the room already holds comes back as `duplicate`,
@@ -709,10 +733,17 @@ one counts as a failed attempt for the reconnect backoff. A relay that never ans
 `maxTimeoutMs` leaves the client resetting the connection at that pace for as long as it lasts:
 nothing is lost, and nothing gets through. `agentSeat` takes the same option.
 
-A transport factory or a `send` that throws is reported and loses the connection, with code 1006
-and the reason `'transport'` or `'send'` (through `onDisconnect`). A callback of yours that throws
-(`onEject`, `onDisconnect`, a `direct` or signaling listener) is reported through `reportError`,
-else `console.error`, and changes nothing else.
+A transport that throws is reported and loses the connection, with code 1006 and a reason (through
+`onDisconnect`): `'transport'` for the factory, `onMessage` or `onClose`, `'send'` for `send`. What
+its `close` throws is reported and changes nothing. The reason `'raised'`, with the same code, means
+that code of yours (a merge function, `emit.added`, a watcher of the document) threw as something of
+the room came in, and the client could not take it in: it connects again and asks for the whole room.
+Where the document has it all the same, the error is reported and the connection stays. An edit whose
+`emit.added` throws every time keeps the client out of the room until it stops: each try is reported,
+the tries are spaced by the reconnect backoff, and the client heals by itself after that.
+
+A callback of yours that throws (`onEject`, `onDisconnect`, a `direct` or signaling listener) is
+reported through `reportError`, else `console.error`, and changes nothing else.
 
 ```ts
 meshSync(store, {

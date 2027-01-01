@@ -587,6 +587,26 @@ describe('session: census readiness is client-declared', () => {
     session.close();
   });
 
+  for (const pressed of [true, false])
+    it(`keeps a write made in the turn a snapshot arrives, ${pressed ? 'also while pressed' : 'and not pressed'}: it is shown and sent`, async () => {
+      const wire = scripted();
+      const { doc, session } = await direct(wire);
+      session.connect();
+      wire.push(snapshot('g1', 1));
+      await tick();
+      session.declareReady(pressed);
+      doc.update((d) => ({ ...d, count: 7 })); // not flushed: the snapshot finds it pending
+      wire.unprompted(snapshot('g1', 2));
+      await tick();
+      expect(sentEnvs(wire).map((e) => e.ops[0].path)).toEqual([['count']]);
+      expect(doc()).toEqual({ title: 'init', count: 7 });
+      expect(session.hasUnacked()).toBe(true);
+      expect(compacts(wire).filter((m) => m.ready)).toHaveLength(
+        pressed ? 1 : 0,
+      );
+      session.close();
+    });
+
   it('surfaces the compaction notice', async () => {
     const wire = scripted();
     const seen: unknown[] = [];

@@ -1154,7 +1154,7 @@ describe('meshSession over a journal: the welcome it handles', () => {
   });
 });
 
-describe('meshSession over a journal: writes emitted and never recorded', () => {
+describe('meshSession over a journal: writes of a call that threw', () => {
   it('a group whose function throws after it wrote: acked(), hasUnacked() and whenAcked() read one fact', async () => {
     const disk = storage();
     const c = await live(disk);
@@ -1167,7 +1167,7 @@ describe('meshSession over a journal: writes emitted and never recorded', () => 
     ).toThrow('boom');
     await tick();
     expect(c.doc().a).toBe(7);
-    expect(c.net.envs()).toEqual([]);
+    expect(c.net.envs()).toHaveLength(1);
     const w = watch(c.session.whenAcked());
     await tick();
     expect({
@@ -1181,7 +1181,7 @@ describe('meshSession over a journal: writes emitted and never recorded', () => 
     expect(c.session.acked()).toBe(false);
   });
 
-  it('a re-author that throws after it wrote: the write counts as never saved, also once the conflict is discarded', async () => {
+  it('a re-author that throws after it wrote: the write is sent and the conflict answered, and the error reaches the caller', async () => {
     const disk = storage();
     const c = await live(disk, { reauthorThrows: true });
     c.write({ a: 1 });
@@ -1192,9 +1192,6 @@ describe('meshSession over a journal: writes emitted and never recorded', () => 
     expect(() => c.session.conflicts()[0].reauthor()).toThrow('shell');
     await tick();
     expect(c.session.hasUnacked()).toBe(true);
-    expect(c.session.conflicts()).toHaveLength(1);
-    c.session.conflicts()[0].discard();
-    await tick();
     expect(c.session.conflicts()).toEqual([]);
     const w = watch(c.session.whenAcked());
     await tick();
@@ -1203,7 +1200,7 @@ describe('meshSession over a journal: writes emitted and never recorded', () => 
       acked: c.session.acked(),
       waiter: w.state,
     }).toEqual({ unacked: true, acked: false, waiter: 'pending' });
-    expect(c.net.envs()).toHaveLength(1);
+    expect(c.net.envs()).toHaveLength(2);
   });
 });
 

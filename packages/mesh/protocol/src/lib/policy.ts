@@ -34,6 +34,17 @@ export type PrincipalCtx = {
  *
  * Hooks also receive {@link PolicyRoomInfo}, which is how a rule can tell a room's FIRST write
  * from a later one. Only the relay knows that, so it cannot be derived inside a rule.
+ *
+ * A rule that throws has not answered. At the relay the write is then not let in, and the host hears
+ * of the error (`onPolicyError`). When `canWrite`, `validate` or `canMigrate` threw, the connection
+ * the write came on is ejected, and only that one: the writer is not banned, their other connections
+ * stay, and a client that starts again sends the write again to be judged. When `canBump` threw, the
+ * write is refused as by a denial. At the client the write is recorded and sent for the relay to
+ * judge, and the error reaches the caller.
+ *
+ * A rule answers and does nothing else. At the client it must not write the document it is asked
+ * about: a write it makes and flushes before it answers is recorded ahead of the one in question,
+ * which the relay then refuses (`'order'`).
  */
 export type OpPolicy = {
   canWrite?(
@@ -155,7 +166,8 @@ export type PolicyViolation = {
     | 'origin-mismatch';
   /** the specific failure: the well-formedness reason for `'malformed'`, the offending
    *  epoch vs the observed max for `'epoch-bump'`, the cited dot for `'unknown-citation'`,
-   *  `'unrooted'` for a `'can-migrate'` write that holds no root `set`. `'origin-mismatch'` is
+   *  `'unrooted'` for a `'can-migrate'` write that holds no root `set`,
+   *  `'threw'` when the rule threw instead of answering. `'origin-mismatch'` is
    *  an envelope under another origin than the one its connection said hello with in the room. */
   readonly detail?: string;
   readonly path?: readonly Key[];

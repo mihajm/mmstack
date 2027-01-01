@@ -57,6 +57,11 @@ export type SessionJournal = {
    * reason names that record.
    */
   submit(group: readonly JournalRecord[]): Promise<void> | null;
+  /**
+   * Folds a record into `state()` ahead of the group it will be submitted in; `submit` then does not
+   * fold it a second time, and `durable()` gets it with that group. Records nothing, and tells nobody.
+   */
+  stage(record: JournalRecord): void;
   /** Whether a submitted `write` or `seed` record has not landed yet. */
   ownUnlanded(): boolean;
   /** Whether any submitted group has not landed yet. */
@@ -142,6 +147,9 @@ export function sessionJournal(
   const endCbs = new Set<(end: SessionJournalEnd) => void>();
   const changeCbs = new Set<() => void>();
 
+  // folded into `mem` already, and in no group yet
+  const staged = new Set<JournalRecord>();
+
   const quiet = (): boolean => closed || end !== null;
 
   const changed = (): void => {
@@ -172,6 +180,16 @@ export function sessionJournal(
   return {
     state: () => mem,
     durable: () => dur,
+    stage: (record) => {
+      // a record that cannot be read back or folded ends the journal at its submission
+      if (quiet() || wipe || !isJournalRecord(record)) return;
+      try {
+        mem = foldJournal(mem, record);
+        staged.add(record);
+      } catch {
+        // the submission folds it again, and gives the reason
+      }
+    },
     submit: (group) => {
       if (quiet() || wipe || failedNow()) return null;
       const unreadable = group.find((r) => !isJournalRecord(r));
@@ -184,13 +202,15 @@ export function sessionJournal(
       }
       let next = mem;
       try {
-        for (const r of group) next = foldJournal(next, r);
+        for (const r of group)
+          if (!staged.delete(r)) next = foldJournal(next, r);
       } catch (e) {
         finish({ kind: 'storage', reason: reasonOf(e) });
         return null;
       }
       mem = next;
-      const after = next;
+      // a state that holds records of no group yet is not what storage will hold
+      const after = staged.size ? null : next;
       const own = group.some(holdsOwnEnvelope);
       if (own) unlandedOwn++;
       unlanded++;
@@ -202,7 +222,7 @@ export function sessionJournal(
           holding.delete(n);
           if (own) unlandedOwn--;
           unlanded--;
-          dur = after;
+          dur = after ?? group.reduce(foldJournal, dur);
           landedCount++;
           changed();
         },

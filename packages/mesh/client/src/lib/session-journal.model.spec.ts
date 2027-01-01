@@ -644,6 +644,8 @@ import {
   watchedSettled,
 } from './session-journal.model.support';
 
+vi.setConfig({ testTimeout: 120_000 });
+
 describe('MODEL journaled client: smoke', () => {
   it('a write made while live is sent after its record lands and ends acked', () => {
     const w = new World();

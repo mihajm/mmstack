@@ -1,3 +1,4 @@
+import type { OpPolicy } from '@mmstack/mesh-protocol';
 import {
   createJournal,
   diffOps,
@@ -327,6 +328,31 @@ export async function openSessionJournal(
   return opened;
 }
 
+/**
+ * `policy` for a boot, which has no caller to throw to: a rule that throws has given no answer, so
+ * the error is reported and the write goes to the relay, which judges it.
+ */
+export function bootPolicy(
+  policy: OpPolicy | undefined,
+  isBooting: () => boolean,
+  report: (error: unknown) => void,
+): OpPolicy | undefined {
+  if (!policy) return undefined;
+  const answer = (ask: () => boolean): boolean => {
+    if (!isBooting()) return ask();
+    try {
+      return ask();
+    } catch (error) {
+      report(error);
+      return true;
+    }
+  };
+  return {
+    canWrite: (...a) => answer(() => policy.canWrite?.(...a) ?? true),
+    validate: (...a) => answer(() => policy.validate?.(...a) ?? true),
+  };
+}
+
 /** Whether a journal's state holds nothing pending and no held conflict. */
 export const holdsNothingOutstanding = (s: JournalState): boolean =>
   pendingEnvelopes(s).length === 0 && heldConflicts(s).length === 0;
@@ -344,14 +370,17 @@ export function judgeIncompatible(
   if (!origin) return 0;
   const bad = pendingEnvelopes(s).filter((env) => !sendable(env));
   if (!bad.length) return 0;
-  void journal.submit(
-    bad.map((env): JournalRecord => ({
-      k: 'judged',
-      origin,
-      version: env.version,
-      verdict: 'incompatible',
-    })),
-  );
+  // a journal closed before the verdict is stored rejects it
+  journal
+    .submit(
+      bad.map((env): JournalRecord => ({
+        k: 'judged',
+        origin,
+        version: env.version,
+        verdict: 'incompatible',
+      })),
+    )
+    ?.catch(() => undefined);
   return bad.length;
 }
 

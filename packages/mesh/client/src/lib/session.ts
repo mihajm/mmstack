@@ -100,6 +100,9 @@ export type MeshConflict = {
    * that loses its fold, leaves the store as it was. The answer and the new write are stored
    * together: after a crash either both are there or neither is. A write made before the call is
    * not part of them: it is recorded on its own, first. False when the re-author emitted nothing.
+   * When application code throws meanwhile (a watcher of the document, another subscriber of the
+   * engine), the error reaches the caller, and a write the engine took is stored with the answer all
+   * the same: read `conflicts()` to tell whether it is answered.
    */
   reauthor(): boolean;
 };
@@ -248,7 +251,10 @@ export type MeshSessionHooks = {
   onTerminal?(state: 'ejected' | 'closed', reason?: string): void;
   /**
    * The transport factory or a transport's `send` threw. The session treats it as a lost connection
-   * and reconnects; the error is handed here to be reported. A hook that threw is reported here too.
+   * and reconnects; the error is handed here to be reported. A hook that threw is reported here too,
+   * and so is application code the engine asked as something of the room came in (a fold, the clock,
+   * `emit.added`). When the room's write was not taken for that, or a welcome not installed, the
+   * session reconnects and asks for a snapshot.
    */
   onCallbackError?(error: unknown): void;
   /** The listed conflicts changed (a write judged, discarded or re-authored, once that is stored). */
@@ -280,8 +286,9 @@ export type MeshSessionOptions<T extends object> = {
   readonly schemaVersion?: number;
   /**
    * Write a conflict's raw ops again (a new write citing the current state), on the shell's store;
-   * with `bump`, as an authority override. It must emit synchronously through `sync`. Without it a
-   * conflict can only be discarded.
+   * with `bump`, as an authority override. It must emit synchronously through `sync`, and hand it
+   * `intent.raws` itself, not a copy: that is how the new write is known when the call throws.
+   * Without it a conflict can only be discarded.
    */
   readonly reauthor?: (intent: Intent) => void;
   readonly reconnect?: { readonly maxDelayMs?: number };
@@ -319,9 +326,9 @@ export type MeshSession = {
   lastSeq(): number;
   /**
    * Some own write is neither acknowledged nor judged on storage, or a write recorded in this boot
-   * has not reached storage yet. A held conflict is judged and does not count. True for good once a
-   * write is made that is never recorded, so never sent: after the session ended, or inside a
-   * {@link MeshSession.recordTogether} or a re-author that threw. False after `clear()`.
+   * has not reached storage yet, or the engine took a write that is not recorded yet. A held conflict
+   * is judged and does not count. True for good once a write is made that is never recorded, so never
+   * sent: one the policy refused, or one made after the session ended. False after `clear()`.
    */
   hasUnacked(): boolean;
   /**
@@ -386,8 +393,11 @@ export type MeshSession = {
   /**
    * Records every write `fn` makes through the engine as one group, after what is recorded already:
    * the writes are stored together or not at all. A write the emit-side policy refuses ends the
-   * session as any write does, and then none of them is recorded; nor is any when `fn` throws, and
-   * what it wrote then stays outstanding for good. `fn` makes writes; it does not answer a conflict.
+   * session as any write does, and then none of them is recorded. When `fn` throws, the error reaches
+   * the caller and what the engine had taken of its writes is recorded all the same, as one group. An
+   * edit the engine could not take up before the call ended (its `emit.added` or its clock threw each
+   * time) is not in the group: it goes out later, as a write of its own. `fn` makes writes; it does
+   * not answer a conflict.
    */
   recordTogether(fn: () => void): void;
   close(): void;
@@ -416,6 +426,8 @@ type Ending = {
 };
 
 type Waiter = { resolve: () => void; reject: (cause: Error) => void };
+
+type OwnWrite = Extract<JournalRecord, { k: 'write' }>;
 
 type Installed = JournalBinding & { landed: boolean };
 
@@ -522,7 +534,12 @@ export function meshSession<T extends object>(
   const ingestOwn = (env: OpEnvelope): void => {
     admitLocal(admission, env, gen?.preCutMax);
     cover.ingest(env);
-    collectAt(env);
+    try {
+      collectAt(env);
+    } catch {
+      // collecting changes no value, so it never keeps a write from its record: an engine that
+      // refuses it (in a scope it has stopped) collects there at the next write or install
+    }
   };
   let announcedInst: string | undefined;
   // what the last welcome said of the room, for the emit-side policy
@@ -558,7 +575,7 @@ export function meshSession<T extends object>(
   let transport: MeshTransport | null = null;
   let attempts = 0;
   let reconnectTimer: unknown;
-  let unsubs: (() => void)[] = [];
+  const unsubs: (() => void)[] = [];
   let closed = false;
   let connected = false;
   // a `direct` frame and a room envelope wait for the welcome of their connection
@@ -594,8 +611,33 @@ export function meshSession<T extends object>(
     readonly group: number;
   };
   let refusals: Refusal[] = [];
-  // a re-author's emission joins the group of its answer; held writes join one group
-  let capture: JournalRecord[] | null = null;
+  // a call whose writes are one group. A write belongs to it by its number: `from` is the last one
+  // taken before the call, `to` the last one taken by its end. The group is closed, so recorded,
+  // once the write of number `to` is told; until then the call stays here
+  type Call = {
+    readonly from: number;
+    to: number;
+    readonly caught: OwnWrite[];
+    /** The version of the conflict it answers. */
+    readonly answers?: number;
+    /** Its writes count in the journal's state as they are told. */
+    readonly isStaged: boolean;
+    readonly close: (caught: readonly OwnWrite[]) => void;
+  };
+  const calls: Call[] = [];
+  let running: Call | null = null;
+  // the highest own number told to this session, against the highest the engine took
+  let heard = state().versionHigh;
+  // `ownAtRelease`: once the engine is let go, what it takes is no write of this session
+  let ownAtRelease: number | null = null;
+  const own = (): number => ownAtRelease ?? sync.watermark()[sync.origin] ?? 0;
+  const releaseEngine = (): void => {
+    ownAtRelease ??= own();
+    unsubLocal();
+  };
+  // the engine took a write that is not recorded yet
+  const untold = (): boolean =>
+    own() > heard || calls.some((c) => c.caught.length > 0);
   let lastConflicts = '';
 
   // every way control enters the session is one step; a message or a close that arrives while a
@@ -644,7 +686,15 @@ export function meshSession<T extends object>(
     pendingEnvelopes(durable()).length === 0 && !journal.ownUnlanded();
   // a write that was emitted and never recorded is outstanding for good
   const outstanding = (): boolean =>
-    unsaved > 0 || !settledDurably() || heldConflicts(durable()).length > 0;
+    unsaved > 0 ||
+    untold() ||
+    !settledDurably() ||
+    heldConflicts(durable()).length > 0;
+
+  // a write taken after the ending and not told is as unsaved as one that was
+  const endFailure = (): Error | undefined =>
+    ackFailure ??
+    (untold() ? new Error(ending?.reason ?? 'closed') : undefined);
 
   const lostConflictsHidden = (s: JournalState): readonly number[] =>
     !s.lost || offeredAtLoss.has(s.lost.version) ? [] : s.lost.conflicts;
@@ -697,11 +747,16 @@ export function meshSession<T extends object>(
         reconnectTimer = undefined;
       }
       forgetHellos();
-      for (const unsub of unsubs.splice(0)) unsub();
+      unlisten();
       // after a close the shell destroys the engine; after an eject a later write still counts
-      if (state === 'closed') unsubLocal();
+      if (state === 'closed') releaseEngine();
       heldDirects = [];
-      transport?.close();
+      try {
+        transport?.close();
+      } catch (error) {
+        // the ending goes on: the waiters are still owed their answer
+        hooks.onCallbackError?.(error);
+      }
       transport = null;
       installed = null;
       peers = new Map();
@@ -713,6 +768,10 @@ export function meshSession<T extends object>(
     } finally {
       inEnding = false;
     }
+  };
+
+  const unlisten = (): void => {
+    for (const unsub of unsubs.splice(0)) reported(unsub);
   };
 
   // the data shape is older than the room's: the session ends, nothing is judged or reported
@@ -784,9 +843,18 @@ export function meshSession<T extends object>(
   /** Send the census flag when the member's readiness (or its generation) changed. */
   const declare = (): void => {
     const inst = heldInstance();
-    if (!inst || !transport || !welcomedHere || quiet()) return;
+    // a flush in the middle of an install would record a write that is not on the install's list,
+    // and the snapshot would then remove it from the store; the welcome declares at its end
+    if (installing || !inst || !transport || !welcomedHere || quiet()) return;
     // the op log is flushed before readiness is computed
-    if (pressed) sync.flush();
+    let isTold = true;
+    if (pressed)
+      try {
+        sync.flush();
+      } catch (error) {
+        isTold = false;
+        hooks.onCallbackError?.(error);
+      }
     if (quiet() || !transport) return;
     // beside the member's own rule: live, no snapshot owed, no group on its way to storage
     const ready =
@@ -796,10 +864,12 @@ export function meshSession<T extends object>(
         replaying: !installed?.landed,
         outstanding:
           unsaved +
+          (untold() ? 1 : 0) +
           pendingEnvelopes(durable()).length +
           (journal.ownUnlanded() ? 1 : 0),
       }) &&
       status === 'live' &&
+      isTold &&
       !suspended &&
       !owed &&
       !journal.inFlight();
@@ -901,7 +971,9 @@ export function meshSession<T extends object>(
       }));
   };
 
+  // a conflict whose answer is under way takes no second one
   const isOffered = (version: number): boolean =>
+    !calls.some((c) => c.answers === version) &&
     offered().some((c) => c.env.version === version);
 
   const conflicts = (): readonly MeshConflict[] =>
@@ -923,7 +995,7 @@ export function meshSession<T extends object>(
       reauthor: () =>
         step(() => {
           if (
-            capture !== null ||
+            running !== null ||
             !usable() ||
             !opt.reauthor ||
             !isOffered(c.env.version)
@@ -932,36 +1004,37 @@ export function meshSession<T extends object>(
           if (validateOps(c.intent.raws) !== null) return false;
           // a write made before the call is recorded on its own, not as part of the answer
           sync.flush();
-          if (!usable()) return false;
-          const caught: JournalRecord[] = [];
-          capture = caught;
-          let threw = true;
-          try {
-            opt.reauthor(c.intent);
-            sync.flush();
-            threw = false;
-          } finally {
-            capture = null;
-            if (threw) neverSaved(caught);
-          }
-          const first = caught[0];
-          if (!usable()) {
-            neverSaved(caught);
-            return false;
-          }
-          if (!first || first.k !== 'write') return false;
-          for (const r of caught) if (r.k === 'write') ingestOwn(r.env);
-          void submit([
-            {
-              k: 'answered',
-              origin: c.env.origin,
-              version: c.env.version,
-              how: 'reauthor',
-              replacement: first.env.version,
+          // that flush can end the session, or record an earlier answer to this conflict
+          if (!usable() || !isOffered(c.env.version)) return false;
+          let isDone = false;
+          let isAnswered = false;
+          const { raised, isOpen } = inCall(
+            () => {
+              opt.reauthor?.(c.intent);
+              isDone = true;
             },
-            ...caught,
-          ]);
-          return true;
+            (caught) => {
+              // the replacement carries the very ops the shell was handed. A shell that copied them
+              // is read by position, and only when its call returned
+              const replacement =
+                caught.find((x) => x.intent.raws === c.intent.raws) ??
+                (isDone ? caught[0] : undefined);
+              const isStored = recordWrites(
+                caught,
+                replacement && {
+                  k: 'answered',
+                  origin: c.env.origin,
+                  version: c.env.version,
+                  how: 'reauthor',
+                  replacement: replacement.env.version,
+                },
+              );
+              isAnswered = isStored && !!replacement;
+            },
+            { answers: c.env.version, isStaged: true },
+          );
+          if (raised) throw raised.error;
+          return isAnswered || isOpen;
         }),
     }));
 
@@ -1002,6 +1075,18 @@ export function meshSession<T extends object>(
   // the group holding a refusal's verdict has landed, as the journal counts its landings
   const refusalStored = (r: Refusal): boolean => journal.landed() >= r.group;
 
+  // what a waiter is told as things stand, null while it waits. Telling one runs nothing before the
+  // next is told, so one answer holds for all of them
+  const waiterAnswer = (): ((w: Waiter) => void) | null => {
+    if (ending) {
+      const failure = endFailure();
+      return failure ? (w) => w.reject(failure) : (w) => w.resolve();
+    }
+    const [held] = offered();
+    if (held) return (w) => w.reject(new Error(`conflict: ${held.cause}`));
+    return outstanding() ? null : (w) => w.resolve();
+  };
+
   const settleWaiters = (): void => {
     // a clear begun rejected every waiter at its call, and rejects each one asked since at once
     if (clearing !== null && !ending) return;
@@ -1014,19 +1099,11 @@ export function meshSession<T extends object>(
       for (const w of pending) w.reject(new Error(`refused: ${r.reason}`));
     }
     if (!waiters.length) return;
-    const keep: Waiter[] = [];
-    const listed = offered();
-    for (const w of waiters) {
-      if (ending) {
-        if (ackFailure) w.reject(ackFailure);
-        else w.resolve();
-      } else if (listed.length) {
-        w.reject(new Error(`conflict: ${listed[0].cause}`));
-      } else if (!outstanding()) {
-        w.resolve();
-      } else keep.push(w);
-    }
-    waiters = keep;
+    const answer = waiterAnswer();
+    if (!answer) return;
+    const pending = waiters;
+    waiters = [];
+    for (const w of pending) answer(w);
   };
 
   // the continuation after every change: release what storage allows, settle waiters, tell the shell
@@ -1080,6 +1157,65 @@ export function meshSession<T extends object>(
     unsaved += caught.length;
     if (ending) ackFailure ??= new Error(ending.reason);
     release();
+  };
+
+  // own writes that belong together, recorded as one group, after the answer they are part of
+  const recordWrites = (
+    caught: readonly OwnWrite[],
+    answer?: JournalRecord,
+  ): boolean => {
+    if (!caught.length) return false;
+    if (!usable()) {
+      neverSaved(caught);
+      return false;
+    }
+    for (const w of caught) ingestOwn(w.env);
+    void submit(answer ? [answer, ...caught] : caught);
+    return true;
+  };
+
+  const closeCall = (call: Call): void => {
+    calls.splice(calls.indexOf(call), 1);
+    call.close(call.caught);
+  };
+
+  /**
+   * Runs `fn`; the numbers the engine took meanwhile are its group. A raise changes nothing of that:
+   * what `fn` left untold is told by one more flush, and what is untold after it keeps the group open.
+   */
+  const inCall = (
+    fn: () => void,
+    close: Call['close'],
+    how: Pick<Call, 'answers' | 'isStaged'>,
+  ): { raised?: { readonly error: unknown }; isOpen: boolean } => {
+    const call: Call = {
+      ...how,
+      from: own(),
+      to: Number.POSITIVE_INFINITY,
+      caught: [],
+      close,
+    };
+    calls.push(call);
+    running = call;
+    let raised: { readonly error: unknown } | undefined;
+    try {
+      fn();
+      sync.flush();
+    } catch (error) {
+      raised = { error };
+      try {
+        sync.flush();
+      } catch {
+        // the first raise stands
+      }
+    } finally {
+      running = null;
+    }
+    call.to = own();
+    const isOpen =
+      usable() && (call.caught.at(-1)?.env.version ?? call.from) < call.to;
+    if (!isOpen) closeCall(call);
+    return { raised, isOpen };
   };
 
   // a group is submitted; a verdict in it that is not a conflict rejects the waiters pending once
@@ -1232,6 +1368,17 @@ export function meshSession<T extends object>(
     env.schemaVersion !== undefined &&
     env.schemaVersion > opt.schemaVersion;
 
+  // false when it raised, which is reported
+  const reported = (fn: () => void): boolean => {
+    try {
+      fn();
+      return true;
+    } catch (error) {
+      hooks.onCallbackError?.(error);
+      return false;
+    }
+  };
+
   /** One relay delivery; true when it broke its origin's order, so a snapshot is now owed. */
   const applyRemote = (env: SeqEnvelope): boolean => {
     if (closed) return false; // a delta welcome keeps iterating after an eject — nothing lands past it
@@ -1254,7 +1401,7 @@ export function meshSession<T extends object>(
     }
     // an envelope the engine will drop is handed to it for the drop alone: it is no delivery
     if (env.proto !== OP_PROTO_VERSION || validateEnvelope(env) !== null) {
-      sync.receive(env);
+      reported(() => sync.receive(env));
       return false;
     }
     const verdict = admitLocal(admission, env, gen?.preCutMax);
@@ -1265,31 +1412,75 @@ export function meshSession<T extends object>(
       return true;
     }
     cover.ingest(env);
-    sync.receive(env);
-    collectAt(env);
+    // a raise leaves the envelope taken whole or not at all, and the number says which. One that was
+    // not taken is not sent again: a snapshot holds it
+    if (
+      !reported(() => sync.receive(env)) &&
+      (sync.watermark()[env.origin] ?? -1) < env.version
+    ) {
+      giveUp(transport);
+      return false;
+    }
+    reported(() => collectAt(env));
     hooks.onRemote?.({ seq: env.seq, writer: env.writer, ops: env.ops });
     return false;
   };
 
-  /** Hydrate the op engine from `registers` with `pending` own writes re-applied over them. */
+  // whether the engine took a snapshot, asked only after a raise: it takes one whole or not at all
+  // and does not say which. Its applied frontier cannot tell, as it keeps what a snapshot removed
+  const isTaken = (
+    registers: readonly RegisterCheckpoint[],
+    pending: readonly OpEnvelope[],
+  ): boolean => {
+    const asked = createConvergingApply();
+    asked.load(registers);
+    for (const env of pending) asked.ingest(env, { local: true });
+    const live = (of: Pick<OpSync<T>, 'liveUnder'>): string =>
+      JSON.stringify(
+        of
+          .liveUnder([])
+          .map((r) =>
+            JSON.stringify([
+              r.path,
+              r.siblings.map((s) => [s.hlc.p, s.hlc.l, s.origin].join()).sort(),
+            ]),
+          )
+          .sort(),
+      );
+    return live(sync) === live(asked);
+  };
+
+  /**
+   * Hydrate the op engine from `registers` with `pending` own writes re-applied over them. What
+   * application code raised once the engine had taken them is returned: the snapshot is installed.
+   */
   const hydrateWith = (
     registers: readonly RegisterCheckpoint[],
     wm: Readonly<Record<string, number>>,
     pending: readonly OpEnvelope[],
-  ): void => {
+  ): { readonly error: unknown } | undefined => {
     const conv = createConvergingApply({ policies: opt.policies });
     conv.load(registers);
     // own origins are left out of the watermark: exactly `pending` is re-applied, nothing else
     const theirs: Record<string, number> = {};
     for (const [o, v] of Object.entries(wm))
       if (!ownOrigins.has(o)) theirs[o] = v;
-    sync.hydrate(
-      { root: conv.materialize() as T, registers: [...registers], wm: theirs },
-      pending,
-    );
+    const root = conv.materialize() as T;
+    let raised: { readonly error: unknown } | undefined;
+    try {
+      sync.hydrate({ root, registers: [...registers], wm: theirs }, pending);
+    } catch (error) {
+      if (!isTaken(registers, pending)) throw error;
+      raised = { error };
+    }
     // a snapshot from a relay that collected less than this client may (or none at all) holds what
     // no later write here would reach
-    sync.settle(bound());
+    try {
+      sync.settle(bound());
+    } catch (error) {
+      raised ??= { error };
+    }
+    return raised;
   };
 
   const eligible = (
@@ -1357,19 +1548,13 @@ export function meshSession<T extends object>(
     return registers;
   };
 
-  // the seed of a room that is empty: one root `set` of the store as it stands, through the engine,
-  // checked by the emit-side policy as a seed; null when the policy ended the session
-  const mintSeed = (): OpEnvelope | null => {
-    const caught: JournalRecord[] = [];
-    capture = caught;
-    try {
-      sync.seed();
-    } finally {
-      capture = null;
-    }
-    if (closed) return null;
-    const r = caught.find((x) => x.k === 'write' && x.env.seed === true);
-    return r && r.k === 'write' ? r.env : null;
+  // an install reads the journal, so every write the engine took is recorded first
+  const recordAll = (): void => {
+    sync.flush();
+    if (!quiet() && untold())
+      throw new Error(
+        `[@mmstack/mesh] the room's state arrived while a subscriber of the engine was being told of a write of this client, after another subscriber threw. It is not installed over writes that are not recorded yet: the session connects again and asks for it.`,
+      );
   };
 
   /**
@@ -1380,8 +1565,8 @@ export function meshSession<T extends object>(
    */
   const emptyWelcome = (msg: WelcomeMsg, carriedRefused: number[]): boolean => {
     if (msg.mode === 'snapshot') takeGeneration(msg);
-    // the op log is flushed before the seed is minted, so what it held is carried
-    sync.flush();
+    // so what the op log held is carried by the seed
+    recordAll();
     if (quiet()) return false;
     const s = state();
     const ps = s.seed;
@@ -1424,19 +1609,42 @@ export function meshSession<T extends object>(
             : (s.lost?.conflicts ?? [])
           : [];
       const conflicts = [...new Set([...old, ...carriedRefused])];
-      const env = mintSeed();
-      if (!env) return false;
-      ingestOwn(env);
-      seededHere.add(env.version);
-      group.push({
-        k: 'seed',
-        env,
-        carried: tail,
-        conflicts,
-        ...(opt.schemaVersion !== undefined
-          ? { schema: opt.schemaVersion }
-          : {}),
-      });
+      // the seed of a room that is empty: one root `set` of the store as it stands, through the
+      // engine, checked by the emit-side policy as a seed. A write the engine took up before it in
+      // the same call is carried; one told late is recorded with its adoption all the same
+      let isInstalled = false;
+      const { raised } = inCall(
+        () => sync.seed(),
+        (caught) => {
+          const at = caught.findIndex((w) => w.env.seed === true);
+          if (at < 0 || !usable()) {
+            recordWrites(caught);
+            return;
+          }
+          const { env } = caught[at];
+          const older = caught.slice(0, at);
+          for (const w of caught) ingestOwn(w.env);
+          seededHere.add(env.version);
+          group.push(
+            ...older,
+            {
+              k: 'seed',
+              env,
+              carried: [...tail, ...older.map((w) => w.env.version)],
+              conflicts,
+              ...(opt.schemaVersion !== undefined
+                ? { schema: opt.schemaVersion }
+                : {}),
+            },
+            ...caught.slice(at + 1),
+          );
+          if (installing) isInstalled = submitInstall(msg, group);
+          else void record(group);
+        },
+        { isStaged: false },
+      );
+      if (raised && !quiet()) hooks.onCallbackError?.(raised.error);
+      return isInstalled;
     }
     return submitInstall(msg, group);
   };
@@ -1447,6 +1655,9 @@ export function meshSession<T extends object>(
    * replaces the store with its registers and replays exactly the writes that continue.
    */
   const install = (msg: WelcomeMsg): boolean => {
+    // so what the op log held is replayed
+    recordAll();
+    if (quiet()) return false;
     const s = state();
     const snapshot = msg.mode === 'snapshot';
     const registers = snapshot ? takeGeneration(msg) : undefined;
@@ -1456,6 +1667,7 @@ export function meshSession<T extends object>(
     const acks: JournalRecord[] = [];
     const verdicts: JournalRecord[] = [];
     let skip = new Set<number>();
+    let replaced: readonly number[] = [];
     // a seed lost to the relay meets a welcome that is not empty: the store is replaced, so what it
     // carried and the writes recorded behind it are discarded here, receipts first
     const lost = lostParked(s);
@@ -1480,8 +1692,7 @@ export function meshSession<T extends object>(
         // a snapshot of a room that is not empty replaces the store outright: the seed and what it
         // parks are not replayed over it
         if (snapshot) {
-          replacedFor.add(ps.version);
-          for (const v of unnamed) outOfStore.add(v);
+          replaced = [ps.version, ...unnamed];
         }
       } else {
         verdicts.push(
@@ -1537,19 +1748,27 @@ export function meshSession<T extends object>(
     if (!submitInstall(msg, [adoptedRec(msg, own), ...acks, ...verdicts]))
       return false;
     sync.adopt(msg.instance);
-    if (snapshot && registers) hydrateWith(registers, msg.wm, replay);
+    const raised =
+      snapshot && registers
+        ? hydrateWith(registers, msg.wm, replay)
+        : undefined;
+    // the store no longer holds the seed, nor what it parks
+    const [seed, ...parkedOut] = replaced;
+    if (seed !== undefined) replacedFor.add(seed);
+    for (const v of parkedOut) outOfStore.add(v);
+    if (raised) hooks.onCallbackError?.(raised.error);
     return true;
   };
 
   // a snapshot welcome of the held lineage that would install an earlier state: an older generation,
-  // or the installed one older than its snapshot or than traffic already delivered. Before this boot
-  // installed anything only the generation the journal holds is compared. Another lineage is a room
-  // created anew, never fenced
+  // or the installed one older than its snapshot or than traffic already delivered. Where this boot
+  // has not installed the generation the journal holds (it installed nothing yet, or its install
+  // raised), only that binding is compared. Another lineage is a room created anew, never fenced
   const earlierState = (msg: SnapshotWelcome): boolean => {
     const held = state().gen;
     if (!held || held.lineage !== msg.lineage) return false;
     const verdict = welcomeVerdict(
-      gen
+      gen?.instance === held.instance
         ? { index: gen.index, instance: gen.instance, seq: gen.seq, maxSeq }
         : { index: held.index, instance: held.instance, seq: 0, maxSeq: 0 },
       msg,
@@ -1630,13 +1849,23 @@ export function meshSession<T extends object>(
         }
         // an empty welcome is a snapshot welcome first: everything above applies to it
         installing = true;
-        let ok: boolean;
+        const before = { gen, admission, cover };
+        let ok = false;
         try {
           ok = msg.empty ? emptyWelcome(msg, carriedRefused) : install(msg);
+        } catch (error) {
+          hooks.onCallbackError?.(error);
         } finally {
           installing = false;
         }
-        if (!ok || quiet()) return;
+        if (quiet()) return;
+        if (!ok) {
+          // the document is the one from before the welcome, and still shows what was refused
+          ({ gen, admission, cover } = before);
+          for (const v of carriedRefused) inStore.add(v);
+          giveUp(t);
+          return;
+        }
         suspended = false;
         if (rid !== undefined) {
           // an answered hello starts both ladders again
@@ -1644,7 +1873,11 @@ export function meshSession<T extends object>(
           attempts = 0;
         }
         if (msg.mode === 'delta')
-          for (const env of msg.envs) if (applyRemote(env)) raiseOwed();
+          for (const env of msg.envs) {
+            if (applyRemote(env)) raiseOwed();
+            // the connection was given up: the rest is in the snapshot the next one asks for
+            if (transport !== t) return;
+          }
         // a delta can end the session (a newer data shape): never revive to live
         if (quiet()) return;
         hooks.onSynced?.();
@@ -1717,7 +1950,7 @@ export function meshSession<T extends object>(
         terminal('ejected', msg.reason);
         return;
       case 'settled':
-        sync.settle(msg.settled);
+        reported(() => sync.settle(msg.settled));
         cover.settle(msg.settled);
         return;
       case 'compaction':
@@ -1791,14 +2024,19 @@ export function meshSession<T extends object>(
   const reset = (why: 'timeout' | 'displaced' | 'counter'): void => {
     const t = transport;
     if (!t || quiet()) return;
-    for (const unsub of unsubs.splice(0)) unsub();
-    t.close();
-    lost(1000, why);
+    unlisten();
+    reported(() => t.close());
+    // the reporter can end the session or replace the transport
+    if (t === transport) lost(1000, why);
   };
 
-  // the application's transport threw: its connection is given up and a reconnect scheduled
-  const broken = (t: MeshTransport | null, why: 'transport' | 'send'): void => {
-    for (const unsub of unsubs.splice(0)) unsub();
+  // the application's transport threw, or its code did as something of the room came in: the
+  // connection is given up and a reconnect scheduled
+  const broken = (
+    t: MeshTransport | null,
+    why: 'transport' | 'send' | 'raised',
+  ): void => {
+    unlisten();
     try {
       t?.close();
     } catch {
@@ -1807,12 +2045,23 @@ export function meshSession<T extends object>(
     lost(1006, why);
   };
 
+  // application code raised as something of the room came in: the document lacks it, so the room is
+  // asked for whole by the next connection. The ladder spaces the tries when the raise comes back
+  const giveUp = (t: MeshTransport | null): void => {
+    if (quiet()) return;
+    if (!t || t !== transport) return raiseOwed();
+    owed = true;
+    broken(t, 'raised');
+  };
+
   const connect = (): void => {
     if (quiet()) return;
-    for (const unsub of unsubs.splice(0)) unsub();
+    unlisten();
     // a transport still held is closed once nothing listens to it, so its close is not a loss
-    transport?.close();
+    const old = transport;
     transport = null;
+    if (old) reported(() => old.close());
+    if (quiet()) return;
     let t: MeshTransport;
     try {
       t = opt.transport();
@@ -1821,7 +2070,7 @@ export function meshSession<T extends object>(
       return broken(null, 'transport');
     }
     // the factory can end the session or begin a clear: the new transport is not taken up
-    if (quiet()) return t.close();
+    if (quiet()) return void reported(() => t.close());
     transport = t;
     connected = true;
     welcomedHere = false;
@@ -1835,78 +2084,102 @@ export function meshSession<T extends object>(
     heldDirects = [];
     // a replaced transport was welcomed, this one is not yet
     if (status === 'live') setStatus('reconnecting');
-    unsubs = [
-      t.onMessage((msg) =>
-        arrive(() => {
-          if (closed || transport !== t || msg.room !== opt.room) return;
-          if (msg.t === 'direct') {
-            receiveDirect(msg);
-            return;
-          }
-          const before = ending;
-          handle(msg);
-          // an eject or a reject that ended the session is still handed on: it is the ending's own
-          const own =
-            before === null &&
-            (msg.t === 'reject' || msg.t === 'eject') &&
-            ending?.reason === msg.reason;
-          if (told()) hooks.onMessage?.(msg);
-          else if (own)
-            try {
-              opt.hooks.onMessage?.(msg);
-            } catch (error) {
-              reportTo(opt.hooks, error);
+    try {
+      unsubs.push(
+        t.onMessage((msg) =>
+          arrive(() => {
+            if (closed || transport !== t || msg.room !== opt.room) return;
+            if (msg.t === 'direct') {
+              receiveDirect(msg);
+              return;
             }
-        }),
-      ),
-      t.onClose((code, reason) =>
-        arrive(() => {
-          if (closed || transport !== t) return;
-          lost(code, reason);
-        }),
-      ),
-    ];
+            const before = ending;
+            handle(msg);
+            // an eject or a reject that ended the session is still handed on: it is the ending's own
+            const own =
+              before === null &&
+              (msg.t === 'reject' || msg.t === 'eject') &&
+              ending?.reason === msg.reason;
+            if (told()) hooks.onMessage?.(msg);
+            else if (own)
+              try {
+                opt.hooks.onMessage?.(msg);
+              } catch (error) {
+                reportTo(opt.hooks, error);
+              }
+          }),
+        ),
+      );
+      unsubs.push(
+        t.onClose((code, reason) =>
+          arrive(() => {
+            if (closed || transport !== t) return;
+            lost(code, reason);
+          }),
+        ),
+      );
+    } catch (error) {
+      hooks.onCallbackError?.(error);
+      if (transport === t) broken(t, 'transport');
+      return;
+    }
     // a boot sends nothing before its welcome
     sendHello();
   };
 
   const unsubLocal = sync.subscribe((env, ctx) =>
     step(() => {
+      heard = Math.max(heard, env.version);
+      let raised: { readonly error: unknown } | undefined;
+      if (usable()) {
+        let violation: PolicyViolation | null = null;
+        try {
+          violation = checkEnvelope(
+            opt.policy,
+            env,
+            { ...opt.ctx, writer: opt.writer },
+            opt.room,
+            // the last sequence this client observed; it can only lag the relay's, so a rule that
+            // keys off an empty room is at worst more permissive here than it is at the relay
+            { seq: lastSeq, empty: lastEmpty },
+          );
+        } catch (error) {
+          // a rule that throws has given no answer: the write goes to the relay, which judges it,
+          // and the caller hears the error
+          raised = { error };
+        }
+        if (violation && usable()) {
+          // same outcome the relay's own check would produce one hop later: the emit-side
+          // check is an optimization, never the enforcement
+          unsaved++;
+          hooks.onLocalReject?.(violation);
+          terminal('ejected', violation.reason);
+          return;
+        }
+      }
       if (!usable()) {
         // nothing is recorded after the session ended: the write is never sent
         unsaved++;
         ackFailure ??= new Error(ending?.reason ?? 'closed');
         release();
-        return;
+      } else {
+        // the intent the engine stamped this envelope from; without one its baseline is unknown, so
+        // it is never read as a bump
+        const intent: Intent = ctx?.raws
+          ? { raws: ctx.raws, bump: !!ctx.bump }
+          : intentOf(env, () => Number.POSITIVE_INFINITY);
+        const write: OwnWrite = { k: 'write', env, intent };
+        const call = calls.find(
+          (c) => env.version > c.from && env.version <= c.to,
+        );
+        if (!call) recordWrites([write]);
+        else {
+          call.caught.push(write);
+          if (call.isStaged) journal.stage(write);
+          if (env.version === call.to) closeCall(call);
+        }
       }
-      const violation = checkEnvelope(
-        opt.policy,
-        env,
-        { ...opt.ctx, writer: opt.writer },
-        opt.room,
-        // the last sequence this client observed; it can only lag the relay's, so a rule that
-        // keys off an empty room is at worst more permissive here than it is at the relay
-        { seq: lastSeq, empty: lastEmpty },
-      );
-      if (violation) {
-        // same outcome the relay's own check would produce one hop later — the emit-side
-        // check is an optimization, never the enforcement
-        hooks.onLocalReject?.(violation);
-        terminal('ejected', violation.reason);
-        return;
-      }
-      // the intent the engine stamped this envelope from; without one its baseline is unknown, so it
-      // is never read as a bump
-      const intent: Intent = ctx?.raws
-        ? { raws: ctx.raws, bump: !!ctx.bump }
-        : intentOf(env, () => Number.POSITIVE_INFINITY);
-      const record: JournalRecord = { k: 'write', env, intent };
-      if (capture) {
-        capture.push(record);
-        return;
-      }
-      ingestOwn(env);
-      void submit([record]);
+      if (raised) throw raised.error;
     }),
   );
 
@@ -1918,18 +2191,20 @@ export function meshSession<T extends object>(
     lastSeq: () => lastSeq,
     hasUnacked: () => {
       if (discarded()) return false;
-      return unsaved > 0 || !settledDurably();
+      return unsaved > 0 || untold() || !settledDurably();
     },
     acked: () =>
       ending
-        ? ackFailure === undefined && !discarded()
+        ? endFailure() === undefined && !discarded()
         : usable() && !outstanding(),
     snapshotOwed: () => owed,
     whenAcked: () =>
       new Promise<void>((resolve, reject) => {
         if (clearing !== null && !ending) return reject(new Error('cleared'));
-        waiters.push({ resolve, reject });
-        settleWaiters();
+        const waiter = { resolve, reject };
+        const answer = waiterAnswer();
+        if (answer) answer(waiter);
+        else waiters.push(waiter);
       }),
     unackedEnvs: () => {
       const d = pendingEnvelopes(durable());
@@ -1994,39 +2269,19 @@ export function meshSession<T extends object>(
       }),
     recordTogether: (fn) =>
       step(() => {
-        if (capture) {
+        if (running) {
           fn();
           return;
         }
-        const caught: JournalRecord[] = [];
-        capture = caught;
-        let threw = true;
-        try {
-          fn();
-          sync.flush();
-          threw = false;
-        } catch (error) {
-          // what fn left in the op log is caught too, so it is never saved
-          try {
-            sync.flush();
-          } catch {
-            // fn's error stands
-          }
-          throw error;
-        } finally {
-          capture = null;
-          // never recorded, so never sent
-          if (threw || !usable()) neverSaved(caught);
-          else if (caught.length) {
-            for (const r of caught) if (r.k === 'write') ingestOwn(r.env);
-            void submit(caught);
-          }
-        }
+        const { raised } = inCall(fn, (caught) => void recordWrites(caught), {
+          isStaged: true,
+        });
+        if (raised) throw raised.error;
       }),
     close: () =>
       step(() => {
         // after an eject the session already ended; close() only releases the engine
-        if (closed) unsubLocal();
+        if (closed) releaseEngine();
         else terminal('closed');
         // a clear begun is cut short: its promise rejects 'closed'
         if (clearing) journal.close();

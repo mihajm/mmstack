@@ -91,6 +91,26 @@ const ends = (h: SessionJournal) => {
 };
 
 describe('sessionJournal', () => {
+  it('a staged write is not in durable() although another group lands, and is once its own does', async () => {
+    const h = await born(gated().store);
+    const versions = () => h.durable().entries.map((e) => e.env.version);
+    await h.submit([write(1)]);
+    const second = write(2);
+    h.stage(second);
+    await h.submit([{ k: 'acked', origin: 'o', version: 1 }]);
+    expect(h.state().entries.map((e) => e.env.version)).toContain(2);
+    expect(versions()).not.toContain(2);
+    await h.submit([second]);
+    expect(versions()).toContain(2);
+  });
+
+  it('a record that could not be read back is not staged', async () => {
+    const h = await born(gated().store);
+    h.stage({ ...write(1), intent: undefined } as never);
+    expect(h.state().entries).toEqual([]);
+    expect(h.ended()).toBeNull();
+  });
+
   it('folds a group into state() at submission and into durable() once it lands', async () => {
     const g = gated();
     const h = await born(g.store);

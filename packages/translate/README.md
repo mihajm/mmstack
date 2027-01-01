@@ -42,7 +42,7 @@ npm install @mmstack/translate @formatjs/intl
 - [Helper functions](#helper-functions) — `injectDefaultLocale`, `injectIntl`, `injectDynamicLocale`, `canMatchLocale`
 - [Formatters](#formatters) — reactive `Intl.*` wrappers for date, number, currency, percent, list, relative time, display name
 - [Remote / unsafe namespaces](#remote--unsafe-namespaces) — for translations whose keys aren't known at build time
-- [Escape hatches](#escape-hatches) — `withParams`, `injectAddTranslations`, `injectUnsafeT`
+- [Escape hatches](#escape-hatches) — `withParams`, `injectAddTranslations`, `injectUnsafeT`, `injectUnsafeTParts`
 - [Testing](#testing) — `provideMockTranslations`
 - [Architecture & performance](#advanced-architecture--performance)
 - [Migration from other libraries](#migration-from-other-libraries)
@@ -1000,6 +1000,26 @@ const signalGreeting = t.asSignal('dynamicNs.greeting', () => ({
   name: 'Alice',
 }));
 ```
+
+**`injectUnsafeTParts()`**
+For messages that hold tags. Plain `t` leaves the tags out and returns the words; this returns the message as a tree of words and tags, so you can render each tag as an element or a component. Tag names are read from the message and may differ by locale.
+
+```typescript
+import { injectUnsafeTParts, type MessagePart } from '@mmstack/translate';
+
+// 'cms.terms': 'Hi {name}, read <link>the terms</link> <icon></icon>'
+const parts = injectUnsafeTParts();
+const terms: readonly MessagePart[] = parts('cms.terms', { name: 'Alice' });
+// [
+//   'Hi Alice, read ',
+//   { tag: 'link', parts: ['the terms'] },
+//   ' ',
+//   { tag: 'icon', parts: [] },
+// ]
+const signalTerms = parts.asSignal('cms.terms', () => ({ name: 'Alice' }));
+```
+
+A missing key gives `[]`, and a message that cannot be formatted gives its source as one string. An argument must not share its name with a tag of the same message.
 
 ## Alternatives & comparison
 

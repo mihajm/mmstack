@@ -158,6 +158,16 @@ import { DocSection } from '../../../layout/doc-section';
           the <a mmLink="/docs/translate/tooling">tooling</a>, which reads
           static source only.
         </p>
+        <p>
+          A message can also hold tags, like
+          <code>&lt;link&gt;the terms&lt;/link&gt;</code>. Every
+          <code>t</code> leaves the tags out and returns the words. To render a
+          tag as an element or a component, read the message with
+          <code>injectUnsafeTParts()</code>, which returns it as a tree of words
+          and tags. The tag names come from the message itself, so each locale
+          can place them in its own order.
+        </p>
+        <docs-code [code]="parts" lang="ts" />
       </docs-section>
     </docs-page>
   `,
@@ -257,6 +267,14 @@ export class CmsComponent {
   // untyped: key is a string, params a plain record
   readonly title = this.t('cms.banner.title', { campaign: 'Summer' });
 }`;
+
+  protected readonly parts = `import { injectUnsafeTParts } from '@mmstack/translate';
+
+// 'cms.terms': 'Hi {name}, read <link>the terms</link>'
+const parts = injectUnsafeTParts();
+
+parts('cms.terms', { name: 'Alice' });
+// ['Hi Alice, read ', { tag: 'link', parts: ['the terms'] }]`;
 
   protected readonly withParams = `import { createNamespace, withParams } from '@mmstack/translate';
 

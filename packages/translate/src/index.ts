@@ -2,9 +2,11 @@ export * from './lib/compile';
 export { createNamespace } from './lib/create-namespace';
 export * from './lib/format';
 export { provideLocaleSource } from './lib/locale-source';
+export type { MessagePart } from './lib/message-parts';
 export type { PARAM_BRAND, WithParams } from './lib/parameterize.type';
 export {
   injectUnsafeT,
+  injectUnsafeTParts,
   registerNamespace,
   registerRemoteNamespace,
   type inferTFunction,

@@ -6,8 +6,18 @@ import {
 } from '@angular/core';
 import { createIntl, createIntlCache, type IntlShape } from '@formatjs/intl';
 import { compileTranslation } from '../compile';
+import {
+  formatToMessageParts,
+  formatToText,
+  type MessagePart,
+  type MessageValues,
+} from '../message-parts';
 import { type UnknownStringKeyObject } from '../string-key-object.type';
-import { type MessageFormatOpts, TranslationStore } from '../translation-store';
+import {
+  type KeySignals,
+  type MessageFormatOpts,
+  TranslationStore,
+} from '../translation-store';
 
 /**
  * Options designed to feed into the mock translations function.
@@ -100,26 +110,39 @@ export function provideMockTranslations(
   const intlForInjection =
     intl ?? createIntl({ locale, messages: mappedMocks }, createIntlCache());
 
-  const formatMessage = (
-    key: string,
-    values?: Record<string, string | number>,
-  ) => {
-    const message = mappedMocks[key];
+  const mockFormat =
+    <T>(
+      format: (
+        intl: IntlShape,
+        key: string,
+        message: string,
+        values?: MessageValues,
+        opts?: MessageFormatOpts,
+      ) => T,
+      verbatim: (text: string) => T,
+    ) =>
+    (key: string, values?: MessageValues): T => {
+      const message = mappedMocks[key];
+      if (!message) return verbatim(key.replaceAll('::MMT_DELIM::', '.'));
+      if (!intl) return verbatim(message);
+      return format(intl, key, message, values, options?.messageFormatOpts);
+    };
 
-    if (!message) {
-      return key.replaceAll('::MMT_DELIM::', '.');
-    }
+  const keySignals = <T>(
+    format: (key: string, values?: MessageValues) => T,
+  ): KeySignals<T> => ({
+    buildSimpleKeySignal: (key) => computed(() => format(key)),
+    buildParamKeySignal: (key, values) => ({
+      signal: computed(() => format(key, values)),
+      container: new WeakMap(),
+    }),
+  });
 
-    if (intl) {
-      return intl.formatMessage(
-        { id: key, defaultMessage: message },
-        values,
-        options?.messageFormatOpts,
-      );
-    }
-
-    return message;
-  };
+  const formatMessage = mockFormat(formatToText, (text) => text);
+  const formatParts = mockFormat<readonly MessagePart[]>(
+    formatToMessageParts,
+    (text) => [text],
+  );
 
   return [
     {
@@ -128,15 +151,8 @@ export function provideMockTranslations(
         locale: signal(locale),
         cacheIsWeak: false,
         formatMessage,
-        buildSimpleKeySignal: (key: string) =>
-          computed(() => formatMessage(key)),
-        buildParamKeySignal: (
-          key: string,
-          values: Record<string, string | number>,
-        ) => ({
-          signal: computed(() => formatMessage(key, values)),
-          container: new WeakMap(),
-        }),
+        ...keySignals(formatMessage),
+        parts: keySignals(formatParts),
         hasLocaleLoaders: () => false,
         hasTranslationsFor: () => true,
         cancelPendingSwitches: () => {

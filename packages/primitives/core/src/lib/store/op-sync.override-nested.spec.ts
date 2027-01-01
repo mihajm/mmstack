@@ -77,7 +77,7 @@ function catching(fn: () => void): unknown {
 }
 
 describe('opSync override: when the body throws', () => {
-  it('the write made before the throw is emitted bumped before control returns, the error reaches the caller, and a later plain write is not bumped', () => {
+  it('the write made before the throw is taken up bumped and told by the next flush, the error reaches the caller, and a later plain write is not bumped', () => {
     const { s, sync, out } = replica();
     const before = out.length;
     const boom = new Error('boom');
@@ -93,7 +93,8 @@ describe('opSync override: when the body throws', () => {
       }
     });
     expect(caught).toBe(boom);
-    expect(emitted).toEqual([['x@1']]);
+    expect(emitted).toEqual([]);
+    expect(sync.liveAt(['x']).map((w) => [w.value, w.epoch])).toEqual([[1, 1]]);
     s.set({ ...s(), y: 1 });
     sync.flush();
     expect(wire(out.slice(before))).toEqual([['x@1'], ['y@0']]);
@@ -119,12 +120,12 @@ describe('opSync override: when the body throws', () => {
     s.set({ ...s(), z: 1 });
     sync.flush();
     expect(caught).toBe(boom);
-    expect(emitted).toEqual([['x@1']]);
+    expect(emitted).toEqual([]);
     expect(wire(out.slice(before))).toEqual([['x@1'], ['y@1'], ['z@0']]);
     sync.destroy();
   });
 
-  it('a throwing override inside a commitScope: its write is emitted bumped and stamped against the frontier', () => {
+  it('a throwing override inside a commitScope: its write is taken up bumped and stamped against the frontier, and told by the next flush', () => {
     const a = peer('o0');
     const b = peer('o1');
     a.sync.seed();
@@ -137,7 +138,7 @@ describe('opSync override: when the body throws', () => {
     const boom = new Error('boom');
     const before = a.out.length;
     let caught: unknown;
-    let emitted: OpEnvelope[] = [];
+    let toldInBody: OpEnvelope[] = [];
     a.sync.commitScope(F, () => {
       caught = catching(() =>
         a.sync.override(() => {
@@ -145,12 +146,14 @@ describe('opSync override: when the body throws', () => {
           throw boom;
         }),
       );
-      emitted = a.out.slice(before);
+      toldInBody = a.out.slice(before);
     });
+    a.sync.flush();
+    const emitted = a.out.slice(before);
     expect(caught).toBe(boom);
+    expect(toldInBody).toEqual([]);
     expect(wire(emitted)).toEqual([['x@1']]);
     expect(emitted[0].ops[0].cites).toEqual([]);
-    expect(a.out.slice(before)).toEqual(emitted);
     a.out.slice(before).forEach((e) => b.sync.receive(e));
     a.s.set({ ...a.s(), y: 1 });
     a.sync.flush();
@@ -192,9 +195,9 @@ describe('opSync override: when the body throws', () => {
     return { caught, body, flush, armedOnReturn, seen };
   };
 
-  it('a body error wins over a flush error behind it, and the write is emitted bumped', () => {
+  it('after a body error nobody is told before control returns, so no subscriber error stands behind it, and the write is emitted bumped', () => {
     const r = failingFlush(true);
-    expect(r.armedOnReturn).toBe(false);
+    expect(r.armedOnReturn).toBe(true);
     expect(r.caught).toBe(r.body);
     expect(r.seen).toEqual([['x@1'], ['y@0']]);
   });

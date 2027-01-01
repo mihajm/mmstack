@@ -24,7 +24,18 @@ export type StoreNode = {
   root: WritableSignal<unknown>;
   path: readonly Key[];
   hook: TrackHook | undefined;
+  /** What `STORE_SYNC_ROOTS` answers. */
+  syncRoots: readonly object[];
 };
+
+/**
+ * @internal The backing signals of the documents a store node stands on: its root's, or for a view
+ * of another store that one's, and for an extended store both layers'. An option of `toStore` for
+ * the view, and a property every node answers. An `opSync` is registered on them.
+ */
+export const STORE_SYNC_ROOTS: unique symbol = Symbol(
+  '@mmstack/primitives::store/STORE_SYNC_ROOTS',
+);
 
 /**
  * @internal Brand carrying a store's writability ('mutable' | 'writable' | 'readonly'), stamped

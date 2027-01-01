@@ -154,6 +154,19 @@ export const whileAsked = <R>(calls: AskedCalls, fn: () => R): R => {
   }
 };
 
+/** What a replica built on the log hands it. Internal: not in the public api. */
+export type ReplicaSeat<T extends object> = {
+  /** Counted up around the code the log calls for an answer. */
+  readonly calls: AskedCalls;
+  /** Replaces the flush of the driver's run. */
+  readonly onRun: () => void;
+  /**
+   * Takes the place of the subscribers and of the baseline's move: `ops` lead from `from` to
+   * `root`. The replica calls `moveBaseline` once the write is taken up; until then it is pending.
+   */
+  readonly takeUp: (ops: readonly StoreOp[], root: T, from: T) => void;
+};
+
 /** An {@link OpLog} with what a replica built on it needs. Internal: not in the public api. */
 export type ReplicaLog<T extends object> = OpLog<T> & {
   /** The value the last emission, apply or `moveBaseline` left off at. */
@@ -162,7 +175,7 @@ export type ReplicaLog<T extends object> = OpLog<T> & {
   moveBaseline(root: T): void;
   /** Whether the source, read now, holds a write not taken up. Raises when it cannot be read. */
   pending(): boolean;
-  /** Whether that write is there and the diff has not already raised on this very value. */
+  /** Whether that write is there and taking it up has not already raised on this very value. */
   worthRetrying(): boolean;
 };
 
@@ -466,13 +479,13 @@ export function opLog<T extends object>(
 }
 
 /**
- * {@link opLog} for a replica: `calls` is counted up around the code it calls for an answer, and
- * `onRun` replaces the flush of the driver's run. Internal: not in the public api.
+ * {@link opLog}, or with `replica` the log of a replica, which takes a write up itself and moves
+ * the baseline last. Internal: not in the public api.
  */
 export function createReplicaLog<T extends object>(
   source: WritableSignal<T>,
   opt?: CreateOpLogOptions,
-  replica?: { readonly calls: AskedCalls; readonly onRun: () => void },
+  replica?: ReplicaSeat<T>,
 ): ReplicaLog<T> {
   const calls = replica?.calls ?? { running: 0 };
   const origin = opt?.origin ?? generateOrigin();
@@ -495,12 +508,14 @@ export function createReplicaLog<T extends object>(
   let destroyed = false;
   const subscribers = new Set<(batch: OpBatch, ctx?: EmitContext) => void>();
   const latest = signal<OpBatch | null>(null);
-  // the value a diff raised on: a retry would raise again until the source changes
-  let undiffable: { readonly root: T } | undefined;
+  // the value being taken up, kept when that raised: a retry would raise again until it changes
+  let raisedOn: { readonly root: T } | undefined;
 
   const read = (): T => whileAsked(calls, () => untracked(source));
-  const moveBaseline = (root: T): void =>
+  const moveBaseline = (root: T): void => {
+    raisedOn = undefined;
     whileAsked(calls, () => baseline.set(root));
+  };
   const pending = (): boolean =>
     !destroyed && !Object.is(read(), untracked(baseline));
 
@@ -511,9 +526,12 @@ export function createReplicaLog<T extends object>(
     const from = untracked(baseline);
     if (Object.is(from, next)) return;
     const ops: StoreOp[] = [];
-    undiffable = { root: next };
+    raisedOn = { root: next };
     whileAsked(calls, () => diffNode(from, next, [], ops, added, unit));
-    undiffable = undefined;
+    if (replica && ops.length) {
+      replica.takeUp(ops, next, from);
+      return;
+    }
     moveBaseline(next);
     if (!ops.length) return; // fresh refs, equal values — spurious-write tolerance
     const batch: OpBatch = { origin, version: ++version, ops };
@@ -564,7 +582,7 @@ export function createReplicaLog<T extends object>(
     worthRetrying: () => {
       if (destroyed) return false;
       const root = read();
-      if (undiffable && Object.is(root, undiffable.root)) return false;
+      if (raisedOn && Object.is(root, raisedOn.root)) return false;
       return !Object.is(root, untracked(baseline));
     },
     destroy: () => {

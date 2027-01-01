@@ -3,7 +3,11 @@ import {
   OP_PROTO_VERSION,
   store,
 } from '@mmstack/primitives/core';
-import type { WorkerEnvelope, WorkerPortLike } from '@mmstack/worker/host';
+import {
+  PROTO_VERSION,
+  type WorkerEnvelope,
+  type WorkerPortLike,
+} from '@mmstack/worker/host';
 import { describe, expect, it } from 'vitest';
 import { crashablePort, createTestMesh } from './harness';
 
@@ -39,7 +43,11 @@ describe('createTestMesh', () => {
     const mesh = createTestMesh({ stores: { app: appStore() } });
     const c = mesh.addClient();
     expect(() =>
-      c.send({ type: 'hello', proto: 1, clientId: (() => 'x') as never }),
+      c.send({
+        type: 'hello',
+        proto: PROTO_VERSION,
+        clientId: (() => 'x') as never,
+      }),
     ).toThrow();
   });
 

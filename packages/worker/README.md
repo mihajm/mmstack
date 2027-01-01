@@ -12,7 +12,7 @@ Built on the store op-log from [`@mmstack/primitives`](https://www.npmjs.com/pac
 
 - **Main renders, worker computes.** The worker owns stores and derivations and runs off the main thread. The main thread holds a live replica of each owned store (a real, writable signal store), so heavy work makes the UI pending, not frozen.
 - **Deltas, not snapshots.** State mirrors as op batches (one `set`/`delete` per changed path). Records are diffed by reference identity; an array is compared by value and travels as one op when it changed. The initial hydration is the only snapshot; everything after is a minimal delta.
-- **One owner, provable convergence.** Each store subtree has exactly one owner (the worker). Writes apply optimistically on the main thread and route to that owner, which folds them in and echoes them back. The main thread and the worker run the same convergent sync the mesh uses, so interleaved writes from several components land on identical state, and an authoritative owner correction wins wherever it meets a concurrent write.
+- **One owner, provable convergence.** Each store subtree has exactly one owner (the worker). Writes apply optimistically on the main thread and route to that owner, which folds them in, answers each one and relays it to every replica. The main thread and the worker run the same convergent sync the mesh uses, so interleaved writes from several components land on identical state, and an authoritative owner correction wins wherever it meets a concurrent write.
 - **Optimistic by default, composable.** A write is visible immediately and its promise resolves once the owner confirms; fork the store if you want honest hide-until-confirmed. And because an owned store is a writable op-log endpoint, `persist` and `@mmstack/mesh`'s `meshSync` attach to it directly: a persisted, meshed, worker-owned graph with no bridge.
 - **The resource surface you already know.** `workerResource` runs a function off-main and exposes `value` / `status` / `error` / `isLoading`, so it drops into `latest()` / `use()` and Suspense boundaries with no adapter.
 - **Typed from the worker's contract.** `connectWorker<typeof host>()` infers store keys, value types, task signatures, and whether a subtree is writable, all from the worker you wrote.
@@ -255,7 +255,10 @@ todos.status(); //    'loading' until the first snapshot, then 'resolved'
 todos.hasValue();
 todos.connected; //   the worker connection's liveness
 todos.applied(); //   StoreFrontier: owner generation + highest stamp folded in per origin
+todos.failedWrites(); // writes made on `store` directly that failed, the newest 64
 ```
+
+A write made on `todos.store` has no promise, so one that fails is listed in `failedWrites` with its `version`, its `error` and one of three outcomes. `'refused'` means the owner did not take it and `'unsent'` that it could not cross the wire; in both cases the replica goes back to the owner's document. `'unanswered'` means the connection dropped after it was sent and before the owner answered, so the owner may hold it or not.
 
 A leaf set on `todos.store` applies optimistically and routes to the owner, so `persist` and `meshSync` can attach to the store. Use `write()` when you want a promise that resolves once the owner confirms. `workerStore(worker, key, { emit: { added } })` chooses per path how an added container is emitted. Make a collection leafy so that two replicas creating it at once both keep their entries, and keep each entry `'whole'` so it arrives as one atomic `set` (see `DiffOpsOptions` in `@mmstack/primitives`):
 
@@ -265,7 +268,7 @@ await todos.write((draft) => {
 });
 ```
 
-`write` runs your recipe against the replica right away, diffs it to minimal ops, and ships them to the owner. The owner folds them in and echoes them back; the promise resolves once that echo lands. The value is on screen immediately, and the round trip is honest in the API rather than hidden behind a `set` you cannot read back.
+`write` runs your recipe against the replica right away, diffs it to minimal ops, and ships them to the owner. The owner folds them in and answers; the promise resolves on that answer, and rejects with `WorkerWriteRefusedError` if the owner refuses the write. The value is on screen immediately, and the round trip is honest in the API rather than hidden behind a `set` you cannot read back.
 
 ### Hide until confirmed (opt-in)
 
@@ -341,6 +344,7 @@ workerResource(() => transfer({ buffer }, [buffer]), {
 - **A worker that fails to start.** An `error` event before the handshake (a script that does not load, a top-level throw) is a startup failure. With `restart: 'auto'` (the default) the worker respawns with exponential backoff, re-handshakes, and every live replica re-subscribes. Pending tasks reject with `WorkerCrashedError`. Pass `restart: 'manual'` to surface the disconnect instead.
 - **An error in a running worker.** After the handshake an uncaught error inside the worker does not restart it: the worker keeps running and keeps its owned state. The error goes to `connectWorker(spawn, { onError })`, or to a dev-mode warning when there is no `onError`. A `messageerror` (a message that could not be read) is reported the same way and never restarts; a lost store message is recovered as above.
 - **Restarting on purpose.** When the app decides an error is fatal, `worker.restart()` drops the connection and starts a fresh worker at once, under either `restart` option. Pending tasks reject with `WorkerCrashedError`, the old worker is terminated, and every live replica re-subscribes and re-hydrates from the new worker, whose owned state starts fresh. A call while a respawn is already on its way, or after `destroy()`, does nothing.
+- **A worker of another protocol version.** When the two sides do not speak the same version (an old worker script still in a cache, say), the connection ends before any write is sent. The error, a `WorkerCrashedError`, goes to `onError`, or to the console when there is none. Nothing respawns by itself, and `worker.restart()` tries once more. A handler that restarts on every error would respawn for as long as the mismatch lasts.
 
 ```ts
 const worker = connectWorker<AppWorker>(spawn, {
@@ -355,7 +359,7 @@ const worker = connectWorker<AppWorker>(spawn, {
 
 The main thread and the worker run the same convergent sync as the mesh (`opSync` from `@mmstack/primitives`) over a `MessageChannel`. Each owned store on the worker runs the owner side; every replica applies incoming envelopes in a single `set` (one notification wave, regardless of how many ops an envelope carries). The first join hydrates from a checkpoint, everything after is a minimal delta, and a version gap re-hydrates.
 
-A write applies optimistically on the writer and routes to the owner, which folds it in and echoes it to every replica; the writer's replica reads its own echo as the acknowledgement. Because it is the same convergent register the mesh uses, interleaved writes from several components land on the same value on every replica. The owner can also correct a value authoritatively, and that correction wins wherever it meets a concurrent write, so a single owner keeps the last word over its subtree without a separate request protocol.
+A write applies optimistically on the writer and routes to the owner, which folds it in, answers the writer and relays the write to every replica. Because it is the same convergent register the mesh uses, interleaved writes from several components land on the same value on every replica. The owner can also correct a value authoritatively, and that correction wins wherever it meets a concurrent write, so a single owner keeps the last word over its subtree without a separate request protocol.
 
 The protocol rides a minimal structural port (`postMessage` / `onmessage`), so a `MessageChannel` pair works in tests and the same envelope stream can later run over other transports.
 

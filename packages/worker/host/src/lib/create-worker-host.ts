@@ -11,8 +11,10 @@ import { createWatch } from '@angular/core/primitives/signals';
 import {
   createHlcClock,
   frontierEquals,
+  OP_PROTO_VERSION,
   opSync,
   type DiffOpsOptions,
+  type OpEnvelope,
   type OpSync,
 } from '@mmstack/primitives/core';
 import {
@@ -141,6 +143,8 @@ export type WorkerHost<M extends WorkerSchema = WorkerSchema> = HasSchema<M> & {
 type Connection = {
   readonly port: WorkerPortLike;
   clientId: string | null;
+  /** Its hello named another protocol version: nothing it sends is handled. */
+  refused: boolean;
   // per store key, the subscribers on this connection (a replica id, or the client id)
   readonly stores: Map<string, Set<string>>;
   readonly taskRuns: Map<number, AbortController>;
@@ -152,6 +156,14 @@ type Subtree = {
   readonly writable: boolean;
   /** Re-read the sync core's applied frontier into the store's frontier signal (owned only). */
   readonly syncFrontier: () => void;
+  /** Folds one routed write in. `raised` is what the fold threw, for the caller to pass on. */
+  readonly take: (env: OpEnvelope) => Taken;
+};
+
+type Taken = {
+  /** Why the store does not hold the write; absent when it does. */
+  readonly refused?: string;
+  readonly raised?: { readonly error: unknown };
 };
 
 function toRemoteStatus(
@@ -265,6 +277,7 @@ export function createWorkerHost<
     src: Signal<unknown>,
     writable: boolean,
   ): void => {
+    let rejected: string | undefined; // why the last routed write was rejected as malformed
     // Each subtree runs the owner's opSync (a real origin + HLC): its batches are real envelopes,
     // so the whole main<->worker sync is opSync over the MessageChannel transport, no bespoke
     // sequencer. Owner writes emit host-origin envelopes; received client writes fold in and are
@@ -277,6 +290,9 @@ export function createWorkerHost<
       // owned stores only: a published derivation is written by the host's diff, never by an app
       emit: writable ? options.emit : undefined,
       clock: createHlcClock(),
+      onReject: (_env, reason) => {
+        rejected = reason;
+      },
     });
     const frontierOf = (): StoreFrontier => ({
       instance: hostId,
@@ -292,11 +308,29 @@ export function createWorkerHost<
       devAssertCloneable(env, `store '${key}' update`);
       fanout(key, { type: 'store:sync', store: key, env });
     });
+    const take = (env: OpEnvelope): Taken => {
+      if (env.origin === sync.origin) return { refused: 'origin' };
+      if (env.proto !== OP_PROTO_VERSION) return { refused: 'proto' };
+      const holds = (): boolean =>
+        (sync.watermark()[env.origin] ?? 0) >= env.version;
+      if (holds()) return { refused: 'order' };
+      rejected = undefined;
+      let raised: Taken['raised'];
+      try {
+        sync.receive(env);
+      } catch (error) {
+        raised = { error };
+      }
+      // a raise can come before or after the write was applied: the watermark tells which
+      if (holds()) return { raised };
+      return { refused: raised ? 'error' : (rejected ?? 'unknown'), raised };
+    };
     subtrees.set(key, {
       read: () => untracked(src),
       sync,
       writable,
       syncFrontier,
+      take,
     });
   };
 
@@ -400,8 +434,19 @@ export function createWorkerHost<
   };
 
   const handle = (conn: Connection, msg: WorkerEnvelope): void => {
+    if (conn.refused) return;
     switch (msg.type) {
       case 'hello': {
+        if (msg.proto !== PROTO_VERSION) {
+          const text = `[@mmstack/worker] protocol version mismatch: the client speaks ${msg.proto}, this host speaks ${PROTO_VERSION}`;
+          conn.refused = true;
+          conn.port.postMessage({
+            type: 'fatal',
+            error: serializeError(new Error(text)),
+          });
+          console.error(text);
+          return;
+        }
         conn.clientId = msg.clientId;
         conn.port.postMessage({
           type: 'ready',
@@ -461,18 +506,39 @@ export function createWorkerHost<
         return;
       }
       case 'store:sync': {
-        // a routed client write: fold it into the owner store, then RELAY it to every subscriber
-        // (including the sender, whose replica reads its own echo as the write acknowledgement).
-        // Writes to a read-only (published) or unknown store are ignored: those never route.
+        // a routed client write: fold it into the owner store, ANSWER it on the port it came on, then
+        // RELAY it to every subscriber if the store took it. A message with no store, origin or
+        // version to answer by is dropped.
+        const env = msg.env as OpEnvelope | undefined;
+        if (
+          typeof msg.store !== 'string' ||
+          typeof env?.origin !== 'string' ||
+          typeof env.version !== 'number'
+        )
+          return;
         const sub = subtrees.get(msg.store);
-        if (!sub || !sub.writable) return;
-        sub.sync.receive(msg.env);
-        sub.syncFrontier(); // same synchronous step as the store's fold
-        fanout(msg.store, {
-          type: 'store:sync',
+        const { refused, raised }: Taken = sub?.writable
+          ? sub.take(env)
+          : { refused: 'store' };
+        conn.port.postMessage({
+          type: 'store:answer',
           store: msg.store,
-          env: msg.env,
+          origin: env.origin,
+          version: env.version,
+          ...(refused === undefined ? {} : { refused }),
         });
+        if (refused === undefined)
+          fanout(msg.store, { type: 'store:sync', store: msg.store, env });
+        // Same synchronous step as the store's fold, and after the posts: a watcher of the frontier
+        // that raises must not cost the writer its answer.
+        let failure = raised;
+        if (sub?.writable)
+          try {
+            sub.syncFrontier();
+          } catch (error) {
+            failure ??= { error };
+          }
+        if (failure) throw failure.error; // the port's error handling still sees it
         return;
       }
     }
@@ -482,6 +548,7 @@ export function createWorkerHost<
     const conn: Connection = {
       port,
       clientId: null,
+      refused: false,
       stores: new Map(),
       taskRuns: new Map(),
     };

@@ -104,7 +104,7 @@ describe('createWorkerHost — handshake + store mirror (deterministic harness)'
     expect(c.ofType('store:sync')).toHaveLength(0);
   });
 
-  it('applies a routed write envelope, folds it into the owner, and relays it back (the echo = ack)', async () => {
+  it('applies a routed write envelope, folds it into the owner, answers it, and relays it', async () => {
     const app = appStore();
     const mesh = createTestMesh({ stores: { app } });
     const c = mesh.addClient();
@@ -118,12 +118,21 @@ describe('createWorkerHost — handshake + store mirror (deterministic harness)'
     await mesh.settle();
 
     expect(app().count).toBe(5); // folded into the owner store
-    // the host relayed the client envelope back to the subscriber (its own echo = acknowledgement)
-    const echoed = c
+    // answered on the port it came on, with no `refused`: the owner holds it
+    expect(c.ofType('store:answer')).toEqual([
+      {
+        type: 'store:answer',
+        store: 'app',
+        origin: 'client-x',
+        version: env.version,
+      },
+    ]);
+    // and relayed to every subscriber, the sender included
+    const relayed = c
       .ofType('store:sync')
       .filter((m) => m.env.origin === 'client-x');
-    expect(echoed.length).toBeGreaterThanOrEqual(1);
-    expect(echoed[0].env.ops).toMatchObject([
+    expect(relayed).toHaveLength(1);
+    expect(relayed[0].env.ops).toMatchObject([
       { kind: 'set', path: ['count'], next: 5 },
     ]);
   });
@@ -174,8 +183,9 @@ describe('createWorkerHost — handshake + store mirror (deterministic harness)'
     expect(app().count).toBe(42);
   });
 
-  it('ignores a routed write to an unknown store (writes never route to a non-owned store)', async () => {
-    const mesh = createTestMesh({ stores: { app: appStore() } });
+  it('refuses a routed write to an unknown store', async () => {
+    const app = appStore();
+    const mesh = createTestMesh({ stores: { app } });
     const c = mesh.addClient();
 
     c.hello();
@@ -189,7 +199,11 @@ describe('createWorkerHost — handshake + store mirror (deterministic harness)'
     });
     await mesh.settle();
 
-    expect(c.ofType('store:sync')).toHaveLength(0); // ignored, nothing fanned out
+    expect(c.ofType('store:answer')).toMatchObject([
+      { store: 'nope', origin: 'client-y', refused: 'store' },
+    ]);
+    expect(c.ofType('store:sync')).toHaveLength(0); // nothing fanned out
+    expect(app()).toEqual(initial());
   });
 
   it('fans one mutation to every subscribed client at the same origin+version', async () => {

@@ -27,10 +27,11 @@ import { DocSection } from '../../../layout/doc-section';
         <p>
           <code>write</code> applies your recipe locally right away, ships the
           diff to the owner as minimal operations, and the owner folds it in and
-          echoes it back. The returned promise resolves once that echo lands, so
-          you can await confirmation while the value is already on screen. The
-          main thread and the worker run the same convergent sync, so
-          interleaved writes from several components land on the same state
+          answers. The returned promise resolves on that answer, and rejects
+          with <code>WorkerWriteRefusedError</code> if the owner refuses the
+          write, so you can await confirmation while the value is already on
+          screen. The main thread and the worker run the same convergent sync,
+          so interleaved writes from several components land on the same state
           everywhere, and an authoritative owner correction wins wherever it
           meets a concurrent write.
         </p>

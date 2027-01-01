@@ -6,7 +6,7 @@ import type {
 import type { SerializedError } from './error';
 
 /** Wire-protocol version, negotiated in the hello/ready handshake. Bump on breaking envelope change. */
-export const PROTO_VERSION = 1;
+export const PROTO_VERSION = 2;
 export type ProtoVersion = typeof PROTO_VERSION;
 
 /** The status a remote (worker-owned) computation reports across the boundary — the rung-3 seam. */
@@ -23,10 +23,11 @@ export type RemoteStatus =
  * drift.
  */
 export type WorkerEnvelope =
-  | { type: 'hello'; proto: ProtoVersion; clientId: string }
+  // `proto` is whatever version the sender speaks, so it is read as a plain number
+  | { type: 'hello'; proto: number; clientId: string }
   | {
       type: 'ready';
-      proto: ProtoVersion;
+      proto: number;
       hostId: string;
       stores: readonly string[];
       published: readonly string[];
@@ -57,9 +58,18 @@ export type WorkerEnvelope =
       applied?: AppliedFrontier;
     }
   // A single op envelope, both directions: owner-emitted ops flow host -> clients, and a client's
-  // routed write flows client -> host. The host relays each applied envelope to every subscriber
-  // (including the sender, whose replica reads its own echo as the acknowledgement).
+  // routed write flows client -> host. The host answers each routed write with `store:answer` and
+  // relays the ones it took to every subscriber, the sender included.
   | { type: 'store:sync'; store: string; env: OpEnvelope }
+  // The owner's answer to one routed write, posted on the port the write came on. `refused` absent:
+  // the owner holds the write. Present: it does not, and this is why.
+  | {
+      type: 'store:answer';
+      store: string;
+      origin: string;
+      version: number;
+      refused?: string;
+    }
   | {
       type: 'store:unsubscribe';
       store: string;

@@ -1,6 +1,5 @@
 import {
   computed,
-  effect,
   inject,
   Injector,
   isDevMode,
@@ -24,9 +23,11 @@ import {
 } from './hlc';
 import {
   applyOps,
+  createReplicaLog,
   diffOps,
   invertBatch,
-  opLog,
+  whileAsked,
+  type AskedCalls,
   type DiffOpsOptions,
   type EmitContext,
   type OpLogDriver,
@@ -1103,7 +1104,38 @@ export function createConvergingApply(opt?: {
    */
   emissionFloor?: (path: readonly Key[]) => number;
 }): ConvergingApply {
-  const registers = new Map<string, PathReg>();
+  const { reversible: _internal, ...apply } = createReversibleApply(opt);
+  return apply;
+}
+
+/** A {@link ConvergingApply} whose register writes can be taken back. Not in the public api. */
+type ReversibleApply = ConvergingApply & {
+  /**
+   * Runs `write` and hands back what it returned with an `undo` for everything it changed. A raise
+   * undoes it first. The ingest counter is the one thing kept: a frontier captured meanwhile must
+   * not cover a later write.
+   */
+  reversible<R>(write: () => R): { readonly value: R; undo(): void };
+};
+
+function createReversibleApply(
+  opt?: Parameters<typeof createConvergingApply>[0],
+): ReversibleApply {
+  // set while a reversible write runs: how to take back each change so far, oldest first
+  let changes: (() => void)[] | undefined;
+  const put = <K, V>(map: Map<K, V>, key: K, value: V): void => {
+    if (changes) {
+      const had = map.has(key);
+      const was = map.get(key) as V;
+      changes.push(() => {
+        if (had) map.set(key, was);
+        else map.delete(key);
+      });
+    }
+    map.set(key, value);
+  };
+
+  let registers = new Map<string, PathReg>();
   const holder = opt?.emissionFloor;
   // a number that is not a valid epoch must fail here, at its source, never reach an envelope
   const heldFloor = (path: readonly Key[]): number => {
@@ -1122,24 +1154,24 @@ export function createConvergingApply(opt?: {
   const raiseFloor = (path: readonly Key[], epoch: number): void => {
     if (holder || epoch <= 0) return;
     const key = keyOf(path);
-    floorPaths.set(key, path);
-    floors.set(key, Math.max(floors.get(key) ?? 0, epoch));
+    put(floorPaths, key, path);
+    put(floors, key, Math.max(floors.get(key) ?? 0, epoch));
   };
   // monotone ingest counter + the seq at which each live sibling arrived (keyed pathKey → origin).
   // captureFrontier() reads the counter in O(1); a frontier-scoped stamp cites only siblings at or
   // below the captured seq. Side-mapped so the public sibling/checkpoint shapes stay unchanged.
   let ingestSeq = 0;
-  const seqs = new Map<string, Map<string, number>>();
+  let seqs = new Map<string, Map<string, number>>();
   // per-origin highest HLC applied: the observation vector (survives reset — knowledge, not state)
   const applied = new Map<string, Hlc>();
   const observeApplied = (origin: string, hlc: Hlc): void => {
     const cur = applied.get(origin);
-    if (!cur || compareHlc(hlc, cur) > 0) applied.set(origin, hlc);
+    if (!cur || compareHlc(hlc, cur) > 0) put(applied, origin, hlc);
   };
   const setSeq = (key: string, origin: string, seq: number): void => {
     let sm = seqs.get(key);
-    if (!sm) seqs.set(key, (sm = new Map()));
-    sm.set(origin, seq);
+    if (!sm) put(seqs, key, (sm = new Map()));
+    put(sm, origin, seq);
   };
   const policies = compilePolicies(opt?.policies ?? []);
   const customFolds = (opt?.folds ?? []).map((e) => ({
@@ -1193,7 +1225,7 @@ export function createConvergingApply(opt?: {
     let reg = registers.get(key);
     if (!reg) {
       reg = { path, siblings: new Map(), water: new Map(), sig: '' };
-      registers.set(key, reg);
+      put(registers, key, reg);
     }
     return reg;
   };
@@ -1236,6 +1268,13 @@ export function createConvergingApply(opt?: {
     const live = liveOf(reg);
     const sig = sigOf(live);
     if (sig === reg.sig) return false;
+    if (changes) {
+      const { sig: sigBefore, result } = reg;
+      changes.push(() => {
+        reg.sig = sigBefore;
+        reg.result = result;
+      });
+    }
     reg.sig = sig;
     const next = live.length
       ? foldFor(reg.path)(live, { path: reg.path })
@@ -1516,7 +1555,7 @@ export function createConvergingApply(opt?: {
             continue;
           const cur = reg.water.get(c.origin);
           if (!cur || compareHlc(c.hlc, cur) > 0)
-            reg.water.set(c.origin, c.hlc);
+            put(reg.water, c.origin, c.hlc);
         }
         const best = reg.siblings.get(env.origin);
         if (!best || compareHlc(env.hlc, best.hlc) > 0) {
@@ -1534,7 +1573,7 @@ export function createConvergingApply(opt?: {
           if (op.kind === 'set' && Object.hasOwn(op, 'prev')) {
             sib.prev = op.prev;
           }
-          reg.siblings.set(env.origin, sib);
+          put(reg.siblings, env.origin, sib);
           setSeq(key, env.origin, seq);
         }
 
@@ -1665,14 +1704,14 @@ export function createConvergingApply(opt?: {
           observeApplied(s.origin, s.hlc);
           const cur = reg.siblings.get(s.origin);
           if (!cur || compareHlc(s.hlc, cur.hlc) > 0) {
-            reg.siblings.set(s.origin, retained(s));
+            put(reg.siblings, s.origin, retained(s));
             setSeq(key, s.origin, seq);
           }
         }
         for (const [o, h] of Object.entries(r.water)) {
           observeApplied(o, h); // a cited write was applied by the room this state came from
           const cur = reg.water.get(o);
-          if (!cur || compareHlc(h, cur) > 0) reg.water.set(o, h);
+          if (!cur || compareHlc(h, cur) > 0) put(reg.water, o, h);
         }
         if (opt?.origin) {
           const own = reg.siblings.get(opt.origin);
@@ -1734,8 +1773,30 @@ export function createConvergingApply(opt?: {
       }
     },
     reset: () => {
-      registers.clear();
-      seqs.clear();
+      if (changes) {
+        const before = { registers, seqs };
+        changes.push(() => {
+          ({ registers, seqs } = before);
+        });
+      }
+      registers = new Map();
+      seqs = new Map();
+    },
+    reversible: (write) => {
+      const made: (() => void)[] = [];
+      const undo = (): void => {
+        for (let i = made.length - 1; i >= 0; i--) made[i]();
+        made.length = 0;
+      };
+      changes = made;
+      try {
+        return { value: write(), undo };
+      } catch (e) {
+        undo();
+        throw e;
+      } finally {
+        changes = undefined;
+      }
     },
   };
 }
@@ -1840,8 +1901,20 @@ export type OpSyncOptions = {
   readonly instance?: string;
   readonly policyVersion?: number;
   readonly policies?: readonly MergePolicyEntry[];
-  /** Per-path custom register folds; take precedence over the `policies` mapping. */
+  /**
+   * Per-path custom register folds; take precedence over the `policies` mapping.
+   *
+   * A fold, a merge function, the clock, the emission floor, a function given as `emit.added`, the
+   * document's comparator, whatever watches the document or `behind`, and a getter on a record the
+   * replica copies are all called for an answer while the replica works. Such code may read the
+   * replica (`watermark()`, `behind()`, `liveAt()`). A call from it that writes (`receive`,
+   * `hydrate`, `emitOps`, `override`, `commitScope`, `restore`, `seed`, `settle`, `adopt`,
+   * `destroy`) or `snapshot()` throws, and a `flush()` from it does nothing. When it throws, the
+   * `receive` or `hydrate` under way has not happened. It should not write the document either:
+   * see {@link OpSync.receive}.
+   */
   readonly folds?: readonly FoldPolicyEntry[];
+  /** The clock that stamps own writes and observes incoming stamps. Called for an answer only (see `folds`). */
   readonly clock?: HlcClock;
   readonly injector?: Injector;
   readonly driver?: OpLogDriver;
@@ -1914,16 +1987,43 @@ export type OpSync<T = unknown> = {
    * ({@link EmitContext}) carries the store root the envelope's ops produced, captured when it
    * was minted (before any reconcile to the fold result, and kept for an envelope whose delivery
    * was deferred); it is never part of the envelope.
+   *
+   * Envelopes are told oldest first, each to every subscriber before the next. Nobody is told
+   * while a `receive` or a `hydrate` is under way: an own write they took up is told when the call
+   * ends, or on the next tick without a driver. A subscriber may call the replica back, `receive`
+   * and `hydrate` included. When a subscriber throws, the subscribers after it do not hear that
+   * envelope, the caller hears the error, and the envelopes behind it are told later.
    */
   subscribe(cb: (env: OpEnvelope, ctx?: EmitContext) => void): () => void;
-  /** Converging apply of a remote envelope (echo-free; own-origin envelopes are ignored). */
+  /**
+   * Converging apply of a remote envelope (echo-free; own-origin envelopes are ignored).
+   *
+   * It happens wholly or not at all. When code the replica calls for an answer throws (a fold, the
+   * clock, the document's comparator, a watcher), the error reaches the caller and the replica is
+   * as if the envelope had not arrived: registers, document and `watermark()` are unchanged, so
+   * delivering it again takes it. One exception: when the document already holds the new value as
+   * a watcher or the comparator throws, the envelope is held and the error still reaches the
+   * caller. The clock is not put back.
+   *
+   * A local write that is pending when the call starts is stamped first, so it never cites what
+   * the envelope brings. Code that keeps writing the document as those writes are stamped ends the
+   * call with an error after a hundred of them.
+   *
+   * A fold, a merge function or a getter that writes the document while the envelope is being
+   * taken ends the call with an error (`code that is only asked wrote the document`): the envelope
+   * has not happened, and that write goes out as a write of its own. Code that writes on every
+   * call keeps its envelope out for good.
+   */
   receive(env: OpEnvelope): void;
-  /** Synchronously emit any pending local delta now. */
+  /**
+   * Synchronously emit any pending local delta now: tells what waited, takes the pending write
+   * up, and tells it. Does nothing when called by code the replica calls for an answer.
+   */
   flush(): void;
   /**
-   * `true` while a local write has not reached `subscribe` yet: the source holds a write the
-   * engine has not taken up, or an envelope minted during a `receive` waits for the next tick.
-   * `flush()` settles both. Not kept after `destroy()`.
+   * `true` while a local write has not been told to every subscriber yet: the source holds a write
+   * the engine has not taken up, or an envelope waits to be told (it reads `true` to a subscriber
+   * that is being told of it). `flush()` settles both. Not kept after `destroy()`.
    */
   readonly behind: Signal<boolean>;
   /**
@@ -1987,7 +2087,9 @@ export type OpSync<T = unknown> = {
   watermark(): Record<string, number>;
   /**
    * The full checkpoint (root + register state + watermark), for answering a peer's hello. It
-   * leaves out this replica's emission floors (see {@link OpSyncCheckpoint}).
+   * leaves out this replica's emission floors (see {@link OpSyncCheckpoint}). Pending local
+   * writes are flushed first; a write a subscriber makes while that flush tells it is not in the
+   * checkpoint and stays pending. Throws when called by code the replica calls for an answer.
    */
   snapshot(): OpSyncCheckpoint<T>;
   /**
@@ -2010,6 +2112,11 @@ export type OpSync<T = unknown> = {
    * instead of the bounded in-memory recent ring, so an offline burst larger than that ring is not
    * dropped from the rebase. The clock observes every loaded stamp, the re-applied envelopes
    * included, so the next local write is stamped after all of them.
+   *
+   * Like {@link OpSync.receive}, it happens wholly or not at all: when code the replica calls for
+   * an answer throws, or writes the document while the checkpoint is being loaded, the replica is
+   * as it was and loading the checkpoint again works. Own envelopes that wait to be told are
+   * re-applied with the rest, in version order.
    */
   hydrate(state: OpSyncCheckpoint<T>, pending?: readonly OpEnvelope[]): void;
   /**
@@ -2099,6 +2206,23 @@ function generateOrigin(): string {
   return Date.now().toString(36) + Math.random().toString(36).substring(2);
 }
 
+type Raised = { readonly error: unknown };
+
+/** Runs every one, also after a raise. The first raise, `raised` before any, is thrown at the end. */
+const runEach = (
+  raised: Raised | undefined,
+  ...runs: readonly (() => void)[]
+): void => {
+  for (const run of runs) {
+    try {
+      run();
+    } catch (error) {
+      raised ??= { error };
+    }
+  }
+  if (raised) throw raised.error;
+};
+
 /**
  * Wires a copy-on-write signal (a `store` root) to the op protocol: local writes emit
  * stamped envelopes (citing the sibling dots they observed), received envelopes fold in
@@ -2106,6 +2230,7 @@ function generateOrigin(): string {
  * `tabSync(store)` and P2P transports build on.
  */
 const RECENT_LOCAL_CAP = 64;
+const TAKE_UP_LIMIT = 100;
 
 export function opSync<T extends object>(
   source: WritableSignal<T>,
@@ -2113,7 +2238,7 @@ export function opSync<T extends object>(
 ): OpSync<T> {
   const origin = opt.origin ?? generateOrigin();
   const clock = opt.clock ?? createHlcClock();
-  const conv = createConvergingApply({
+  const conv = createReversibleApply({
     policies: opt.policies,
     folds: opt.folds,
     origin,
@@ -2135,41 +2260,201 @@ export function opSync<T extends object>(
     ...opt.emit,
     arrays: opt.emit?.arrays ?? 'unit',
   };
-  const log = opLog(
-    source,
-    opt.driver
-      ? { origin, driver: opt.driver, emit }
-      : { origin, injector: resolvedInjector as Injector, emit },
-  );
+  const calls: AskedCalls = { running: 0 };
+  const ask = <R>(fn: () => R): R => whileAsked(calls, fn);
+  const refuseIfAsked = (method: string): void => {
+    if (!calls.running) return;
+    throw new Error(
+      `[@mmstack/primitives] ${method} was called by code that is only asked for an answer (a clock, a fold, an emission floor, or whatever runs while the document is read or set). Such code may not call the replica: let it return its answer, and make the call once the replica is done.`,
+    );
+  };
 
   const canDefer = !opt.driver;
-  // deferred local envelopes, each beside the root it was minted with (never on the envelope)
-  const outbox = signal<readonly { env: OpEnvelope; ctx: EmitContext }[]>([]);
-  let receiving = false;
+  type Queued = {
+    readonly env: OpEnvelope;
+    readonly ctx: EmitContext;
+    /** The subscribers as its telling began, and how many of them were called. */
+    to?: readonly ((env: OpEnvelope, ctx?: EmitContext) => void)[];
+    called: number;
+  };
+  // own envelopes whose telling has not ended, oldest first
+  const queue = signal<readonly Queued[]>([]);
+  const wakes = signal(0);
+  // receives and hydrates in progress: nobody is told of an own write meanwhile
+  let taking = 0;
   let bumping = false;
   // set while a synced fork's commit is emitting: freezes emission cites to what the fork observed
   let scopeFrontier: DotFrontier | undefined;
   // the ingest seq at scope entry: own writes registered after it are observed by later emissions
   let scopeEntry: number | undefined;
 
-  const notify = (env: OpEnvelope, ctx: EmitContext): void => {
-    for (const cb of [...subscribers]) cb(env, ctx);
+  let ready = false;
+  const onRun = (): void => {
+    if (canDefer) wakes();
+    let raised: Raised | undefined;
+    try {
+      ask(source); // track every commit
+    } catch (error) {
+      raised = { error }; // what waits is told all the same
+    }
+    runEach(raised, () => {
+      if (ready) untracked(flush);
+    });
   };
-  const drainOutbox = (): void => {
-    // one at a time off the live queue: a nested flush() or a mid-drain local write keeps FIFO order
-    for (;;) {
-      const [next, ...rest] = untracked(outbox);
-      if (!next) return;
-      outbox.set(rest);
-      notify(next.env, next.ctx);
+  const log = createReplicaLog(
+    source,
+    opt.driver
+      ? { origin, driver: opt.driver, emit }
+      : { origin, injector: resolvedInjector as Injector, emit },
+    { calls, onRun },
+  );
+  ready = true;
+
+  /**
+   * Makes the next tick run when an own write is left queued or pending. Never raises. A write
+   * being told, or one left inside a receive, is the outer call's to wake for: a tick run from
+   * in there would otherwise wake itself without end.
+   */
+  const wake = (): void => {
+    if (!canDefer || taking) return;
+    try {
+      if (untracked(queue).some((q) => !q.to) || log.worthRetrying())
+        wakes.update((n) => n + 1);
+    } catch {
+      // a document that cannot be read is not woken for: every tick would raise again
     }
   };
 
   /**
-   * `root`: the store value these ops produced, captured now (before any reconcile). `before`: the
-   * store value before the write, by identity. A `peer` write, or any write under a frontier, lands
-   * as a peer receives it: the store ends at `before` moved by the deltas the registers return,
-   * never at the raw result.
+   * Tells every queued envelope, oldest first. A call made by a subscriber first finishes the
+   * envelope being told; an envelope leaves the queue when the call that began its telling ends.
+   */
+  const tellQueued = (): void => {
+    for (;;) {
+      const next = untracked(queue).find(
+        (q) => !q.to || q.called < q.to.length,
+      );
+      if (!next) return;
+      const began = !next.to;
+      const to = (next.to ??= [...subscribers]);
+      let raised: Raised | undefined;
+      while (next.called < to.length) {
+        try {
+          to[next.called++](next.env, next.ctx);
+        } catch (error) {
+          raised = { error };
+          next.called = to.length; // the subscribers after it do not hear this one
+        }
+      }
+      if (began)
+        runEach(raised, () =>
+          ask(() => queue.update((all) => all.filter((q) => q !== next))),
+        );
+      else if (raised) throw raised.error;
+    }
+  };
+
+  /** Tells what an own emission queued, unless older ones wait for the tick: then it waits too. */
+  const tellEmitted = (): void => {
+    if (taking) return;
+    const waiting = untracked(queue).filter((q) => !q.to);
+    if (canDefer && waiting.length > 1) return;
+    tellQueued();
+  };
+
+  const flush = (): void => {
+    if (calls.running) return;
+    try {
+      if (!taking) tellQueued();
+      log.flush();
+      if (!taking) tellQueued();
+    } finally {
+      wake();
+    }
+  };
+
+  const keepRecent = (env: OpEnvelope): void => {
+    recentLocal.push(env);
+    if (recentLocal.length > RECENT_LOCAL_CAP) recentLocal.shift();
+  };
+  const enqueue = (env: OpEnvelope, ctx: EmitContext): void =>
+    ask(() => queue.update((all) => [...all, { env, ctx, called: 0 }]));
+
+  const readDocument = (): T => ask(() => untracked(source));
+
+  /**
+   * Writes the registers and sets the document as one change, whole or not at all. `write` fills
+   * the registers; `roots` gives, from the document as it was, what to set and where the baseline
+   * moves (nothing when the document stays). Once it holds, `taken` records it in plain values
+   * and `announce` may set a signal.
+   */
+  const step = (
+    write: () => StoreOp[],
+    roots: (
+      now: T,
+      deltas: readonly StoreOp[],
+    ) => { readonly next: T; readonly base: T } | undefined,
+    taken: (base?: T) => void,
+    announce?: () => void,
+  ): void => {
+    const before = readDocument();
+    const refuseWrite = (): void => {
+      if (Object.is(readDocument(), before)) return;
+      throw new Error(
+        '[@mmstack/primitives] code that is only asked wrote the document while an envelope, a checkpoint or an emission was being taken. Nothing of it was taken, and that write goes out as a write of its own: write from a subscriber or from the app, never from a fold, a merge function or a getter.',
+      );
+    };
+    const { value: deltas, undo } = conv.reversible(() => ask(write));
+    let to: { readonly next: T; readonly base: T } | undefined;
+    try {
+      refuseWrite();
+      to = ask(() => roots(before, deltas));
+      refuseWrite();
+    } catch (e) {
+      undo();
+      throw e;
+    }
+    if (!to) {
+      taken();
+      return;
+    }
+
+    const { next, base } = to;
+    let raised: Raised | undefined;
+    try {
+      ask(() => source.set(next));
+    } catch (error) {
+      raised = { error };
+      let now: { readonly root: T } | undefined;
+      try {
+        now = { root: readDocument() };
+      } catch {
+        // what it shows is not known: the baseline stays
+      }
+      // the same object before and after cannot tell the two apart: it did not happen
+      if (!now || !Object.is(now.root, next) || Object.is(next, before)) {
+        undo();
+        const shown = now ? now.root : before;
+        // a third object: nothing of it may go out as an own write
+        runEach(raised, () => {
+          if (!Object.is(shown, before)) log.moveBaseline(shown);
+        });
+        return;
+      }
+    }
+    taken(base);
+    runEach(
+      raised,
+      () => log.moveBaseline(base),
+      () => announce?.(),
+    );
+  };
+
+  /**
+   * `root`: the store value these ops produced (before any reconcile). `before`: the store value
+   * before the write, by identity. A `peer` write, or any write under a frontier, lands as a peer
+   * receives it: the store ends at `before` moved by the deltas the registers return, never at the
+   * raw result, and a write still pending stays so.
    */
   const emitLocal = (
     ops: readonly StoreOp[],
@@ -2181,8 +2466,11 @@ export function opSync<T extends object>(
     const frontier = scopeFrontier;
     const since =
       scopeEntry === undefined ? undefined : { origin, seq: scopeEntry };
-    const stamped = conv.stamp(ops, { bump, frontier, since });
-    if (isDevMode()) lintWireValues(stamped);
+    const stamped = ask(() => {
+      const out = conv.stamp(ops, { bump, frontier, since });
+      if (isDevMode()) lintWireValues(out);
+      return out;
+    });
     const nextVersion = (versions.get(origin) ?? 0) + 1;
     const env: OpEnvelope = {
       proto: OP_PROTO_VERSION,
@@ -2190,41 +2478,79 @@ export function opSync<T extends object>(
       origin,
       writer: opt.writer,
       version: nextVersion,
-      hlc: clock.next(),
+      hlc: ask(() => clock.next()),
       policyVersion: opt.policyVersion ?? 0,
       ops: stamped,
     };
-    versions.set(origin, nextVersion);
     lastStamp = env.hlc;
-    let from = before;
-    let shown = root;
     if (peer || frontier) {
-      // a scoped emission with no carried value (a seed inside a scope) moves from the store as is
-      from ??= untracked(source);
-      // the write may lose its fold (a stale frontier, a custom fold, a parent that no longer
-      // shows): the store shows what the registers hold, in one echo-free set
-      const reconciled = conv.ingest(env, { local: true, reconcile: true });
-      shown = applyOps(from, reconciled);
-      log.apply([{ kind: 'set', path: [], next: shown }]);
+      const from = (before ?? readDocument()) as T;
+      let shown = from;
+      step(
+        () => conv.ingest(env, { local: true, reconcile: true }),
+        (now, deltas) => {
+          // the write may lose its fold: the store shows what the registers hold
+          const base = applyOps(from, deltas);
+          const taken = log.baseline();
+          if (Object.is(now, taken)) return { next: base, base };
+          const start = Object.is(from, taken)
+            ? now
+            : applyOps(from, diffOps(taken, now));
+          return { next: applyOps(start, deltas), base };
+        },
+        (base) => {
+          shown = base as T;
+          versions.set(origin, nextVersion);
+          keepRecent(env);
+        },
+        () => enqueue(env, { root, from, shown, raws: ops, bump }),
+      );
     } else {
-      conv.ingest(env, { local: true });
+      versions.set(origin, nextVersion);
+      ask(() => conv.ingest(env, { local: true }));
+      keepRecent(env);
+      enqueue(
+        env,
+        before === undefined
+          ? { root, shown: root, raws: ops, bump }
+          : { root, from: before, shown: root, raws: ops, bump },
+      );
     }
-    const ctx: EmitContext =
-      from === undefined
-        ? { root, shown, raws: ops, bump }
-        : { root, from, shown, raws: ops, bump };
-    deliver(env, ctx);
+    tellEmitted();
   };
 
-  const deliver = (env: OpEnvelope, ctx: EmitContext): void => {
-    recentLocal.push(env);
-    if (recentLocal.length > RECENT_LOCAL_CAP) recentLocal.shift();
-    // mid-receive, or a drain still owed → queue (frozen stamp verbatim) instead of emitting now
-    if (canDefer && (receiving || untracked(outbox).length)) {
-      outbox.update((q) => [...q, { env, ctx }]);
-      return;
+  /** Takes the own write up until nothing is pending. */
+  const takeUpAll = (): void => {
+    for (let taken = 0; log.pending(); taken++) {
+      if (taken === TAKE_UP_LIMIT)
+        throw new Error(
+          `[@mmstack/primitives] code that is only asked keeps writing the document: after ${TAKE_UP_LIMIT} own writes in a row another one was waiting, so what was being taken was not. A clock, a fold or an emission floor returns an answer; it does not write the document each time it is asked.`,
+        );
+      log.flush();
     }
-    notify(env, ctx);
+  };
+
+  /** Stamps every own write before the step: what comes in was not seen by whoever made them. */
+  const open = (stamps: readonly Hlc[]): void => {
+    takeUpAll();
+    for (const hlc of stamps) ask(() => clock.observe(hlc));
+    takeUpAll();
+  };
+
+  /** The frame of a receive or a hydrate: nobody is told inside; `tells` once it ended well. */
+  const take = (run: () => void, tells: boolean): void => {
+    const outermost = taking === 0;
+    taking++;
+    try {
+      try {
+        run();
+      } finally {
+        taking--;
+      }
+      if (outermost && tells) tellQueued();
+    } finally {
+      if (outermost) wake();
+    }
   };
 
   const mintSeed = (): void => {
@@ -2236,7 +2562,7 @@ export function opSync<T extends object>(
     const ops: SyncOp[] = [
       { kind: 'set', path: [], next: root, cites: [], epoch: 0 },
     ];
-    if (isDevMode()) lintWireValues(ops);
+    if (isDevMode()) ask(() => lintWireValues(ops));
     const version = (versions.get(origin) ?? 0) + 1;
     const env: OpEnvelope = {
       proto: OP_PROTO_VERSION,
@@ -2244,34 +2570,127 @@ export function opSync<T extends object>(
       origin,
       writer: opt.writer,
       version,
-      hlc: clock.next(),
+      hlc: ask(() => clock.next()),
       policyVersion: opt.policyVersion ?? 0,
       ops,
       seed: true,
     };
     versions.set(origin, version);
     lastStamp = env.hlc;
-    conv.ingest(env, { local: true });
-    deliver(env, {
+    ask(() => conv.ingest(env, { local: true }));
+    keepRecent(env);
+    enqueue(env, {
       root,
       shown: root,
       raws: [{ kind: 'set', path: [], next: root }],
       bump: false,
     });
+    tellEmitted();
   };
 
   const unsub = log.subscribe((batch, ctx) =>
     emitLocal(batch.ops, ctx?.root ?? untracked(source), ctx?.from),
   );
 
-  // fires on the tick after an envelope was queued: emits frozen local envelopes outside any receive frame
-  const drainRun = (): void => {
-    if (outbox().length) untracked(drainOutbox);
+  const behind = computed(() => log.behind() || queue().length > 0);
+
+  const runBumped = (fn: () => void): void => {
+    log.flush(); // earlier pending writes emit un-bumped
+    const was = bumping;
+    bumping = true;
+    let failed = false;
+    let error: unknown;
+    try {
+      fn();
+    } catch (e) {
+      failed = true;
+      error = e;
+    }
+    try {
+      log.flush(); // the writes fn made carry the bump, also when fn threw
+    } catch (e) {
+      if (!failed) {
+        failed = true;
+        error = e;
+      }
+    } finally {
+      bumping = was;
+    }
+    if (failed) throw error;
   };
-  const behind = computed(() => log.behind() || outbox().length > 0);
-  const drainRef = canDefer
-    ? effect(drainRun, { injector: resolvedInjector as Injector })
-    : null;
+
+  const runScoped = (frontier: DotFrontier, fn: () => void): void => {
+    log.flush(); // earlier pending writes emit against the frontier in force, not this one
+    const outer = scopeFrontier;
+    const outerEntry = scopeEntry;
+    scopeFrontier = frontier;
+    scopeEntry = conv.captureFrontier().seq;
+    let failed = false;
+    let error: unknown;
+    try {
+      fn();
+    } catch (e) {
+      failed = true;
+      error = e;
+    }
+    try {
+      log.flush(); // stamp + register the scoped writes now, while the frontier is frozen
+    } catch (e) {
+      // the body's error wins over a flush error behind it
+      if (!failed) {
+        failed = true;
+        error = e;
+      }
+    } finally {
+      // restore, never clear: a scope opened inside another (a fork commit inside a manager
+      // emission) hands the outer one back its frontier for the writes that follow
+      scopeFrontier = outer;
+      scopeEntry = outerEntry;
+    }
+    if (failed) throw error;
+  };
+
+  const restoreTail: OpSync<T>['restore'] = (
+    all,
+    highWater,
+    floors,
+    clockHigh,
+  ) => {
+    // an outbox written under another protocol folds differently: drop it, loudly
+    const envs = all.filter((env) => {
+      if (env.proto === OP_PROTO_VERSION) return true;
+      const reason = `proto ${env.proto} (expected ${OP_PROTO_VERSION})`;
+      if (isDevMode()) {
+        console.warn(
+          `[@mmstack/primitives] restore dropped an outbox envelope with ${reason}: an offline tail from another protocol version is never replayed`,
+        );
+      }
+      opt.onReject?.(env, reason);
+      return false;
+    });
+    if (floors) conv.restoreFloors(floors);
+    if (clockHigh) ask(() => clock.observe(clockHigh)); // an acked, dropped tail still moved the clock
+    let tailOrigin: string | undefined;
+    for (const env of envs) {
+      ask(() => clock.observe(env.hlc)); // keep the clock ≥ restored stamps before any future mint
+      // register it as a local write (survives a reconnect merge) and show what the registers
+      // hold, as a receiver would: one echo-free set per envelope
+      const deltas = ask(() =>
+        conv.ingest(env, { local: true, reconcile: true }),
+      );
+      if (deltas.length) log.apply(deltas);
+      keepRecent(env);
+      versions.set(
+        env.origin,
+        Math.max(versions.get(env.origin) ?? 0, env.version),
+      );
+      tailOrigin = env.origin;
+    }
+    if (highWater != null) {
+      const at = tailOrigin ?? origin;
+      versions.set(at, Math.max(versions.get(at) ?? 0, highWater));
+    }
+  };
 
   return {
     origin,
@@ -2280,232 +2699,252 @@ export function opSync<T extends object>(
       return () => subscribers.delete(cb);
     },
     receive: (env) => {
-      if (env.origin === origin) return;
-      if (env.proto !== OP_PROTO_VERSION) {
+      refuseIfAsked('receive');
+      const { from, proto } = ask(() => ({
+        from: env.origin,
+        proto: env.proto,
+      }));
+      if (from === origin) return;
+      if (proto !== OP_PROTO_VERSION) {
         if (isDevMode()) {
           console.warn(
-            `[@mmstack/primitives] dropped envelope with proto ${env.proto} (expected ${OP_PROTO_VERSION}: ops must carry cites + epoch; emitters from another protocol version are rejected rather than silently mixed)`,
+            `[@mmstack/primitives] dropped envelope with proto ${proto} (expected ${OP_PROTO_VERSION}: ops must carry cites + epoch; emitters from another protocol version are rejected rather than silently mixed)`,
           );
         }
         return;
       }
-      const reason = validateEnvelope(env);
+      const reason = ask(() => validateEnvelope(env));
       if (reason !== null) {
         if (isDevMode()) {
           console.warn(
-            `[@mmstack/primitives] dropped malformed envelope (${reason}) from origin ${String(env.origin)}`,
+            `[@mmstack/primitives] dropped malformed envelope (${reason}) from origin ${String(from)}`,
           );
         }
         opt.onReject?.(env, reason);
         return;
       }
 
-      const known = versions.get(env.origin);
-      if (known !== undefined && env.version <= known) return; // duplicate/covered — idempotent
-      if (known !== undefined && env.version !== known + 1) {
-        opt.onGap?.(env.origin, known + 1, env.version);
-      }
-      versions.set(env.origin, env.version);
-      receiving = true;
-      try {
-        log.flush();
-        clock.observe(env.hlc);
-        const ops = conv.ingest(env);
-        if (ops.length) log.apply(ops);
-      } finally {
-        receiving = false;
-      }
+      const { version, hlc } = ask(() => ({
+        version: env.version,
+        hlc: { p: env.hlc.p, l: env.hlc.l },
+      }));
+      const covered = (): boolean => (versions.get(from) ?? -1) >= version;
+      if (covered()) return; // duplicate: idempotent
+      take(() => {
+        const known = versions.get(from);
+        if (known !== undefined && version !== known + 1) {
+          opt.onGap?.(from, known + 1, version);
+          if (covered()) return; // the gap callback may have taken it
+        }
+        open([hlc]);
+        step(
+          () => conv.ingest(env),
+          (now, deltas) => {
+            if (!deltas.length) return undefined;
+            const next = applyOps(now, deltas);
+            const taken = log.baseline();
+            return {
+              next,
+              base: Object.is(now, taken) ? next : applyOps(taken, deltas),
+            };
+          },
+          () => versions.set(from, version),
+        );
+      }, !canDefer);
     },
-    flush: () => {
-      drainOutbox();
-      log.flush();
-    },
+    flush,
     behind,
     emitOps: (ops, o) => {
-      const fault = validateOps(ops);
+      refuseIfAsked('emitOps');
+      const fault = ask(() => validateOps(ops));
       if (fault)
         throw new Error(
           `[@mmstack/primitives] emitOps: ill-formed batch (${fault})`,
         );
-      log.flush(); // earlier pending writes emit first, on their own
-      const pre = untracked(source);
       const was = bumping;
-      bumping = was || !!o?.bump;
       try {
-        emitLocal(ops, applyOps(pre, ops), pre, true);
+        log.flush(); // earlier pending writes emit first, on their own
+        // not the live document: a write a subscriber just made is a write of its own
+        const pre = log.baseline();
+        const root = ask(() => applyOps(pre, ops));
+        bumping = was || !!o?.bump;
+        emitLocal(ops, root, pre, true);
       } finally {
         bumping = was;
+        wake();
       }
     },
     override: (fn) => {
-      log.flush(); // earlier pending writes emit un-bumped
-      const was = bumping;
-      bumping = true;
-      let failed = false;
-      let error: unknown;
+      refuseIfAsked('override');
       try {
-        fn();
-      } catch (e) {
-        failed = true;
-        error = e;
-      }
-      try {
-        log.flush(); // the writes fn made carry the bump, also when fn threw
-      } catch (e) {
-        if (!failed) {
-          failed = true;
-          error = e;
-        }
+        runBumped(fn);
       } finally {
-        bumping = was;
+        wake();
       }
-      if (failed) throw error;
     },
     captureFrontier: () => {
-      log.flush(); // fold pending base writes in first, so they count as observed
-      return conv.captureFrontier();
+      if (calls.running) return conv.captureFrontier();
+      try {
+        log.flush(); // fold pending base writes in first, so they count as observed
+        return conv.captureFrontier();
+      } finally {
+        wake();
+      }
     },
     liveUnder: (path) => conv.liveUnder(path),
     liveAt: (path) => conv.liveAt(path),
     appliedFrontier: () => conv.appliedFrontier(),
     commitScope: (frontier, fn) => {
-      log.flush(); // earlier pending writes emit against the frontier in force, not this one
-      const outer = scopeFrontier;
-      const outerEntry = scopeEntry;
-      scopeFrontier = frontier;
-      scopeEntry = conv.captureFrontier().seq;
-      let failed = false;
-      let error: unknown;
+      refuseIfAsked('commitScope');
       try {
-        fn();
-      } catch (e) {
-        failed = true;
-        error = e;
-      }
-      try {
-        log.flush(); // stamp + register the scoped writes now, while the frontier is frozen
-      } catch (e) {
-        // the body's error wins over a flush error behind it
-        if (!failed) {
-          failed = true;
-          error = e;
-        }
+        runScoped(frontier, fn);
       } finally {
-        // restore, never clear: a scope opened inside another (a fork commit inside a manager
-        // emission) hands the outer one back its frontier for the writes that follow
-        scopeFrontier = outer;
-        scopeEntry = outerEntry;
+        wake();
       }
-      if (failed) throw error;
     },
     watermark: () => Object.fromEntries(versions),
-    settle: (settled, paths) => conv.settle(settled, paths),
+    settle: (settled, paths) => {
+      refuseIfAsked('settle');
+      try {
+        conv.settle(settled, paths);
+      } finally {
+        wake();
+      }
+    },
     adopt: (next) => {
+      refuseIfAsked('adopt');
       if (instance !== undefined && instance !== '' && next !== instance)
         conv.clearFloors();
       instance = next;
+      wake();
     },
     floors: () => conv.emissionFloors(),
     lastStamp: () => lastStamp,
     snapshot: () => {
-      log.flush();
+      refuseIfAsked('snapshot');
+      flush();
       return {
         proto: OP_PROTO_VERSION,
-        root: untracked(source),
+        // not the live document: a write made since the flush is in no register yet
+        root: log.baseline(),
         registers: conv.checkpoint(),
         wm: Object.fromEntries(versions),
       };
     },
-    seed: mintSeed,
+    seed: () => {
+      refuseIfAsked('seed');
+      try {
+        mintSeed();
+      } finally {
+        wake();
+      }
+    },
     hydrate: (state, pending) => {
+      refuseIfAsked('hydrate');
+      const proto = ask(() => state.proto);
       // absent = written before the field existed = 3; below 3 registers lack cites + epoch, above
       // they may mean something this fold cannot read: neither is guessed at
       // 4, 5 and 6 are the current register shape too (5 changed the room contract, 6 the
       // handshake and 7 the materialization, not the checkpoint)
       if (
-        state.proto !== undefined &&
-        state.proto !== 3 &&
-        state.proto !== 4 &&
-        state.proto !== 5 &&
-        state.proto !== 6 &&
-        state.proto !== OP_PROTO_VERSION
+        proto !== undefined &&
+        proto !== 3 &&
+        proto !== 4 &&
+        proto !== 5 &&
+        proto !== 6 &&
+        proto !== OP_PROTO_VERSION
       ) {
         throw new Error(
-          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${state.proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5, 6 and ${OP_PROTO_VERSION} checkpoints`,
+          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5, 6 and ${OP_PROTO_VERSION} checkpoints`,
         );
       }
-      log.flush();
 
-      const source = pending ?? recentLocal;
-      const toReplay = source.filter(
-        (e) => e.version > (state.wm?.[e.origin] ?? 0),
-      );
-      conv.reset();
-      // like receive: local stamps must sort after every write this state carries
-      for (const r of state.registers ?? []) {
-        for (const s of r.siblings) clock.observe(s.hlc);
-        for (const h of Object.values(r.water)) clock.observe(h);
-      }
-      for (const e of toReplay) {
-        clock.observe(e.hlc);
-        versions.set(
-          e.origin,
-          Math.max(versions.get(e.origin) ?? 0, e.version),
-        );
-      }
-      // parity: the root is what THIS fold derives from the loaded registers, whatever fold wrote
-      // the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
-      const deltas: StoreOp[] = conv.load(state.registers ?? []);
-      for (const e of toReplay) {
-        deltas.push(...conv.ingest(e, { local: true, reconcile: true }));
-      }
-      log.apply([
-        { kind: 'set', path: [], next: applyOps(state.root, deltas) },
-      ]);
-      for (const [o, v] of Object.entries(state.wm ?? {})) {
-        versions.set(o, Math.max(versions.get(o) ?? 0, v));
-      }
-    },
-    restore: (all, highWater, floors, clockHigh) => {
-      // an outbox written under another protocol folds differently: drop it, loudly
-      const envs = all.filter((env) => {
-        if (env.proto === OP_PROTO_VERSION) return true;
-        const reason = `proto ${env.proto} (expected ${OP_PROTO_VERSION})`;
-        if (isDevMode()) {
-          console.warn(
-            `[@mmstack/primitives] restore dropped an outbox envelope with ${reason}: an offline tail from another protocol version is never replayed`,
-          );
+      type Replayed = {
+        readonly env: OpEnvelope;
+        readonly origin: string;
+        readonly version: number;
+        readonly hlc: Hlc;
+      };
+      const read = ask(() => {
+        const numbers = new Map(Object.entries(state.wm ?? {}));
+        const stamps: Hlc[] = [];
+        const keep = ({ p, l }: Hlc): Hlc => ({ p, l });
+        for (const r of state.registers ?? []) {
+          for (const s of r.siblings) stamps.push(keep(s.hlc));
+          for (const h of Object.values(r.water)) stamps.push(keep(h));
         }
-        opt.onReject?.(env, reason);
-        return false;
+        const uncovered = (envs: readonly OpEnvelope[]): Replayed[] =>
+          envs
+            .map((env) => ({
+              env,
+              origin: env.origin,
+              version: env.version,
+              hlc: keep(env.hlc),
+            }))
+            .filter((e) => e.version > (numbers.get(e.origin) ?? 0));
+        const given = pending && uncovered(pending);
+        // like receive: local stamps must sort after every write this state carries
+        for (const e of given ?? uncovered(recentLocal)) stamps.push(e.hlc);
+        return { numbers, stamps, uncovered, given };
       });
-      if (floors) conv.restoreFloors(floors);
-      if (clockHigh) clock.observe(clockHigh); // an acked, dropped tail still moved the clock
-      let tailOrigin: string | undefined;
-      for (const env of envs) {
-        clock.observe(env.hlc); // keep the clock ≥ restored stamps before any future mint
-        // register it as a local write (survives a reconnect merge) and show what the registers
-        // hold, as a receiver would: one echo-free set per envelope
-        const deltas = conv.ingest(env, { local: true, reconcile: true });
-        if (deltas.length) log.apply(deltas);
-        recentLocal.push(env);
-        if (recentLocal.length > RECENT_LOCAL_CAP) recentLocal.shift();
-        versions.set(
-          env.origin,
-          Math.max(versions.get(env.origin) ?? 0, env.version),
+
+      take(() => {
+        open(read.stamps);
+        const replayed = ask(() => {
+          const once = new Map<string, Replayed>();
+          for (const e of [
+            ...(read.given ?? read.uncovered(recentLocal)),
+            ...read.uncovered(untracked(queue).map((q) => q.env)),
+          ]) {
+            const key = `${e.version}:${e.origin}`;
+            if (!once.has(key)) once.set(key, e);
+          }
+          return [...once.values()].sort((a, b) => a.version - b.version);
+        });
+        step(
+          () => {
+            conv.reset();
+            // parity: the root is what THIS fold derives from the loaded registers, whatever fold
+            // wrote the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
+            const deltas = conv.load(state.registers ?? []);
+            for (const e of replayed)
+              deltas.push(
+                ...conv.ingest(e.env, { local: true, reconcile: true }),
+              );
+            return deltas;
+          },
+          (_now, deltas) => {
+            const next = applyOps(state.root, deltas);
+            return { next, base: next };
+          },
+          () => {
+            const raise = (o: string, v: number): void => {
+              versions.set(o, Math.max(versions.get(o) ?? 0, v));
+            };
+            for (const e of replayed) raise(e.origin, e.version);
+            for (const [o, v] of read.numbers) raise(o, v);
+          },
         );
-        tailOrigin = env.origin;
-      }
-      if (highWater != null) {
-        const at = tailOrigin ?? origin;
-        versions.set(at, Math.max(versions.get(at) ?? 0, highWater));
+      }, true);
+    },
+    restore: (envs, highWater, floors, clockHigh) => {
+      refuseIfAsked('restore');
+      try {
+        restoreTail(envs, highWater, floors, clockHigh);
+      } finally {
+        wake();
       }
     },
     destroy: () => {
-      drainOutbox(); // don't silently drop frozen-but-unsent local writes
+      refuseIfAsked('destroy');
+      try {
+        tellQueued(); // don't silently drop frozen-but-unsent local writes
+      } catch (e) {
+        wake();
+        throw e;
+      }
       unsub();
       subscribers.clear();
-      drainRef?.destroy();
       log.destroy();
     },
   };

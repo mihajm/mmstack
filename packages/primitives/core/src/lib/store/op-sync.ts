@@ -8,9 +8,10 @@ import {
   untracked,
   type WritableSignal,
 } from '@angular/core';
+import { recordWrite } from '../concurrent/active-transaction';
 import { getSignalEquality } from '../get-signal-equality';
 import {
-  forkStore,
+  createFork,
   merge3,
   type Fork,
   type ForkStoreOptions,
@@ -1982,15 +1983,35 @@ export type OpSyncCheckpoint<T = unknown> = {
 
 /**
  * A {@link Fork} of a synced store. Everything a plain fork does, plus `rebase()`. Committing it
- * cites only the dots the fork observed when it was created (or last rebased), so an edit that
- * landed on the base mid-flight stays a concurrent sibling and the configured fold decides between
- * them; an approval click never silently discards a concurrent write.
+ * cites only the dots the fork observed when it was created (or last committed, discarded or
+ * rebased), so an edit that landed on the base mid-flight stays a concurrent sibling and the
+ * configured fold decides between them; an approval click never silently discards a concurrent
+ * write.
+ *
+ * After a commit that was taken the fork is as a new one over the base, also when the commit lost
+ * the fold: it shows the base, and the next commit does not send the lost value again. A commit is
+ * taken when the call returns, and also when it throws after the write was stamped (a subscriber
+ * threw as it was told). When it throws before that, the fork keeps every edit and committing again
+ * sends them. When the base takes only a part of the write, or none, the commit sets the base back
+ * and throws, and nothing of it is sent; what the store will not give back, as a key a store of
+ * `extendStore` took on, is sent, and the edits stay.
+ *
+ * `discard()` observes the base first. When a write of the base is waiting and cannot be stamped,
+ * it throws, and the fork is as it was.
  */
 export type SyncedFork<T> = Fork<T> & {
   /**
    * Re-observe the base: a following `commit()` cites the dots visible NOW, so the fork's edits
-   * supersede everything currently on the base (the reviewed-and-apply step). Keeps the staged
-   * edits; only advances what the next commit claims to have seen.
+   * supersede everything currently on the base (the reviewed-and-apply step).
+   *
+   * What the fork shows stays as it is, and from then on it holds only what differs from the base.
+   * An edit the base already shows ends, so the fork follows the base there again, and so does one
+   * that is not shown because its record is gone. A record the fork wrote whole is held by the
+   * keys that differ: when the base then removes that record, they go with it. With `'coarse'` or a
+   * function of your own as the strategy only what the next commit claims to have seen moves.
+   *
+   * A transaction that wrote the fork and aborts later still takes its own edits back. When it
+   * throws, the fork is as it was.
    */
   rebase(): void;
 };
@@ -3985,8 +4006,10 @@ export function opSync<T extends object>(
  * emits its diff citing only those observed dots, so an edit that landed on the base mid-flight
  * stays a concurrent sibling and the configured fold decides between them, rather than the commit
  * overwriting a write it never saw. `rebase()` re-observes the base (a following commit then
- * supersedes what is visible now, the reviewed-and-apply step). `discard()` drops the staged edits
- * and re-observes the base as well. A commit replaces the committer's OWN earlier write at the same
+ * supersedes what is visible now, the reviewed-and-apply step) and ends the edits the base already
+ * shows. `discard()` drops the staged edits and re-observes the base as well, and so does a commit
+ * that was taken: see {@link SyncedFork}. A transaction that aborts puts the edits back, and what
+ * the fork had observed with them. A commit replaces the committer's OWN earlier write at the same
  * path even when the fork did not observe it (one live write per writer per path); writes by other
  * writers stay concurrent. After `commit()` the base shows what the registers hold, the same value
  * every peer shows (a store that agreed with its registers, seeded or hydrated, agrees after; a
@@ -3996,22 +4019,24 @@ export function opSync<T extends object>(
  * sync-agnostic.
  */
 export function syncedFork<T extends Record<string, any>>(
-  sync: OpSync,
+  sync: Pick<
+    OpSync,
+    'origin' | 'captureFrontier' | 'commitScope' | 'watermark'
+  >,
   store: WritableSignalStore<T>,
   opt?: ForkStoreOptions<T>,
 ): SyncedFork<T> {
-  let frontier = sync.captureFrontier();
-  const f = forkStore(store, opt);
-  return {
-    store: f.store,
-    ops: f.ops,
-    commit: () => sync.commitScope(frontier, () => f.commit()),
-    discard: () => {
-      f.discard();
-      frontier = sync.captureFrontier();
-    },
-    rebase: () => {
-      frontier = sync.captureFrontier();
-    },
+  const frontier = signal<DotFrontier | undefined>(sync.captureFrontier());
+  // recorded, so a transaction that aborts puts it back with the edits
+  const set = (next: DotFrontier | undefined): void => {
+    recordWrite(frontier as WritableSignal<unknown>);
+    frontier.set(next);
   };
+  return createFork(store, opt, {
+    commit: (body) =>
+      sync.commitScope(untracked(frontier) ?? sync.captureFrontier(), body),
+    stamped: () => sync.watermark()[sync.origin] ?? 0,
+    observe: () => set(sync.captureFrontier()),
+    forget: () => set(undefined),
+  });
 }

@@ -19,6 +19,7 @@ import {
   swapRecorder,
 } from './active-transaction';
 import { isStore } from '../store/internals';
+import { structEq } from '../store/predicates';
 import { recordHoldEntry } from './hold-seed';
 import { snapshot } from './snapshot';
 import { bindAbort } from './transaction-driver';
@@ -52,6 +53,11 @@ export type RecordOptions = {
    * `mine` is the value this entry produced and `pre` the value before it, so paths another writer
    * changed since are kept. Without it a signal is restored to `pre` only when the transaction still
    * owns it and its value is still `mine`.
+   *
+   * When the transaction wrote the signal in several slices and others wrote it in between, it is
+   * asked several times for each time others did, also to tell what is no longer this
+   * transaction's. So it has to be a three-way merge without effects: what led from its first
+   * argument to its second, carried over to its third.
    */
   readonly reconcile?: (
     mine: unknown,
@@ -205,15 +211,92 @@ export function supersedeOwner(sig: WritableSignal<unknown>): void {
 
 /** One atomic compare-and-restore. */
 function undo(e: Entry): void {
-  const cur = untracked(e.target);
   const owned = owners.get(e.target) === e;
-  if (e.reconcile) {
-    const next = e.reconcile(e.mine, cur, e.pre);
-    if (!Object.is(next, cur)) e.target.set(next);
-  } else if (owned && Object.is(cur, e.mine)) {
-    e.target.set(e.pre);
-  }
+  if (owned && Object.is(untracked(e.target), e.mine)) e.target.set(e.pre);
   if (owned) handBack(e);
+}
+
+/** What a transaction did to a target while nobody else wrote it, over one entry or more. */
+type Stretch = { readonly pre: unknown; mine: unknown };
+
+/** Entries of one transaction for one target that share a `reconcile`. */
+type Run = {
+  readonly reconcile: NonNullable<RecordOptions['reconcile']>;
+  readonly entries: Entry[];
+  /** Oldest first. */
+  readonly stretches: Stretch[];
+};
+
+/** The runs of a log, each by its oldest entry. An entry without a `reconcile` ends a run. */
+function runsOf(log: readonly Entry[]): ReadonlyMap<Entry, Run> {
+  const runs = new Map<Entry, Run>();
+  const latest = new Map<WritableSignal<unknown>, Run>();
+  for (const e of log) {
+    const { target, reconcile, pre, mine } = e;
+    if (!reconcile) {
+      latest.delete(target);
+      continue;
+    }
+    let run = latest.get(target);
+    if (run?.reconcile !== reconcile) {
+      run = { reconcile, entries: [], stretches: [] };
+      runs.set(e, run);
+      latest.set(target, run);
+    }
+    run.entries.push(e);
+    const last = run.stretches.at(-1);
+    if (last && Object.is(last.mine, pre)) last.mine = mine;
+    else run.stretches.push({ pre, mine });
+  }
+  return runs;
+}
+
+/**
+ * The stretches with as few as can be: where others wrote only what the stretch before had left
+ * alone, their write is taken as made before it, and the stretch and the next are one.
+ */
+function joined({ reconcile, stretches }: Run): readonly Stretch[] {
+  const out: Stretch[] = [];
+  for (const next of stretches) {
+    const last = out.at(-1);
+    if (last) {
+      const pre = reconcile(last.mine, next.pre, last.pre);
+      if (structEq(reconcile(last.pre, last.mine, pre), next.pre)) {
+        out[out.length - 1] = { pre, mine: next.mine };
+        continue;
+      }
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+/**
+ * Undoes a run, newest stretch first, and sets the target once. A stretch is undone where what it
+ * wrote is still shown. Where it is not, another writer took over, and no older stretch may take
+ * that writer's value for its own, equal as it may be: `yielded` is `value` with something else at
+ * every such place.
+ */
+function undoRun(run: Run): void {
+  const { reconcile, entries } = run;
+  const { target } = entries[0];
+  const stretches = joined(run);
+  const cur = untracked(target);
+  let value = cur;
+  let yielded = cur;
+  for (let i = stretches.length - 1; i >= 0; i--) {
+    const { pre, mine } = stretches[i];
+    let next = reconcile(mine, value, pre);
+    if (!Object.is(yielded, value)) next = reconcile(yielded, value, next);
+    if (i > 0) {
+      const lost = reconcile(value, mine, pre); // `pre`, but for what was written and is not shown
+      yielded = reconcile(pre, lost, reconcile(value, yielded, next));
+    }
+    value = next;
+  }
+  if (!Object.is(value, cur)) target.set(value);
+  for (let i = entries.length - 1; i >= 0; i--)
+    if (owners.get(target) === entries[i]) handBack(entries[i]);
 }
 
 /** Runs before a transaction's outermost slice; the function it returns runs after it. */
@@ -250,7 +333,14 @@ export function createTransaction(): Transaction {
     closed = true;
     untracked(() => {
       for (const e of log) finalize(e);
-      if (undoAll) for (let i = log.length - 1; i >= 0; i--) undo(log[i]);
+      if (!undoAll) return;
+      const runs = runsOf(log);
+      for (let i = log.length - 1; i >= 0; i--) {
+        const e = log[i];
+        const run = runs.get(e);
+        if (run) undoRun(run);
+        else if (!e.reconcile) undo(e);
+      }
     });
     // closed entries are inert: drop their links so a long-lived signal holds no history
     for (const e of log) {

@@ -21,14 +21,13 @@ import {
 } from '@mmstack/mesh-protocol';
 import {
   createJournal,
-  forkStore,
   OP_PROTO_VERSION,
   opSync,
   registerResource,
   storeJournalPort,
+  syncedFork,
   validateEnvelope,
   type DiffOpsOptions,
-  type DotFrontier,
   type ForkStoreOptions,
   type Journal,
   type JournalStore,
@@ -374,8 +373,10 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * fork observes the room as it is now; committing emits its diff citing only those observed
    * writes, so an edit that lands on the room while the fork is open stays a concurrent value the
    * merge policy decides rather than being overwritten by the commit. Call `rebase()` to re-observe
-   * the room and commit on top of the latest instead. `discard()` drops the staged edits and also
-   * re-observes the room, so a later commit on the same fork cites the room as it is at the discard.
+   * the room and commit on top of the latest instead; an edit the room already shows then ends.
+   * `discard()` drops the staged edits and also re-observes the room, and so does a commit, so a
+   * later commit on the same fork cites the room as it is then. A commit that throws before it was
+   * stamped keeps the staged edits. See `SyncedFork` in `@mmstack/primitives`.
    * Before the boot nothing has been observed, so a fork commit made then is a plain held write.
    */
   fork(
@@ -1438,28 +1439,22 @@ export function meshSync<T extends object>(
       directListeners.add(cb);
       return () => directListeners.delete(cb);
     },
-    fork: (forkOpt) => {
-      const f = forkStore(
+    fork: (forkOpt) =>
+      syncedFork(
+        // before the start nothing has been observed: a commit is a plain held write, with no number
+        {
+          get origin() {
+            return started ? sync.origin : '';
+          },
+          captureFrontier: () =>
+            started ? sync.captureFrontier() : { seq: 0 },
+          commitScope: (frontier, fn) =>
+            started ? sync.commitScope(frontier, fn) : fn(),
+          watermark: () => (started ? sync.watermark() : {}),
+        },
         source as unknown as WritableSignalStore<T & Record<string, any>>,
         forkOpt,
-      );
-
-      let frontier: DotFrontier = started ? sync.captureFrontier() : { seq: 0 };
-      const recapture = (): void => {
-        frontier = started ? sync.captureFrontier() : { seq: 0 };
-      };
-      return {
-        store: f.store,
-        ops: f.ops,
-        commit: () =>
-          started ? sync.commitScope(frontier, () => f.commit()) : f.commit(),
-        discard: () => {
-          f.discard();
-          recapture();
-        },
-        rebase: recapture,
-      };
-    },
+      ),
     conflicts,
     unstored,
     compaction: compaction.asReadonly(),

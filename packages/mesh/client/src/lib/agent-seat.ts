@@ -8,13 +8,12 @@ import {
 } from '@mmstack/mesh-protocol';
 import {
   createStoreContext,
-  forkStore,
   isStoreReservedKey,
   OP_PROTO_VERSION,
   opSync,
   store,
+  syncedFork,
   validateEnvelope,
-  type DotFrontier,
   type ForkStoreOptions,
   type DiffOpsOptions,
   type MergePolicyEntry,
@@ -221,9 +220,11 @@ export type AgentSeat<T extends object> = {
    * An isolated branch for a reviewable proposal. The fork observes the room as it is now;
    * `commit()` emits its diff citing only those observed writes, so a room edit that lands
    * while the fork is open survives as a concurrent value for the merge policy to resolve
-   * instead of being overwritten. `rebase()` re-observes the room; `discard()` drops the
-   * staged edits and also re-observes the room, so a later commit on the same fork cites the
-   * room as it is at the discard.
+   * instead of being overwritten. `rebase()` re-observes the room and ends the edits the room
+   * already shows; `discard()` drops the staged edits and also re-observes the room, and so does
+   * a commit, so a later commit on the same fork cites the room as it is then. A commit that
+   * throws before it was stamped keeps the staged edits. See `SyncedFork` in
+   * `@mmstack/primitives`.
    */
   fork(
     opt?: ForkStoreOptions<T & Record<string, any>>,
@@ -683,27 +684,26 @@ export function agentSeat<T extends object>(
       return () => listeners.delete(cb);
     },
     fork: (forkOpt) => {
-      const f = forkStore(doc, forkOpt);
-      let frontier: DotFrontier = sync ? sync.captureFrontier() : { seq: 0 };
-      const recapture = (): void => {
-        frontier = sync ? sync.captureFrontier() : { seq: 0 };
-      };
+      const f = syncedFork(
+        // before the start nothing has been observed: a commit is a plain held write, with no number
+        {
+          get origin() {
+            return sync?.origin ?? '';
+          },
+          captureFrontier: () => (sync ? sync.captureFrontier() : { seq: 0 }),
+          commitScope: (frontier, fn) =>
+            sync ? sync.commitScope(frontier, fn) : fn(),
+          watermark: () => sync?.watermark() ?? {},
+        },
+        doc,
+        forkOpt,
+      );
       return {
-        store: f.store,
-        ops: f.ops,
+        ...f,
         commit: () => {
-          if (!sync) {
-            f.commit(); // before the start nothing has been observed: a plain held write
-            return;
-          }
-          sync.commitScope(frontier, () => f.commit());
-          sync.flush();
+          f.commit();
+          sync?.flush();
         },
-        discard: () => {
-          f.discard();
-          recapture();
-        },
-        rebase: recapture,
       };
     },
     acked,

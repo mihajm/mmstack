@@ -601,6 +601,21 @@ describe('a read and the reads after it', () => {
       expect(await search(SUBJECTS.store)).toBeNull();
     });
 
+    it('a fork of a store', async () => {
+      expect(await search(SUBJECTS.forkStore)).toBeNull();
+    });
+
+    it('pinned: a fork read between two changes of its base keeps the staged edit', async () => {
+      expect(
+        await breakOf(SUBJECTS.forkStore, [
+          act(1, 1),
+          act(0, 1),
+          extra,
+          act(0, 0),
+        ]),
+      ).toBeNull();
+    });
+
     it('the rows of mapArray', async () => {
       expect(await search(SUBJECTS.mapArray)).toBeNull();
     });
@@ -655,21 +670,6 @@ describe('a read and the reads after it', () => {
     it('the reorders of mapArray, as its documentation says', async () => {
       expect(await search(SUBJECTS.mapArrayReorders)).not.toBeNull();
     });
-
-    it('a fork of a store', async () => {
-      expect(await search(SUBJECTS.forkStore)).not.toBeNull();
-    });
-
-    it('pinned: a fork read between two changes of its base drops the staged edit', async () => {
-      expect(
-        await breakOf(SUBJECTS.forkStore, [
-          act(1, 1),
-          act(0, 1),
-          extra,
-          act(0, 0),
-        ]),
-      ).not.toBeNull();
-    });
   });
   const UNCHANGED: [string, Subject][] = [
     ['a computed', SUBJECTS.computed],
@@ -678,6 +678,7 @@ describe('a read and the reads after it', () => {
     ['mutable', SUBJECTS.mutable],
     ['withHistory', SUBJECTS.withHistory],
     ['a store', SUBJECTS.store],
+    ['a fork of a store', SUBJECTS.forkStore],
     ['the rows of mapArray', SUBJECTS.mapArray],
     [
       'a computed with a coarser equal, up to that equal',
@@ -693,7 +694,6 @@ describe('a read and the reads after it', () => {
     ['throttled', SUBJECTS.throttled],
     ['keepPrevious', SUBJECTS.keepPrevious],
     ['the reorders of mapArray', SUBJECTS.mapArrayReorders],
-    ['a fork of a store', SUBJECTS.forkStore],
   ];
 
   // the same sorting holds when the reader is itself reactive: looking through a computed, or

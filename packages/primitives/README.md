@@ -5,7 +5,7 @@
 [![npm version](https://badge.fury.io/js/%40mmstack%2Fprimitives.svg)](https://badge.fury.io/js/%40mmstack%2Fprimitives)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/mihajm/mmstack/blob/master/packages/primitives/LICENSE)
 
-`@mmstack/primitives` is a low-level toolbox of Angular Signal primitives. Every value-producing helper is a pure derivation — no `effect()`, no RxJS bridges, no zone churn — so you can compose them freely inside `computed()` graphs without worrying about side-effect lifetimes. Effect-shaped helpers (`tabSync`, `armedTimer`, `nestedEffect`, sensors) clean up via `DestroyRef`.
+`@mmstack/primitives` is a low-level toolbox of Angular Signal primitives. Every value-producing helper is a pure derivation — no `effect()`, no RxJS bridges, no zone churn — so you can compose them freely inside `computed()` graphs without worrying about side-effect lifetimes. Effect-shaped helpers (`tabSync`, `armedTimer`, `spring`, `nestedEffect`, sensors) clean up via `DestroyRef`.
 
 ## Install
 
@@ -18,7 +18,7 @@ Everything that is not a directive or component is also exported from `@mmstack/
 ## Contents
 
 - [Writable signal variants](#writable-signal-variants) — `mutable`, `derived`, `store` / `mutableStore`, `forkStore`, `toWritable`
-- [Timing & propagation](#timing--propagation) — `debounced`, `throttled`, `armedTimer`, `until`
+- [Timing & propagation](#timing--propagation) — `debounced`, `throttled`, `armedTimer`, `spring`, `frameClock`, `until`
 - [Reactive collections](#reactive-collections) — `indexArray`, `mapArray`, `mapObject`, `projection`
 - [Effects](#effects) — `nestedEffect`
 - [Concurrency & transitions](#concurrency--transitions) — `keepPrevious`, keep-alive (`MmActivity`), `pausable*` / `providePausableOptions`, Suspense & the census (`mm-suspense`, error slots, `mmRetryFailed`, `*mmSuspenseError`, retry rounds), hold-and-swap (`*mmTransition`), per-element morphs (`mmViewTransitionName`), async derivations (`latest` / `use` / `useAll`), `deferredValue`, `startTransition` / `startTransaction`, optimistic writes (`guessable`, `optimistic`, `optimisticStore`), `holdUntilReady`
@@ -266,6 +266,54 @@ const showSpinner = computed(() => loading() && fired() === attempt());
 A new identity cancels the running timer and starts its own, and `undefined` cancels. The same identity changes nothing, even with another duration or after it has fired, so give each run its own identity. A timer can fire just after you stopped asking for it, and that fire is still answered: compare the result with the identity you are waiting for, as above.
 
 Identities compare with `Object.is` unless you pass `equal`. Pass `arm` to bring your own scheduler, for example a fake clock in tests or one that fires timers of the same duration together. A duration that `setTimeout` cannot hold (negative, not finite, or above 2,147,483,647 ms) never fires. The timer is cancelled with its injection scope, and nothing runs on the server.
+
+### `spring`
+
+A signal that moves a number to a target the way a spring would. When the target changes on the way, the value keeps the speed it has, so the motion bends toward the new target and never starts over.
+
+```typescript
+import { spring } from '@mmstack/primitives';
+
+const open = signal(false);
+const x = spring(() => (open() ? 240 : 0), { stiffness: 170, damping: 26 });
+
+x(); // the value now
+x.velocity(); // how fast it moves, per second
+x.atRest(); // true once it stands on its target
+```
+
+It starts at rest on its first target, so nothing flies in on the first paint. `stiffness` is how hard it pulls and `damping` how much the motion is slowed; both take a number or a function. Below `2 * Math.sqrt(stiffness)` a damping lets the value swing past its target before it settles. The spring comes to rest on the target exactly, once it is within `restDelta` of it and slower than `restSpeed` (0.01 each by default; raise them for a value in pixels).
+
+`hold` takes the value over while a pointer drags it, and `release` lets it go with the pointer's speed:
+
+```typescript
+x.hold(120); // stays at 120, whatever the target does
+
+open.set(true);
+x.release(800); // flies on to 240, starting at 800 per second
+```
+
+The value is worked out from the time of the frame, not added up frame by frame. It is the same at any frame rate, and after a hidden tab it is where it would have been. Frames are asked for only while the spring moves.
+
+A target, a held value or a velocity that is not finite or is above 1e12 in size is refused, and so are a stiffness, a damping or a threshold outside 1e-12 to 1e12. The spring goes on with what it had and warns once in dev mode. On the server it reads its target.
+
+### `frameClock`
+
+The clock the springs move with: the time of the latest frame as a signal, with one scheduled frame for everyone who asks. Every caller in an application gets the same clock, and it stands still while nobody asks.
+
+```typescript
+import { frameClock } from '@mmstack/primitives';
+
+const clock = frameClock();
+const start = clock.touch(); // the present; `now` may have stood still for a while
+const stop = clock.request(); // frames, until you call stop()
+
+const seconds = computed(() => Math.max(clock.now() - start, 0) / 1000);
+```
+
+`onFrame(fn)` is an ask that also calls `fn` once in every frame, after `now` has moved. Callbacks run outside Angular's zone. Times are in milliseconds. On the server an ask schedules nothing.
+
+Pass your own `FrameClock` as the `clock` option of `spring` to move it with another source of frames. It has to call an `onFrame` callback in every frame while the ask stands, after `now` has moved.
 
 ### `until`
 

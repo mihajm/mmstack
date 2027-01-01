@@ -316,7 +316,7 @@ describe('webRtcMesh catch-up and channel separation', () => {
     b.mesh.close();
   });
 
-  it('two sides that each hold writes the other lacks keep their own on re-link', () => {
+  it('two sides that each hold writes the other lacks both end with both on re-link', () => {
     const relay = createRelay();
     const hub = pairHub();
     const a = peer(relay, hub, 'a');
@@ -327,13 +327,13 @@ describe('webRtcMesh catch-up and channel separation', () => {
     flush();
     rebuild();
     expect(a.mesh.peers()).toEqual(['b']);
-    expect(a.s().title).toBe('only-a');
-    expect(b.s().nested.b).toBe(2);
+    expect(a.s()).toEqual({ title: 'only-a', nested: { a: 0, b: 2 } });
+    expect(b.s()).toEqual(a.s());
     a.mesh.close();
     b.mesh.close();
   });
 
-  it('a side never hydrates from a state that lacks an envelope it holds', () => {
+  it('a state that lacks an envelope this side holds is joined, and takes nothing away', () => {
     const relay = createRelay();
     const hub = pairHub();
     const a = peer(relay, hub, 'a');
@@ -349,8 +349,8 @@ describe('webRtcMesh catch-up and channel separation', () => {
     expect(a.s().title).toBe('from-c');
     rebuild();
     expect(a.mesh.peers()).toContain('b');
-    expect(a.s().title).toBe('from-c');
-    expect(b.s().nested.b).toBe(2);
+    expect(a.s()).toEqual({ title: 'from-c', nested: { a: 0, b: 2 } });
+    expect(b.s()).toEqual(a.s());
     for (const p of [a, b, c]) p.mesh.close();
   });
 
@@ -419,5 +419,375 @@ describe('webRtcMesh catch-up and channel separation', () => {
     expect(b.s().title).toBe('explicit');
     a.close();
     b.mesh.close();
+  });
+});
+
+describe('webRtcMesh: peers catch up after what went wrong', () => {
+  type Hub = ReturnType<typeof pairHub>;
+  type Frame = {
+    t: string;
+    wm?: Record<string, number>;
+    env?: { origin: string; version: number };
+    state?: {
+      wm: Record<string, number>;
+      registers: { path: string[] }[];
+    };
+  };
+  let errors: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    errors.mockRestore();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  /** A peer whose sends are recorded, and raise where `down` says so. */
+  function peer(
+    relay: Relay,
+    hub: Hub,
+    origin: string,
+    extra: Partial<WebRtcMeshOptions> = {},
+    doc = initial(),
+  ) {
+    const sent: { to: string; frame: Frame }[] = [];
+    const wire = {
+      sent,
+      down: (_to: string, _frame: Frame): boolean => false,
+    };
+    const connector: PeerConnector = (o) => {
+      const made = hub.connectorFor(origin)(o);
+      const label = 'mmstack-mesh';
+      const inner = made.channels?.[label] ?? made.channel;
+      const channel: DataChannelLike = {
+        ...inner,
+        send: (f) => {
+          const frame = JSON.parse(f) as Frame;
+          if (wire.down(o.remote, frame)) throw new Error('send failed');
+          sent.push({ to: o.remote, frame });
+          inner.send(f);
+        },
+      };
+      return { ...made, channel, channels: { [label]: channel } };
+    };
+    return TestBed.runInInjectionContext(() => {
+      const s = store<State>(doc);
+      const mesh = webRtcMesh(s, {
+        room: 'p2p-mend',
+        writer: `w${origin}`,
+        origin,
+        signaling: directTransport(relay, { writer: `w${origin}` }),
+        connector,
+        ...extra,
+      });
+      return { s, mesh, wire };
+    });
+  }
+  const pass = (ms: number) => {
+    vi.advanceTimersByTime(ms);
+    TestBed.tick();
+  };
+  const once = (match: (to: string, f: Frame) => boolean) => {
+    let isUsed = false;
+    return (to: string, f: Frame) => !isUsed && match(to, f) && (isUsed = true);
+  };
+  const isEnv = (_to: string, f: Frame) => f.t === 'env';
+  const end = (...peers: ReturnType<typeof peer>[]) => {
+    for (const p of peers) p.mesh.close();
+  };
+
+  it('a peer that wrote before its first link opened takes nothing from the others', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    hub.refuse('a', 'c', 1);
+    hub.refuse('b', 'c', 1);
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    a.s.nested.a.set(1);
+    TestBed.tick();
+    const c = peer(relay, hub, 'c');
+    c.s.title.set('from-c');
+    TestBed.tick();
+    pass(120_000);
+    a.s.nested.b.set(2);
+    TestBed.tick();
+    const all = { title: 'from-c', nested: { a: 1, b: 2 } };
+    for (const p of [a, b, c]) expect(p.s()).toEqual(all);
+    end(a, b, c);
+  });
+
+  it('a write whose send raised reaches that peer with no later write, and the others at once', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const [a, b, c] = ['a', 'b', 'c'].map((o) => peer(relay, hub, o));
+    a.wire.down = once((to, f) => to === 'b' && isEnv(to, f));
+    a.s.title.set('lost?');
+    expect(() => TestBed.tick()).not.toThrow();
+    expect(b.s().title).toBe('init');
+    expect(c.s().title).toBe('lost?');
+    expect(errors).toHaveBeenCalledTimes(1);
+    pass(300);
+    expect(b.s().title).toBe('lost?');
+    end(a, b, c);
+  });
+
+  it('a later write shows that one is missing, and its writer is asked, also for its first', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    a.wire.down = once(isEnv);
+    a.s.title.set('first');
+    TestBed.tick();
+    a.s.nested.a.set(1);
+    TestBed.tick();
+    expect(b.s()).toEqual({ title: 'first', nested: { a: 1, b: 0 } });
+    a.wire.down = once(isEnv);
+    a.s.title.set('third');
+    TestBed.tick();
+    a.s.nested.a.set(2);
+    TestBed.tick();
+    expect(b.s()).toEqual({ title: 'third', nested: { a: 2, b: 0 } });
+    end(a, b);
+  });
+
+  it('what a peer that left sent to only one of two reaches the other', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const [a, b, c] = ['a', 'b', 'c'].map((o) => peer(relay, hub, o));
+    c.wire.down = (to, f) => to === 'b' && f.t !== 'uptodate';
+    c.s.title.set('last-word');
+    TestBed.tick();
+    expect([a.s().title, b.s().title]).toEqual(['last-word', 'init']);
+    c.mesh.close();
+    expect(b.s().title).toBe('last-word');
+    end(a, b);
+  });
+
+  it('a hole that is passed on is named, and filled by a peer that has the write', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    // b never gets the first write, nor an answer
+    a.wire.down = (to, f) =>
+      to === 'b' && !(isEnv(to, f) && f.env?.version === 2);
+    a.s.title.set('first');
+    TestBed.tick();
+    a.s.nested.a.set(1);
+    TestBed.tick();
+    expect(b.s()).toEqual({ title: 'init', nested: { a: 1, b: 0 } });
+    hub.refuse('a', 'c', 1);
+    const c = peer(relay, hub, 'c');
+    expect(c.s()).toEqual({ title: 'init', nested: { a: 1, b: 0 } });
+    const toC = b.wire.sent.filter(({ to }) => to === 'c');
+    expect(toC.map(({ frame }) => frame.t)).toEqual(['hello', 'state', 'env']);
+    expect(toC[1].frame.state?.wm).toEqual({ a: 0 });
+    expect(toC[2].frame.env?.version).toBe(2);
+    a.wire.down = () => false;
+    pass(120_000);
+    for (const p of [a, b, c])
+      expect(p.s()).toEqual({ title: 'first', nested: { a: 1, b: 0 } });
+    end(a, b, c);
+  });
+
+  it('a filled hole is not claimed as one any more', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    a.wire.down = once(isEnv);
+    a.s.title.set('first');
+    TestBed.tick();
+    a.s.nested.a.set(1);
+    TestBed.tick();
+    a.s.nested.b.set(1);
+    TestBed.tick();
+    const c = peer(relay, hub, 'c');
+    const toC = b.wire.sent.filter(({ to }) => to === 'c');
+    expect(toC[0].frame).toEqual({ t: 'hello', wm: { a: 3 } });
+    end(a, b, c);
+  });
+
+  it('a write of a third peer stays in the registers when a state that lacks it is joined', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const [a, b, c] = ['a', 'b', 'c'].map((o) => peer(relay, hub, o));
+    c.wire.down = (to) => to === 'b';
+    c.s.title.set('from-c');
+    TestBed.tick();
+    b.wire.down = once(isEnv);
+    b.s.nested.b.set(2);
+    TestBed.tick();
+    b.s.nested.a.set(1); // shows a that one is missing: b answers with a state that lacks c's write
+    TestBed.tick();
+    const d = peer(relay, hub, 'd');
+    const { frame } = a.wire.sent.filter(
+      ({ to, frame }) => to === 'd' && frame.t === 'state',
+    )[0];
+    expect(frame.state?.wm).toEqual({ b: 2, c: 1 });
+    expect(
+      frame.state?.registers.map(({ path }) => path.join('.')).sort(),
+    ).toEqual(['nested.a', 'nested.b', 'title']);
+    end(a, b, c, d);
+  });
+
+  it('a hello that claims more than this peer holds makes it ask', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    b.wire.sent.length = 0;
+    a.mesh.links.send('b', JSON.stringify({ t: 'hello', wm: { z: 3 } }));
+    expect(b.wire.sent.map(({ frame }) => frame.t)).toEqual([
+      'uptodate',
+      'hello',
+    ]);
+    end(a, b);
+  });
+
+  it('a write passed on above a hole makes a peer ask the others for the rest', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const [a, b, c] = ['a', 'b', 'c'].map((o) => peer(relay, hub, o));
+    a.s.title.set('x');
+    TestBed.tick();
+    const env = a.wire.sent.find(({ frame }) => frame.t === 'env')?.frame.env;
+    c.wire.sent.length = 0;
+    b.mesh.links.send(
+      'c',
+      JSON.stringify({ t: 'env', env: { ...env, origin: 'z', version: 2 } }),
+    );
+    expect(c.wire.sent).toEqual([
+      { to: 'a', frame: { t: 'hello', wm: { a: 1, z: 0 } } },
+    ]);
+    end(a, b, c);
+  });
+
+  it('a peer that could not take a write in asks for it again', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    let isBroken = true;
+    const policies = (mayBreak: boolean) => [
+      {
+        path: 'title',
+        merge: (_a: unknown, mine: unknown, theirs: unknown) => {
+          if (mayBreak && isBroken) throw new Error('merge');
+          return [mine, theirs].sort().join('+');
+        },
+      },
+    ];
+    const a = peer(relay, hub, 'a', { policies: policies(false) });
+    const b = peer(relay, hub, 'b', { policies: policies(true) });
+    a.s.title.set('A');
+    b.s.title.set('B');
+    expect(() => TestBed.tick()).not.toThrow();
+    expect(a.s().title).toBe('A+B');
+    expect(b.s().title).toBe('B');
+    isBroken = false;
+    pass(1000);
+    expect(b.s().title).toBe('A+B');
+    end(a, b);
+  });
+
+  it('a write that waits for the tick when the mesh closes is sent before the links go', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    let held: Frame | undefined;
+    b.wire.down = (to, f) => isEnv(to, f) && !!(held = f);
+    b.s.nested.b.set(1);
+    TestBed.tick();
+    b.wire.down = () => false;
+    a.s.title.set('last');
+    b.mesh.links.send('a', JSON.stringify(held)); // taking it in takes the own write up first
+    a.mesh.close();
+    expect(b.s().title).toBe('last');
+    end(b);
+  });
+
+  it('a send that never works is tried with a growing pause, and not after close', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const a = peer(relay, hub, 'a');
+    const b = peer(relay, hub, 'b');
+    let tries = 0;
+    a.wire.down = (_to, f) => f.t !== 'hello' && ++tries > 0;
+    a.s.title.set('never');
+    TestBed.tick();
+    for (let i = 0; i < 600; i++) pass(100);
+    expect(tries).toBeGreaterThan(3);
+    expect(tries).toBeLessThan(24);
+    a.mesh.close();
+    const after = tries;
+    pass(60_000);
+    expect(tries).toBe(after);
+    end(b);
+  });
+
+  it.each([
+    ['before it wrote', false],
+    ['after it wrote', true],
+  ])(
+    'an origin used by an earlier page load ends the mesh loudly, %s',
+    (_when, writes) => {
+      const relay = createRelay();
+      const hub = pairHub();
+      const a = peer(relay, hub, 'a');
+      const first = peer(relay, hub, 'tab');
+      first.s.title.set('one');
+      TestBed.tick();
+      first.s.title.set('two');
+      TestBed.tick();
+      first.mesh.close();
+
+      hub.refuse('a', 'tab', 1);
+      const again = peer(relay, hub, 'tab');
+      if (writes) {
+        again.s.nested.a.set(7);
+        TestBed.tick();
+      }
+      expect(errors).not.toHaveBeenCalled();
+      pass(120_000);
+      expect(errors).toHaveBeenCalledTimes(1);
+      expect(errors.mock.calls[0][0]).toContain(
+        'a peer holds 2 writes of origin "tab"',
+      );
+      expect(again.mesh.peers()).toEqual([]);
+      expect(a.mesh.peers()).toEqual([]);
+      expect(a.s()).toEqual({ title: 'two', nested: { a: 0, b: 0 } });
+      again.s.nested.b.set(8);
+      TestBed.tick();
+      expect(a.s().nested.b).toBe(0);
+      end(a);
+    },
+  );
+
+  it('sends the frames a peer of the version before knows, with the same fields', () => {
+    const relay = createRelay();
+    const hub = pairHub();
+    const [a, b, c] = ['a', 'b', 'c'].map((o) => peer(relay, hub, o));
+    a.wire.down = once(isEnv);
+    a.s.title.set('x');
+    TestBed.tick();
+    a.s.title.set('y');
+    TestBed.tick();
+    pass(300);
+    const fields: Record<string, string> = {
+      hello: 't,wm',
+      state: 'state,t',
+      uptodate: 't',
+      env: 'env,t',
+    };
+    const kinds = new Set<string>();
+    for (const { frame } of [a, b, c].flatMap((p) => p.wire.sent)) {
+      kinds.add(frame.t);
+      expect(Object.keys(frame).sort().join()).toBe(fields[frame.t]);
+    }
+    expect([...kinds].sort()).toEqual(['env', 'hello', 'state', 'uptodate']);
+    end(a, b, c);
   });
 });

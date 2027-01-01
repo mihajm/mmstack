@@ -762,6 +762,12 @@ signaling and membership. Peers exchange watermarks when a channel opens and cat
 up pairwise. It takes an injectable connector, defaulting to a `RTCPeerConnection` adapter with
 perfect-negotiation handling built in.
 
+Catching up joins what the two sides hold, so peers that each wrote while apart both end with both.
+They catch up again when a write shows that earlier ones are missing, when a link closes, and after
+a send or a receive that threw: that is reported once with `console.error` and tried again with a
+growing pause, up to 30 seconds. A value nobody wrote is not exchanged between two peers that both
+wrote, so start every peer from the same initial value.
+
 It is a topology of its own, without a relay's admission: no sequence, no generation, no
 refusals. Do not run it beside a relay-backed `meshSync` over the same document. If a peer channel
 ever carries document envelopes next to a relay, the rule is that a peer hands on only envelopes
@@ -832,7 +838,11 @@ const pointers = rtcPresence<Point>(mesh.links, {
 ```
 
 The mesh picks a random replica origin per instance unless you pass `origin`; either way
-`mesh.origin` is the key other peers see this side under, and the seat rule below applies.
+`mesh.origin` is the key other peers see this side under, and the seat rule below applies. An
+`origin` you pass must be new for every page load: writes are numbered from 1 each time, and peers
+that hold writes of an earlier load would take the new ones for those and drop them. When a peer
+holds more writes of this origin than this page made, the mesh says so with `console.error` and
+closes. To tell who a returning user is, use `writer`.
 
 A receiver takes its order only from causality it can observe, never from clocks or from
 numbers chosen by different senders. It holds a value only for an origin in the roster, the

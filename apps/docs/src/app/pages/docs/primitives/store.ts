@@ -142,9 +142,8 @@ import { DocSection } from '../../../layout/doc-section';
         <p>
           The fork is a full store: deep reads and writes,
           <code>extendStore</code>, everything <code>store</code> gives you, all
-          under <code>draft.store</code>. It is built on
-          <code>linkedSignal</code>, so it holds local writes until the base
-          changes underneath it, then runs a <code>strategy</code> to reconcile.
+          under <code>draft.store</code>. When the base changes underneath it, a
+          <code>strategy</code> decides what the fork shows.
         </p>
         <div class="table-wrap">
           <table class="doc-table">
@@ -158,9 +157,10 @@ import { DocSection } from '../../../layout/doc-section';
               <tr>
                 <td><code>'fine'</code></td>
                 <td>
-                  Per-path 3-way merge. Keep the paths the fork edited, take the
-                  base's live values for the rest. Default for an immutable
-                  base. Unsupported on a mutable base (it falls back to
+                  The fork keeps its edits and shows the base as it is now with
+                  them written in. Where both changed the same path, the fork
+                  shows its own value. Default for an immutable base.
+                  Unsupported on a mutable base (it falls back to
                   <code>'coarse'</code>).
                 </td>
               </tr>
@@ -182,20 +182,48 @@ import { DocSection } from '../../../layout/doc-section';
             </tbody>
           </table>
         </div>
+        <p>With <code>'fine'</code>, a few rules are worth knowing:</p>
+        <ul>
+          <li>
+            Reading a fork changes nothing. What it shows depends on the base
+            now and on its edits, not on when you read it.
+          </li>
+          <li>
+            An edit stays until its commit is taken or you call
+            <code>discard()</code>. The base reaching the same value doesn't end
+            it, and a value typed and typed back is still an edit.
+          </li>
+          <li>
+            Records are edited key by key, but an array is one value. Changing
+            one row stages the whole array, so a commit also writes over a row
+            that changed in the base meanwhile. Key rows by id in a record, or
+            bring your own merge, when that matters.
+          </li>
+          <li>
+            An edit under a record the base deleted is not shown and not
+            committed. It shows again if the record comes back before you
+            commit.
+          </li>
+          <li>
+            <code>commit()</code> throws when the base didn't take the write as
+            given, and the fork keeps its edits so you can try again.
+          </li>
+        </ul>
         <p>
           The fork inherits the base's <code>vivify</code> and
           <code>noUnionLeaves</code> automatically. Pass them explicitly only to
           override.
         </p>
         <p>
-          The 3-way merge behind <code>'fine'</code> is exported as
-          <code>merge3(ancestor, mine, theirs)</code>, so a bring-your-own
-          <code>ReconcileFn</code> can lean on it and only special-case the
-          paths it cares about. It short-circuits untouched subtrees by
-          reference identity (structural sharing keeps their references stable),
-          so it deep-walks only the paths both sides changed. That same contract
-          is why it needs the copy-on-write reference stability a store gives
-          it.
+          <code>merge3(ancestor, mine, theirs)</code> is a ready 3-way merge.
+          Pass it as the strategy, or lean on it in your own
+          <code>ReconcileFn</code> and only special-case the paths you care
+          about. It differs from <code>'fine'</code> in one way you can see: a
+          value typed and typed back counts as unchanged. It short-circuits
+          untouched subtrees by reference identity (structural sharing keeps
+          their references stable), so it deep-walks only the paths both sides
+          changed. That same contract is why it needs the copy-on-write
+          reference stability a store gives it.
         </p>
       </docs-section>
 

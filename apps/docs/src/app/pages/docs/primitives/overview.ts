@@ -81,11 +81,14 @@ import { DocSection } from '../../../layout/doc-section';
                 </td>
               </tr>
               <tr>
-                <td>Debounce or throttle a signal, or wait for a condition</td>
+                <td>
+                  Debounce or throttle a signal, move a value with a spring, or
+                  wait for a condition
+                </td>
                 <td>
                   <a mmLink="/docs/primitives/timing">Timing</a>:
                   <code>debounced</code>, <code>throttled</code>,
-                  <code>until</code>
+                  <code>spring</code>, <code>until</code>
                 </td>
               </tr>
               <tr>

@@ -4398,7 +4398,8 @@ describe('rules 5 and 6: a set back that does not hold', () => {
             }),
           ),
         shown: { c: 3, l: [7, 'B', 'A'] },
-        sent: [[1, { l: [7, 'B'] }, how]],
+        // an array written under a frontier holds what its author had not met too, so it cites that
+        sent: [[1, { l: [7, 'B'] }, kind === 'commitScope' ? 'plain' : how]],
       });
       for (const [what, call, more] of [
         ['a receive', (r) => r.receive(later(1, { e: 51 })), { e: 51 }],

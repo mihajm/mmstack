@@ -1,3 +1,5 @@
+import { writeOutsideTransactions } from './concurrent/active-transaction';
+import { supersedeOwner } from './concurrent/transaction';
 import { isServer } from './platform';
 import {
   DestroyRef,
@@ -697,7 +699,8 @@ export function tabSync<T extends WritableSignal<any>>(
   const { unsub, post } = bus.subscribe(id, (next) => {
     const before = untracked(sig);
     received = next;
-    sig.set(next);
+    // no write of a transaction that is open: its abort would take away what another tab wrote
+    writeOutsideTransactions(supersedeOwner, () => sig.set(next));
     if (untracked(sig) === before) received = NONE;
   });
 

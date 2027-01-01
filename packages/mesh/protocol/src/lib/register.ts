@@ -357,6 +357,7 @@ export function createRegisterStore(): RegisterStore {
           if (op.kind === 'set' && Object.hasOwn(op, 'prev')) {
             sib.prev = op.prev;
           }
+          if (op.st !== undefined) sib.st = op.st;
           reg.siblings.set(env.origin, sib);
         }
       }

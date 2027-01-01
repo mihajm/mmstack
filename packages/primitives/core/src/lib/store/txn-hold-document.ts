@@ -1,9 +1,4 @@
-import {
-  isDevMode,
-  signal,
-  untracked,
-  type WritableSignal,
-} from '@angular/core';
+import { signal, untracked, type WritableSignal } from '@angular/core';
 import {
   currentRecorder,
   declareWriteHold,
@@ -15,8 +10,17 @@ import type { Transaction } from '../concurrent/transaction';
 import { STORE_KIND } from './internals';
 import { holdableRootOf } from './is-settled';
 import { applyOps, diffOps, type StoreOp } from './op-log';
-import { type Lost, type LostPath, Seen, TxnHold } from './txn-hold';
+import {
+  type Lost,
+  type LostPath,
+  type MergeRow,
+  Seen,
+  TxnHold,
+} from './txn-hold';
 import { type Identity } from './txn-hold-tree';
+
+// Read in place, not by `isDevMode()`: only so a production build drops what stands behind it.
+declare const ngDevMode: boolean | undefined;
 
 type Path = readonly (string | number)[];
 
@@ -46,7 +50,8 @@ export type LostWrite = {
   }[];
   /**
    * `gone`: when the transaction had ended well, the place was not in the document any more.
-   * `undone`: a later write put something back into what this one had taken out or replaced.
+   * `undone`: another write put something into what this one had taken out or replaced: a later one, or
+   * an earlier one of a peer that its author was not shown.
    * `dropped`: it was made in something that only a transaction had put there, and that transaction
    * was aborted.
    */
@@ -67,6 +72,12 @@ export type Seat = {
   hidden(): Hidden | undefined;
   epochAt(path: Path, seq: number): number;
   identityAt(path: Path): Identity | undefined;
+  /** The function that merges the rows of the list at a path. Undefined: field by field. It never raises. */
+  itemAt(path: Path): MergeRow | undefined;
+  /** A row that the list at a path has lost while something is held, as it was last. */
+  lastRow(path: Path, key: unknown): unknown;
+  /** With a frontier in force, whether that had not met all that is written in a row, at `inner`. */
+  isUnmet(path: Path, row: number, inner: Path): boolean;
   /** Takes up what the settled document shows and the registers lack. May raise. */
   takePending(): void;
   /**
@@ -147,6 +158,8 @@ export class HeldDocument implements WriteHold {
   private isAside = false;
   // set while a write of a store node runs
   private isWriting = false;
+  // asked once a write is in the document, before what is held is shown on it
+  private look: (() => void) | undefined;
   // a transaction recorded the source and is about to set it
   private expected: Transaction | undefined;
   private readonly open = new Set<Transaction>();
@@ -182,6 +195,24 @@ export class HeldDocument implements WriteHold {
           ),
       },
       identityAt: (path) => this.identityAt(path as Path),
+      itemAt: (path) => {
+        for (const seat of this.readers) {
+          const found = seat.itemAt(path as Path);
+          if (found) return found;
+        }
+        return undefined;
+      },
+      lastRow: (path, key) => {
+        for (const seat of this.readers) {
+          const row = seat.lastRow(path as Path, key);
+          if (row !== undefined) return row;
+        }
+        return undefined;
+      },
+      isUnmet: (path, row, inner) =>
+        this.readers.some((seat) =>
+          seat.isUnmet(path as Path, row, inner as Path),
+        ),
       publish: ({ base, viewAt }) =>
         this.publish(
           base,
@@ -251,6 +282,10 @@ export class HeldDocument implements WriteHold {
     return this.isHeld() ? this.hold.hidden() : undefined;
   }
 
+  /** A state was loaded: what a peer had written may not be in it. */
+  forgetGone(): void {
+    this.hold.forgetGone();
+  }
   /** Whether the document may show something else than what is settled. */
   isHeld(): boolean {
     return !this.hold.isEmpty() || this.isUndrawn;
@@ -274,6 +309,9 @@ export class HeldDocument implements WriteHold {
     } finally {
       this.isWriting = false;
       try {
+        const { look } = this;
+        this.look = undefined;
+        if (hasRun) look?.();
         const doc = untracked(this.source);
         if (hasRun || !Object.is(doc, before)) this.take(txn, doc, path);
       } finally {
@@ -282,6 +320,18 @@ export class HeldDocument implements WriteHold {
     }
     this.tellLost();
     return out;
+  }
+
+  /** Runs a write, and hands back what `read` gives once it is in, before what is held is shown on it. */
+  writtenAs<R>(write: () => void, read: () => R): R {
+    let seen: { readonly value: R } | undefined;
+    this.look = () => void (seen = { value: read() });
+    try {
+      write();
+    } finally {
+      this.look = undefined;
+    }
+    return seen ? seen.value : read();
   }
 
   expect(recorder: object): (() => void) | true | undefined {
@@ -498,6 +548,7 @@ export class HeldDocument implements WriteHold {
       // the document did not take it: the caller finds the old one
       if (!Object.is(this.drawn, untracked(this.source))) {
         hold.rebase(was, before);
+        hold.forgetGone();
         this.drawn = untracked(this.source);
       }
     }
@@ -583,7 +634,8 @@ export class HeldDocument implements WriteHold {
       const key = `${one.write} ${one.why}`;
       byWrite.set(key, [...(byWrite.get(key) ?? []), one]);
     }
-    if (isDevMode() && !this.listeners.size) this.warn(lost);
+    if ((typeof ngDevMode === 'undefined' || ngDevMode) && !this.listeners.size)
+      this.warn(lost);
     return [...byWrite.values()].map((all) => ({
       why: all[0].why,
       places: all.map((one) => {

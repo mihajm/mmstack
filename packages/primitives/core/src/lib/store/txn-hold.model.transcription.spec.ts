@@ -10,6 +10,7 @@ import {
   type OpEnvelope,
 } from './op-sync';
 import { createStoreContext, toStore } from './store';
+import { byValues } from './testing/txn-hold.sync.lockstep';
 
 vi.setConfig({ testTimeout: 240_000 });
 
@@ -29,7 +30,10 @@ vi.setConfig({ testTimeout: 240_000 });
 //              hydrates, on two or three real replicas and on the model's: after every act the
 //              document, the live writes of every register (kind, value, what it replaced, epoch,
 //              stamp), and every envelope (ops, `prev`, `next`, epochs, cites) are the same
-//   defects    the two histories in which today's fold of an array loses a write, on the real code
+//              The list folds from its values alone, as an app's own fold has it: the model knows
+//              no stamps. How a list folds by them is in `array-stamps.*`
+//   stamps     the two histories in which such a fold of an array loses a write, and that the stamps
+//              keep it
 //
 // NON-COVERAGE:
 //   - anything of a transaction: the real replica has no hold yet
@@ -607,6 +611,7 @@ const real = (
   keyed: boolean,
   count: { p: number },
   start: Rec,
+  isStamped: boolean,
 ) => {
   const doc = signal<Rec>(start);
   const s = toStore(doc, createStoreContext()) as unknown as Written;
@@ -622,6 +627,9 @@ const real = (
       return { destroy: () => undefined };
     },
     policies: keyed ? [{ path: 'rows', merge: byId }] : [],
+    folds: isStamped
+      ? []
+      : [{ path: 'rows', fold: byValues(keyed ? byId : positional) }],
   });
   const sent: OpEnvelope[] = [];
   y.subscribe((env) => sent.push(structuredClone(env)));
@@ -673,8 +681,9 @@ class Two {
     readonly keyed: boolean,
     peers: number,
     start: Rec = START,
+    isStamped = false,
   ) {
-    const origin = real('0', keyed, this.count, start);
+    const origin = real('0', keyed, this.count, start, isStamped);
     origin.y.seed();
     this.clock.stamp = this.count.p;
     const op = {
@@ -691,7 +700,7 @@ class Two {
       (o) => new Plain(o, keys, this.clock, env),
     );
     this.reals = NAMES.slice(0, peers).map((o) => {
-      const r = real(o, keyed, this.count, {});
+      const r = real(o, keyed, this.count, {}, isStamped);
       r.y.hydrate(origin.y.snapshot());
       return r;
     });
@@ -971,7 +980,7 @@ describe('the same over one record written, taken out and put back', () => {
     });
 });
 
-describe('what today loses, on the real code', () => {
+describe('what a fold of the values alone loses, and the stamps keep', () => {
   const write = (at: number, [what, to]: Rewrite): Act => ({
     t: 'write',
     at,
@@ -981,40 +990,52 @@ describe('what today loses, on the real code', () => {
   });
   const rows = (two: Two) => two.reals.map((r) => r.doc()['rows']);
 
-  it('two own writes of one array beside a write that saw neither: the first is lost', () => {
-    for (const keyed of [true, false]) {
-      const two = new Two(keyed, 2);
-      two.play(write(0, cell(2, 'done', 1)));
+  it.each([
+    ['is lost by the values alone', false],
+    ['stays by the stamps', true],
+  ])(
+    'two own writes of one array beside a write that saw neither: the first %s',
+    (_, isStamped) => {
+      for (const keyed of [true, false]) {
+        const two = new Two(keyed, 2, START, isStamped);
+        two.play(write(0, cell(2, 'done', 1)));
+        two.play({ t: 'tick', at: 0 });
+        two.play(write(0, cell(1, 't', 'A')));
+        two.play({ t: 'tick', at: 0 });
+        two.play(write(1, cell(3, 't', 'C')));
+        two.deliver();
+        const end = [
+          { id: 1, t: 'A' },
+          { id: 2, t: 'b', ...(isStamped && { done: 1 }) },
+          { id: 3, t: 'C' },
+        ];
+        expect(rows(two)).toEqual([end, end]);
+        if (!isStamped) expect(two.differs()).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([
+    ['is lost the same way', false],
+    ['stays by the stamps', true],
+  ])(
+    'a write that another replica wrote on, beside a third that saw neither, %s',
+    (_, isStamped) => {
+      const two = new Two(true, 3, START, isStamped);
+      two.play(write(2, cell(1, 't', 'C')));
+      two.play({ t: 'tick', at: 2 });
+      two.play({ t: 'take', at: 0, from: 2 });
+      two.play(write(0, cell(2, 't', 'A')));
       two.play({ t: 'tick', at: 0 });
-      two.play(write(0, cell(1, 't', 'A')));
-      two.play({ t: 'tick', at: 0 });
-      two.play(write(1, cell(3, 't', 'C')));
+      two.play(write(1, cell(3, 't', 'B')));
       two.deliver();
       const end = [
-        { id: 1, t: 'A' },
-        { id: 2, t: 'b' },
-        { id: 3, t: 'C' },
+        { id: 1, t: isStamped ? 'C' : 'a' },
+        { id: 2, t: 'A' },
+        { id: 3, t: 'B' },
       ];
-      expect(rows(two)).toEqual([end, end]);
-      expect(two.differs()).toBeUndefined();
-    }
-  });
-
-  it('a write that another replica wrote on, beside a third that saw neither, is lost the same way', () => {
-    const two = new Two(true, 3);
-    two.play(write(2, cell(1, 't', 'C')));
-    two.play({ t: 'tick', at: 2 });
-    two.play({ t: 'take', at: 0, from: 2 });
-    two.play(write(0, cell(2, 't', 'A')));
-    two.play({ t: 'tick', at: 0 });
-    two.play(write(1, cell(3, 't', 'B')));
-    two.deliver();
-    const end = [
-      { id: 1, t: 'a' },
-      { id: 2, t: 'A' },
-      { id: 3, t: 'B' },
-    ];
-    expect(rows(two)).toEqual([end, end, end]);
-    expect(two.differs()).toBeUndefined();
-  });
+      expect(rows(two)).toEqual([end, end, end]);
+      if (!isStamped) expect(two.differs()).toBeUndefined();
+    },
+  );
 });

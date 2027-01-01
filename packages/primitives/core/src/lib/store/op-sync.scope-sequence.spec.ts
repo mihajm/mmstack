@@ -733,6 +733,8 @@ type Outcome = {
   checked: number;
   skipped: number;
   multi: number;
+  /** Writes that lost to an override their scope had not observed. */
+  beaten: number;
 };
 type Opts = { readonly multi: boolean; readonly shadowAll?: boolean };
 
@@ -755,7 +757,13 @@ function runEngine(seed: number, opts: Opts, steps = 24): Outcome {
   const x = room(3);
   const caps: { F: ReturnType<OpSync['captureFrontier']>; idx: number }[][] =
     x.reps.map(() => []);
-  const out: Outcome = { violations: [], checked: 0, skipped: 0, multi: 0 };
+  const out: Outcome = {
+    violations: [],
+    checked: 0,
+    skipped: 0,
+    multi: 0,
+    beaten: 0,
+  };
   const fail = (law: string, msg: string, ownScopeOnly = false) => {
     if (out.violations.length < 5)
       out.violations.push({ law, ownScopeOnly, msg: `${seed} ${msg}` });
@@ -800,6 +808,12 @@ function runEngine(seed: number, opts: Opts, steps = 24): Outcome {
         : { kind: 'set', path, value: valueFor(path, rng) };
     const bump = rng() < 0.2;
     const before = r.out.length;
+    const topAt = new Map(
+      PATHS.map((p) => [
+        p.join('.'),
+        Math.max(0, ...r.sync.liveAt(p).map((s) => s.epoch)),
+      ]),
+    );
     if (rng() < 0.5) {
       const op: StoreOp =
         raw.kind === 'set'
@@ -812,7 +826,15 @@ function runEngine(seed: number, opts: Opts, steps = 24): Outcome {
       const env = r.out[i];
       const ctx = r.ctxs[i] as EmitContext;
       if (!f.gap) {
-        const shadow = f.conv.stamp(ctx.raws ?? [], { bump: ctx.bump });
+        const stamped = f.conv.stamp(ctx.raws ?? [], { bump: ctx.bump });
+        // the shadow does not know an override its scope had not observed; a write that loses to one
+        // takes nothing away
+        const [{ path: at, epoch }] = stamped;
+        const isBeaten = (topAt.get(at.join('.')) ?? 0) > epoch;
+        if (isBeaten) out.beaten++;
+        const shadow = isBeaten
+          ? stamped.filter((op) => op.kind !== 'clear')
+          : stamped;
         if (!deepEq(wire(shadow), wire(env.ops)))
           fail(
             'S1',
@@ -890,13 +912,20 @@ function runEngine(seed: number, opts: Opts, steps = 24): Outcome {
 describe('commitScope: seeded property against a shadow replica', () => {
   const SEEDS = 60;
   const sweep = (opts: Opts) => {
-    const total: Outcome = { violations: [], checked: 0, skipped: 0, multi: 0 };
+    const total: Outcome = {
+      violations: [],
+      checked: 0,
+      skipped: 0,
+      multi: 0,
+      beaten: 0,
+    };
     for (let s = 1; s <= SEEDS; s++) {
       const o = runEngine(s * 7919, opts);
       total.violations.push(...o.violations);
       total.checked += o.checked;
       total.skipped += o.skipped;
       total.multi += o.multi;
+      total.beaten += o.beaten;
     }
     return total;
   };
@@ -918,6 +947,7 @@ describe('commitScope: seeded property against a shadow replica', () => {
     const t = sweep({ multi: true });
     expect(t.violations).toEqual([]);
     expect(t.multi).toBeGreaterThan(50);
+    expect(t.beaten).toBeGreaterThan(0);
     expect(t.checked).toBeGreaterThan(100);
   });
 

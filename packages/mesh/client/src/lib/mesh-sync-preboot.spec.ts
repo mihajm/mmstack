@@ -372,8 +372,8 @@ describe('meshSync held boot: arrays travel as one unit', () => {
   it.each<[string, string[], string[], string[]]>([
     // lengths differ from the common ancestor: the positional fold keeps the winner whole
     ['both append', ['a', 'b', 't'], ['a', 'b', 'h'], ['a', 'b', 'h']],
-    // one writer: the held array replaces the tail's whole, whatever slot each changed
-    ['each edits its own slot', ['x', 'b'], ['a', 'y'], ['a', 'y']],
+    // the held array was made before the tail was there, so it says nothing against the tail's slot
+    ['each edits its own slot', ['x', 'b'], ['a', 'y'], ['x', 'y']],
   ])('%s, in a fresh room', async (_l, tailTags, heldTags, expected) => {
     const relay = createRelay();
     const backing = new Map<string, unknown>();

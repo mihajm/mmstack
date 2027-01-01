@@ -180,6 +180,19 @@ export const written = (
   return parts ? { parts, ended: edits?.ended } : edits;
 };
 
+/** @internal Whether an edit stands at a place, around it or beneath it. */
+export const holdsAt = (
+  edits: Edits | undefined,
+  path: readonly (string | number)[],
+): boolean => {
+  let at = edits;
+  for (const key of path) {
+    if (!at || !isParts(at)) break;
+    at = at.parts.get(String(key));
+  }
+  return !!at;
+};
+
 /**
  * @internal The edits after a rebase, which leaves of `edits` only what `next` covers. An edit that
  * stands where it stood with the value it had is the very object it was, and what ended or was

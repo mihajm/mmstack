@@ -66,6 +66,8 @@ export type OMarks = Map<
 export type OState = {
   readonly extent: Map<string, Map<string, OStamp>>;
   readonly preCutMax: ReadonlyMap<string, OStamp>;
+  /** Per origin, the lowest stamp admitted since the cut. */
+  readonly first: ReadonlyMap<string, OStamp>;
   readonly gen: OMarks;
 };
 export const oRaise = (m: Map<string, OStamp>, o: string, h: OStamp): void => {
@@ -109,7 +111,10 @@ export function oView(
   envs: readonly OEnv[],
 ): OState {
   const gen: OMarks = new Map();
+  const first = new Map<string, OStamp>();
   for (const e of envs) {
+    const low = first.get(e.origin);
+    if (!low || !oGe(e.hlc, low)) first.set(e.origin, e.hlc);
     for (const op of e.ops) {
       const r = oReg(gen, op.path);
       oRaise(r.sib, e.origin, e.hlc);
@@ -120,7 +125,7 @@ export function oView(
       }
     }
   }
-  return { extent: oExtent(seed), preCutMax, gen };
+  return { extent: oExtent(seed), preCutMax, first, gen };
 }
 
 export const oCovered = (
@@ -132,6 +137,8 @@ export const oCovered = (
   const ext = s.extent.get(k)?.get(c.origin);
   const pre = s.preCutMax.get(c.origin);
   if (pre && oGe(pre, c.hlc)) return !!ext && oGe(ext, c.hlc); // PRE-CUT: the seed is the only witness
+  const first = s.first.get(c.origin);
+  if (first && !oGe(c.hlc, first)) return !!ext && oGe(ext, c.hlc); // never admitted since the cut, whatever its origin wrote later
   const r = s.gen.get(k);
   if (!r) return false;
   const sib = r.sib.get(c.origin);
@@ -576,7 +583,7 @@ export type LRec = {
   readonly key: string;
   readonly origin: string;
   readonly hlc: OStamp;
-  /** The sibling identity the op must have become (the register keeps `prev` on a set only). */
+  /** The sibling identity the op must have become (the register keeps `prev` on a set only, and `st` where the op has one). */
   readonly sib: string;
   done?: 'superseded' | 'replaced' | 'dropped' | 'reset';
 };
@@ -638,6 +645,7 @@ export function lAck(l: Ledger, env: OpEnvelope): void {
         ...(op.kind === 'set' && Object.hasOwn(op, 'prev')
           ? { prev: op.prev }
           : {}),
+        ...(sop.st ? { st: sop.st } : {}),
       }),
     };
     const cited = marks.get(env.origin);

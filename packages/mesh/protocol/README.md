@@ -52,7 +52,42 @@ uncited concurrent write survives as a sibling), and `epoch` is the op's precede
 without citations cannot be merged soundly, so envelopes from another protocol version are
 rejected outright rather than silently mixed into a room.
 
-The protocol version is `MESH_PROTO_VERSION`, now 7. A relay rejects a hello of any other version
+An op at the path of an array may carry a third piece, `st` (`ArrayStamps`): which write put each row
+and field there. An array travels whole, so the value alone does not tell what its author changed,
+and clients fold arrays written at the same time by these stamps. The relay keeps them with the write
+in its journal, its registers and every welcome, and never reads them. Beside the rows, `st` names in
+`seen` the writes its author had been shown whose edits are no longer in the array: `[origin, p, l, lived]`,
+the origin by its index in `origins`, and how long after `p` the edit went. It holds the last 64 to go
+and up to 256 of what went in the last minute, so an array's stamps do not grow with the number of page loads
+that ever wrote it. A place that stands in the lists of several writes is the work of all of them.
+The relay only refuses malformed stamps,
+as it refuses any malformed envelope, with a detail that begins with `stamps` (`'stamps-place'`, for
+example). It cannot tell whether they are true: a client that claims to have met a write it never saw
+takes the edits of that write away, as it could by writing the list without them. A key of `st` that a
+relay or a client does not know is let through. They do not count toward `maxOpsPerEnvelope`; a limit
+on the size of a message is your adapter's.
+
+`base` in `st` names the content the array had when its shape last changed. Every client has to make
+the same name from the same rows, so a client in another language needs the exact steps:
+
+1. The text is the one `JSON.stringify` gives (ECMA-262: no white space, its number format and its
+   escapes, a lone surrogate as `\udXXX`), but the keys of every record are sorted by their UTF-16 code
+   units, also keys that look like an index: `"10"` comes before `"2"`. A field that holds `undefined`
+   is left out, an entry of an array that does is `null`.
+2. Two hashes go over the UTF-16 code units `c` of the text, in unsigned 32 bit arithmetic. `a` starts
+   at `0x811c9dc5` and becomes `(a ^ c) * 0x01000193`. `b` starts at `0x01000193` and becomes
+   `x ^ (x >>> 13)` with `x = (b ^ c) * 0x5bd1e995`.
+3. The name is `a`, a dot and `b`, both in base 36 with small letters.
+
+| Rows                                            | Text                  | Name             |
+| ----------------------------------------------- | --------------------- | ---------------- |
+| `[]`                                            | `[]`                  | `w7k42t.j5dq94`  |
+| `[{ 2: 1, 10: 2 }]`                             | `[{"10":2,"2":1}]`    | `1lt88bh.wdbcdu` |
+| `[{ '\uE000': 2, '\u{1F600}': 1 }]`             | the key U+1F600 first | `1n8a9r.1ud7xs2` |
+| `[0.1, 1e21, 1e-7, -0]`                         | `[0.1,1e+21,1e-7,0]`  | `2rd4.cy2mq6`    |
+| `[undefined, { a: [undefined], b: undefined }]` | `[null,{"a":[null]}]` | `mxmtxy.15dbueh` |
+
+The protocol version is `MESH_PROTO_VERSION`, now 8. A relay rejects a hello of any other version
 with the reason `'proto'`, so upgrade this package and `@mmstack/mesh` together.
 
 `origin` and `writer` are separate on purpose. Two tabs of one signed-in user share a `writer`

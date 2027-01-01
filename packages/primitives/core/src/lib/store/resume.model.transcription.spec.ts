@@ -44,9 +44,10 @@ import {
  *    are `emitOps` inside `commitScope` with a frontier from `captureFrontier`; the boot frontier is
  *    captured before `restore`. A seed is `seed()`. Each call must hand exactly the envelopes it
  *    mints to the subscriber (one per write or seed, none for `restore` or `hydrate`), else 'H.emits'.
- *    A write in a fork cites, of what is live, exactly what was held as the fork opened and by every
- *    checkpoint since, else 'H.fork': this suite's own
- *    check, for the arrival numbers a `hydrate` keeps.
+ *    A write in a fork cites, of what is live, exactly what was held as the fork opened, or what a
+ *    later write of the same author held there had replaced, also where a checkpoint in between was
+ *    without it, else 'H.fork': this suite's own check, for the arrival numbers a `hydrate` keeps.
+ *    One that another write replaced since the fork opened arrives anew where a checkpoint has it.
  *  - a snapshot (welcome or requested) is a real checkpoint of the room's live siblings, water `{}`,
  *    wm `{}` (the high-water never travels through it), handed to `hydrate` with the fold's
  *    pending tail (`resume`) as `pending`. The own evidence of an install is `ownEpochs` of that
@@ -218,6 +219,20 @@ type Rec =
 type Stored = { readonly rec: Rec; readonly group: number };
 
 const dotOfSib = (d: Dot): string => `${d.origin}@${hk(d.hlc)}`;
+/** Whether a write, or a later one of its author at its path, is among those held. */
+const isBehind = (
+  path: Path,
+  dot: string,
+  held: ReadonlySet<string>,
+): boolean => {
+  const [author, at] = `${path} ${dot}`.split('@');
+  const [p, l] = at.split('.').map(Number);
+  return [...held].some((h) => {
+    const [by, stamp] = h.split('@');
+    const [hp, hl] = stamp.split('.').map(Number);
+    return by === author && (hp > p || (hp === p && hl >= l));
+  });
+};
 const named = (
   ds: readonly Dot[],
   s: { readonly origin: string; readonly stamp: Hlc },
@@ -778,8 +793,10 @@ class World {
   private engine!: Client;
   private skew = 0;
   private forks: number[] = [];
-  // what was held as each fork opened, and by every checkpoint since: what the fork may still cite
+  // what was held as each fork opened and no write replaced since: what the fork may still cite
   private seen = new Map<number, ReadonlySet<string>>();
+  /** What a checkpoint was without. */
+  private leftOut = new Set<string>();
   private welcomed = false;
   private connected = false;
   private installed = false;
@@ -928,7 +945,8 @@ class World {
     const seen = this.seen.get(frontier);
     for (const op of env.ops) {
       const want =
-        live.get(op.path)?.filter((d) => seen?.has(`${op.path} ${d}`)) ?? [];
+        live.get(op.path)?.filter((d) => seen && isBehind(op.path, d, seen)) ??
+        [];
       const cited = op.cites.map(dotOfSib);
       if (want.sort().join() !== cited.sort().join())
         this.fail(
@@ -940,14 +958,14 @@ class World {
 
   private loadIn(regs: Regs, pending: readonly Env[]): void {
     const before = this.engine.heldDots();
-    this.engine.load(regs, pending);
-    // a write that was replaced, or that a checkpoint drops, arrives anew when a checkpoint brings it back
-    const held = this.engine.heldDots();
     for (const [at, dots] of this.seen)
       this.seen.set(
         at,
-        new Set([...dots].filter((d) => before.has(d) && held.has(d))),
+        new Set([...dots].filter((d) => before.has(d) || this.leftOut.has(d))),
       );
+    this.engine.load(regs, pending);
+    const held = this.engine.heldDots();
+    for (const d of before) if (!held.has(d)) this.leftOut.add(d);
   }
 
   fork(): number {
@@ -1422,6 +1440,7 @@ class World {
     );
     this.forks = [this.engine.frontier()];
     this.seen = new Map([[this.engine.frontier(), new Set<string>()]]);
+    this.leftOut = new Set();
     this.loaded = null;
     this.bootSnap = null;
     if (f.tail.length === 0 && f.versionHigh > 0)

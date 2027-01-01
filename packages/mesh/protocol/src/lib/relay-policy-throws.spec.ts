@@ -40,7 +40,7 @@ function room(rule: Rule, answer: () => boolean, over: RelayOptions = {}) {
         t: 'env',
         room: 'r',
         env: {
-          proto: 7,
+          proto: 8,
           instance: relay.room('r')?.instance ?? '',
           origin,
           writer,

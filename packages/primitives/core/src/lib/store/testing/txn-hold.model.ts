@@ -50,6 +50,9 @@
 //      ended the same way, and is named at once. A delete ends none. A list that is
 //      deleted, or that replaces something else than a list, takes the rows put in it and the
 //      moves in it along; a list written over a list is a change of it (rule 9).
+//      5a A row put in where one was gone: what is held in that one and shown nowhere goes on in this
+//      one where this one holds what it was made on. Where something else is there it is over, and
+//      is named, but where what it wrote is there; what the same transaction had written is not
 //      RIDERS. A plain write at or in what only an intent provides rides with that transaction,
 //      the last one that put the place there: it is published after a good end, and dropped at an
 //      abort. A plain delete there is taken into the intent's value: it makes nothing ride, and
@@ -108,6 +111,11 @@
 //      The end itself sends nothing: the publishing is owed, and runs before the next call that
 //      reads the document whole, a write, a receive and a hydrate too. A write made in between is
 //      made on the document as it is after it
+//      6a A removal of a row, or of a field in one, under which something of a peer was hidden is
+//      left out: it stays, with what the peer wrote. So is one under which an older edit of its own
+//      transaction hid it. A row its author put in again after that is
+//      what they changed between the two, on the row as it is, and so is one put in where a held
+//      removal of another intent had taken it out. Otherwise the removal is named
 //   7  a later saved change ends the older open intents at its target, by a row's key as in rule
 //      5, but only those its author saw. Where an older open intent's value lies above it, that
 //      intent takes the saved value in, and where one has taken out what it is in, that removal
@@ -1290,6 +1298,12 @@ export type Change = {
   readonly cond: Cond;
   /** What was observed before the first peer's write this change hides. */
   readonly hides?: Cond;
+  /** Of a removal in a row of a list: what was settled there, else what its author was shown. */
+  readonly tookOut?: Node;
+  /** Of a row put in under a key a held removal took out: what that one took out. */
+  readonly formerly?: Node;
+  /** Of such a one: whether a peer wrote in there and it was hidden. */
+  readonly isUnseen?: boolean;
   /** The keyed row it is in, as the base had it last, and as its author had it. */
   readonly row?: Edit & { k: 'insert' } & {
     readonly key: Val;
@@ -1347,6 +1361,27 @@ export class Clock {
   ids = 0;
 }
 
+/** The removals that were left out while a document is made, by the set it is made with. */
+const stayed = new WeakMap<ReadonlySet<string>, readonly Change[]>();
+/** What was changed between `was` and `mine`, on `now`. */
+const changedIn = (was: Node, mine: Node, now: Node): Node => {
+  if (same(plain(mine), plain(was))) return now;
+  if (![was, mine, now].every(isNodeRec)) return mine;
+  const [a, m, t] = [was, mine, now] as Record<string, Node>[];
+  const out: Record<string, Node> = {};
+  for (const k of new Set([...Object.keys(m), ...Object.keys(t)])) {
+    const isSame = (x: Record<string, Node>, y: Record<string, Node>) =>
+      Object.hasOwn(x, k) === Object.hasOwn(y, k) &&
+      (!Object.hasOwn(x, k) || same(plain(x[k]), plain(y[k])));
+    if (isSame(a, m)) {
+      if (Object.hasOwn(t, k)) out[k] = t[k];
+    } else if (!Object.hasOwn(m, k)) continue;
+    else if (Object.hasOwn(a, k) && Object.hasOwn(t, k))
+      out[k] = changedIn(a[k], m[k], t[k]);
+    else out[k] = m[k];
+  }
+  return out as Node;
+};
 export class Replica {
   readonly regs: Registers;
   /** Per origin the last envelope taken. */
@@ -1906,10 +1941,87 @@ export class Replica {
     cond: Cond,
     blind: ReadonlySet<number>,
     hides?: Cond,
+    isUnseen = this.isOverHidden(edit),
   ): Change {
     const row = this.rowOf(edit, who.txn);
     const id = ++this.clock.ids;
-    return { id, ...who, edit, cond, made, hides, row, blind };
+    const was = takesOut(edit) && edit.at.some((s) => typeof s !== 'string');
+    const tookOut = [this.base, this.view]
+      .map((doc) => (was ? node(doc, edit.at) : undefined))
+      .find((n): n is Node => n !== undefined && n !== ABSENT);
+    const formerly =
+      edit.k === 'insert'
+        ? this.held.findLast((c) => this.isRemovalOf(c, edit))?.tookOut
+        : undefined;
+    const base = { id, ...who, edit, cond, made, hides, row, blind };
+    return { ...base, tookOut, formerly, isUnseen: was && isUnseen };
+  }
+  /** Whether it comes over a held change that hides what a peer wrote. */
+  private isOverHidden(edit: Edit): boolean {
+    const at = this.spot(target(edit));
+    return this.held.some(
+      (c) => c.hides && c.edit.k !== 'move' && meets(this.placeOf(c), at),
+    );
+  }
+  /** What an intent hides at a target is hidden under a later write there too. */
+  private hiddenBy(is: (c: Change) => boolean): Cond | undefined {
+    return this.held
+      .filter((c) => c.hides && is(c))
+      .map((c) => c.hides as Cond)
+      .sort((a, b) => a.at - b.at)[0];
+  }
+  private hiddenUnder(edit: Edit): Cond | undefined {
+    const at = this.spot(target(edit));
+    if (overwrites(edit))
+      return this.hiddenBy((c) => meets(this.placeOf(c), at));
+    return this.hiddenBy(
+      (c) => this.inRow(c, edit) || (edit.k === 'move' && this.movesAt(c, at)),
+    );
+  }
+  /**
+   * Rule 5a. A row is put in where one was gone: a detached change in that one goes on in this one
+   * where this one holds what it was made on. The others are over, as beneath any later write.
+   */
+  private takeUp(
+    edit: Edit,
+    may: (c: Change) => boolean,
+    isNamed = false,
+  ): ReadonlySet<Change> {
+    const again = new Set<Change>();
+    if (edit.k !== 'insert') return again;
+    const list = edit.at.length;
+    for (const c of this.held) {
+      if (!may(c) || !this.inRow(c, edit) || target(c.edit).length <= list + 1)
+        continue;
+      if (c.edit.k === 'insert') {
+        again.add(c);
+        continue;
+      }
+      let isHeldBy = false;
+      if (c.row && overwrites(c.edit)) {
+        const inner = c.edit.at.slice(list + 1);
+        const [is, was] = [edit.v, c.row.made].map((v) => node(v, inner));
+        const value = (n: Node | typeof ABSENT | undefined): Slot =>
+          n === undefined || n === ABSENT ? ABSENT : plain(n as Node);
+        if (same(value(is), value(was))) {
+          again.add(c);
+          continue;
+        }
+        const wrote = c.edit.k === 'set' ? plain(c.edit.v) : ABSENT;
+        isHeldBy = same(value(is), wrote);
+      }
+      this.held = this.held.filter((h) => h !== c);
+      // what it wrote is there: nothing is lost
+      if (isNamed && !isHeldBy) this.nameEnded(c);
+    }
+    return again;
+  }
+
+  /** Names a held change that a later write ended. */
+  private nameEnded({ made, txn, edit }: Change): void {
+    const name: Lost = { made, txn, at: places(edit), why: 'undone' };
+    if (txn === null) this.lost.push(name);
+    else (this.open.has(txn) ? this.ended : this.unmade).push(name);
   }
 
   /**
@@ -2050,12 +2162,6 @@ export class Replica {
       const over = this.held.filter((c) => waits(c) && is(c));
       this.held = [...this.held.filter((c) => !over.includes(c)), ...over];
     };
-    /** What another intent hides at a target is hidden under a later one there too. */
-    const hiddenBy = (is: (c: Change) => boolean): Cond | undefined =>
-      this.held
-        .filter((c) => c.hides && is(c))
-        .map((c) => c.hides as Cond)
-        .sort((a, b) => a.at - b.at)[0];
     /** A detached removal of its own above it: what the write puts there would go with it. */
     const above = (c: Change, edit: Edit, p: readonly string[]) =>
       ends(c) &&
@@ -2068,10 +2174,8 @@ export class Replica {
       const goes = (c: Change) => own(c) && !waits(c) && !keeps.has(c);
       if (!overwrites(edit)) {
         const at = this.spot(target(edit));
-        const over = hiddenBy(
-          (c) =>
-            this.inRow(c, edit) || (edit.k === 'move' && this.movesAt(c, at)),
-        );
+        const over = this.hiddenUnder(edit);
+        const again = this.takeUp(edit, (c) => ends(c) && !keeps.has(c));
         if (edit.k === 'move') {
           const had = this.held.length;
           this.held = this.held.filter((c) => !goes(c) || !this.movesAt(c, at));
@@ -2081,14 +2185,21 @@ export class Replica {
           (c) =>
             !ends(c) ||
             keeps.has(c) ||
+            again.has(c) ||
             !(this.inRow(c, edit) || above(c, edit, at)),
         );
         this.held.push(this.change(who, made, edit, conds[i], blind, over));
-        onTop((c) => !keeps.has(c) && this.inRow(c, edit));
+        const over_ = this.held.filter(
+          (c) =>
+            again.has(c) || (waits(c) && !keeps.has(c) && this.inRow(c, edit)),
+        );
+        this.held = [...this.held.filter((c) => !over_.includes(c)), ...over_];
         return;
       }
       const p = this.spot(edit.at);
-      const hides = hiddenBy((c) => meets(this.placeOf(c), p));
+      const hides = this.hiddenUnder(edit);
+      // its own older edit in there goes, and with it what tells that something was hidden
+      const isUnseen = this.isOverHidden(edit);
       const puts = (c: Change) =>
         own(c) && c.edit.k === 'insert' && this.isAt(c, p);
       const added = this.held.some(puts);
@@ -2113,7 +2224,9 @@ export class Replica {
           (c) => left.has(c) || puts(c) || (goes(c) && this.movesAt(c, at)),
         );
       }
-      this.held.push(this.change(who, made, edit, conds[i], blind, hides));
+      this.held.push(
+        this.change(who, made, edit, conds[i], blind, hides, isUnseen),
+      );
       onTop(
         (c) =>
           !keeps.has(c) && (this.inRow(c, edit) || starts(this.placeOf(c), p)),
@@ -2186,17 +2299,29 @@ export class Replica {
     const blind = this.blind();
     const direct: Change[] = [];
     const riders: Change[] = [];
+    const again = new Set<Change>();
     edits.forEach((edit, i) => {
       const at = overwrites(edit) ? edit.at : edit.at.slice();
       const p = this.spot(at);
       const provided = unit.rides ?? this.provider(edit);
       const by = unit.now && !takesOut(edit) ? [] : provided;
-      const change = this.change({ txn: null }, made, sent[i], conds[i], blind);
+      const change = this.change(
+        { txn: null },
+        made,
+        sent[i],
+        conds[i],
+        blind,
+        this.hiddenUnder(edit),
+      );
       const removes = takesOut(edit);
       if (by.length && (!removes || unit.rides)) {
         if (this.rules.riders === 'ride') riders.push({ ...change, rides: by });
+        this.takeUp(edit, (c) => blind.has(c.id), true).forEach((c) =>
+          again.add(c),
+        );
         return;
       }
+      this.takeUp(edit, (c) => blind.has(c.id), true);
       if (this.rules.under === 'ended')
         this.held = this.held.filter(
           (c) =>
@@ -2220,7 +2345,9 @@ export class Replica {
       // what only an intent provides is taken out of the intent, and there is nothing to send
       if (!by.length) direct.push(change);
     });
-    this.held.push(...riders);
+    const over = this.held.filter((c) => again.has(c));
+    this.held = this.held.filter((c) => !again.has(c));
+    this.held.push(...riders, ...over);
     if (this.rules.plain === 'change') return this.publish(direct, 'plain');
     if (!direct.length) return;
     const next =
@@ -2326,11 +2453,7 @@ export class Replica {
       );
     });
     this.held = this.held.filter((c) => !gone.includes(c));
-    for (const { made, txn, edit } of gone) {
-      const name: Lost = { made, txn, at: places(edit), why: 'undone' };
-      if (txn === null) this.lost.push(name);
-      else (this.open.has(txn) ? this.ended : this.unmade).push(name);
-    }
+    for (const c of gone) this.nameEnded(c);
   }
 
   /** A leaf put where a write has a record, or an array: what was in there is taken out. */
@@ -2588,6 +2711,7 @@ export class Replica {
       tree = next;
       by.push(c);
     }
+    this.nameStayed(put);
     // a rider that waits for another one as well goes on waiting for that one
     this.held = this.held.map((c) =>
       c.rides && c.rides.length > 1 && waitsFor(c, txn)
@@ -2623,12 +2747,68 @@ export class Replica {
     put: Set<string>,
   ): Node | typeof DETACHED {
     if (this.takesNoRow(tree, c, put)) return DETACHED;
-    let next = applied(tree, c.edit);
+    // rule 6a: what a peer wrote in there was hidden from who took it out: it stays
+    const isThere = (n: Node) =>
+      ![undefined, ABSENT].includes(node(n, c.edit.at) as never);
+    if (
+      c.tookOut !== undefined &&
+      c.isUnseen &&
+      isThere(tree) &&
+      isThere(this.base)
+    ) {
+      stayed.set(put, [...(stayed.get(put) ?? []), c]);
+      return tree;
+    }
+    let next = applied(...this.overStayed(tree, c, put));
     const drops = c.txn === null && this.rules.riderRow === 'dropped';
     if (next === DETACHED && !drops) next = this.broughtBack(tree, c, put);
     const holder = renamedIn(c.edit);
     if (next === DETACHED && holder) put.add(`@${this.spot(holder).join('/')}`);
     return next;
+  }
+
+  /** Rule 6a: a row put in again where the same author's removal of it was left out. */
+  private overStayed(
+    tree: Node,
+    c: Change,
+    put: ReadonlySet<string>,
+  ): [Node, Edit] {
+    const { edit } = c;
+    if (edit.k !== 'insert') return [tree, edit];
+    const key = this.keyOf(edit);
+    if (key === undefined) return [tree, edit];
+    const left = stayed.get(put) ?? [];
+    const own = left.findLast(
+      (o) => o.txn === c.txn && this.isRemovalOf(o, edit),
+    );
+    const was = own ? own.tookOut : c.formerly;
+    const at = [...edit.at, { key, name: -1 }];
+    const now = node(tree, at);
+    if (was === undefined || now === undefined || now === ABSENT)
+      return [tree, edit];
+    stayed.set(
+      put,
+      left.filter((o) => o !== own),
+    );
+    const v = changedIn(was, edit.v, now);
+    // it goes where its author put it; where the removal is over by itself it stands where the row does
+    const without = own ? applied(tree, { k: 'remove', at }) : tree;
+    return [without === DETACHED ? tree : without, { ...edit, v }];
+  }
+  /** Whether a change took out the keyed row that `edit` puts in. */
+  private isRemovalOf({ edit: o, tookOut }: Change, edit: Edit): boolean {
+    if (o.k !== 'remove' || edit.k !== 'insert' || tookOut === undefined)
+      return false;
+    const key = this.keyOf(edit);
+    const list = this.spot(edit.at);
+    if (key === undefined || !same(this.spot(o.at.slice(0, -1)), list))
+      return false;
+    const field = this.keys[register(edit.at).join('.')];
+    return same(keyIn(field, plain(tookOut)) ?? null, key);
+  }
+  private nameStayed(put: ReadonlySet<string>): void {
+    for (const { made, txn, edit } of stayed.get(put) ?? [])
+      this.lost.push({ made, txn, at: places(edit), why: 'undone' });
   }
 
   /**
@@ -2935,6 +3115,7 @@ export class Replica {
             why: 'gone',
           });
       }
+    if (!given) this.nameStayed(put);
     const ops = opsOf(this.settled(), plain(next));
     const from = this.base;
     this.base = next;
@@ -3010,7 +3191,7 @@ export class Replica {
     this.base = this.named(from, this.regs.document(), '');
     this.held = this.held.map((c) => {
       const { edit } = c;
-      if (c.hides) return c;
+      if (c.hides && (!takesOut(edit) || c.isUnseen)) return c;
       let { at } = edit;
       if (edit.k === 'move') {
         const { moveHides } = this.rules;
@@ -3036,7 +3217,7 @@ export class Replica {
       const value = (n: Node | typeof ABSENT): Slot =>
         typeof n === 'symbol' ? ABSENT : plain(n);
       if (was !== undefined && same(value(was), value(is))) return c;
-      return { ...c, hides: before };
+      return { ...c, hides: c.hides ?? before, isUnseen: true };
     });
   }
 
@@ -3655,6 +3836,10 @@ export const EACH_OTHER =
   'a saved write is lost: two transactions were each inside the other';
 export const SINCE =
   'a write is lost: a peer took its place away while it was held';
+export const STAYED =
+  'a removal is left out: a peer wrote in what it took out, hidden from its author';
+export const LOADED =
+  'a removal is left out: a state was loaded that has otherwise what it took out';
 export const MET = "a good end changes the document where a peer's write is";
 export const NOT_THERE =
   'a held write left the screen: a row with no key was not told';
@@ -3701,6 +3886,8 @@ export class World {
   readonly all: Replica[];
   readonly acts: Act[] = [];
   readonly made: Made[] = [];
+  /** Where a state was loaded, and when. */
+  readonly loads: { readonly at: Who; readonly act: number }[] = [];
   readonly txns = new Map<number, State>();
   /** The acts that wrote nothing, and still had what was owed published. */
   readonly idle = new Set<number>();
@@ -3890,6 +4077,7 @@ export class World {
         const from = this.at(act.from);
         const [settled, sent] = [r.settled(), r.sent.length];
         r.hydrate(from);
+        this.loads.push({ at: act.at, act: this.acts.length });
         this.sentOf(r);
         this.sentOf(from);
         eves.forEach((e) => this.intoOf(e));
@@ -4214,8 +4402,29 @@ export class World {
     }
   }
 
+  /** An edit in a row that was gone, where another one was put in that has something else there. */
+  private isInOneBefore(m: Made, p: string): boolean {
+    return m.changes.some(
+      (c) =>
+        under(rooted(c.at), p) &&
+        this.made.some(
+          (o) =>
+            o.at === m.at &&
+            o.n > m.n &&
+            is(leaves(o.doc), c.at) !== c.from &&
+            o.changes.some(
+              (d) =>
+                isMark(d.at) &&
+                d.to !== ABSENT &&
+                inRow(d.at) === rooted(d.at) &&
+                inRow(c.at) === rooted(d.at),
+            ),
+        ),
+    );
+  }
   /** A removal, or a leaf, below which another write of this replica has put something since. */
   private wasEnded(m: Made, p: string): boolean {
+    if (this.isInOneBefore(m, p)) return true;
     /** A record is in the way of a row as a list is of a field. */
     const otherKind = (c: Diff) =>
       this.made.some(
@@ -4294,12 +4503,28 @@ export class World {
             a.changes.some((d) => o.changes.some((x) => touches(d.at, x.at))),
         ),
     );
+    // what a removal took out goes or stays as a whole: an edit of one field keeps the others
+    const at = m.changes.reduce(
+      (whole, d) =>
+        isMark(d.at) && d.to === ABSENT && under(whole, rooted(d.at))
+          ? d.at
+          : whole,
+      c.at,
+    );
+    const wroteIn = (a: Arrived) => a.changes.some((d) => touches(d.at, at));
+    if (c.to === ABSENT && [...since, ...hid].some(wroteIn))
+      return this.count(STAYED);
+    if (
+      c.to === ABSENT &&
+      this.loads.some((l) => l.at === m.at && l.act >= m.act)
+    )
+      return this.count(LOADED);
     if (
       since.some((a) =>
-        [...a.changes, ...a.moved].some((d) => touches(d.at, c.at)),
+        [...a.changes, ...a.moved].some((d) => touches(d.at, at)),
       ) ||
       hid.some((a) =>
-        a.changes.some((d) => d.to !== ABSENT && touches(d.at, c.at)),
+        a.changes.some((d) => d.to !== ABSENT && touches(d.at, at)),
       ) ||
       withIt
     )
@@ -6500,7 +6725,7 @@ export const MORE: readonly Kinds[] = [
   },
 ];
 
-/** Made for the findings of the last cold read. */
+/** Made for what the last review found. */
 /** Rows with a mark of their own, so that their keys can be written. */
 export const MARKED: Rec = {
   x: 'x0',

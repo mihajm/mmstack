@@ -57,6 +57,24 @@
           "../algebra/**/*.model.spec.ts",
           "../algebra/**/*.model.*.spec.ts"
         ],
+        "exclude": [
+          "**/*.browser.spec.ts",
+          "../core/**/*.browser.spec.ts",
+          "**/*.nightly.spec.ts",
+          "../core/**/*.nightly.spec.ts",
+          "../algebra/**/*.nightly.spec.ts"
+        ]
+      }
+    },
+    "test-model-nightly": {
+      "executor": "@nx/angular:unit-test",
+      "options": {
+        "setupFiles": ["tools/vitest/model-time-limit.ts"],
+        "include": [
+          "**/*.nightly.spec.ts",
+          "../core/**/*.nightly.spec.ts",
+          "../algebra/**/*.nightly.spec.ts"
+        ],
         "exclude": ["**/*.browser.spec.ts", "../core/**/*.browser.spec.ts"]
       }
     },

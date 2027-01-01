@@ -59,6 +59,7 @@ import {
   SHOWN_LOST,
   SILENT,
   SINCE,
+  STAYED,
   SMALL,
   STUCK,
   sweep,
@@ -2645,15 +2646,15 @@ describe('where a rule as written leaves a promise unkept', () => {
     expect([s.lost(), s.w.at('A').behind()]).toEqual([1, false]);
   });
 
-  it("a row the user takes out while a peer's edit of it is hidden comes back by the fold", () => {
+  it("a row the user takes out while a peer's edit of it is hidden stays where it is, with that edit", () => {
     const s = new Scene({ rows: [row(1, 'a'), row(2, 'b')] }, true)
       .a(cell(1, 't', 'T!'), 1)
       .b(cell(1, 't', 'B'))
       .a({ w: 'cut', id: 1 })
       .abort(1)
       .deliver();
-    expect(s.docs()).toEqual(both({ rows: [row(2, 'b'), row(1, 'B')] }));
-    expect(s.live('rows')).toBe('AB');
+    expect(s.docs()).toEqual(both({ rows: [row(1, 'B'), row(2, 'b')] }));
+    expect(s.live('rows')).toBe('B');
   });
 
   it('the known defect: two own writes of one array beside a peer lose the first', () => {
@@ -3295,7 +3296,7 @@ const NAMED: readonly (readonly [
   ],
   [
     SINCE,
-    4,
+    5,
     'end',
     { keyed: false },
     [
@@ -3372,13 +3373,13 @@ const NAMED: readonly (readonly [
     'mixed',
     { keyed: true },
     [
-      by('B', { w: 'cell-whole', id: '3', f: 't', v: 'v0' }, undefined, {
+      by('B', { w: 'set', p: 'a.b', v: 'v0' }, undefined, {
+        bump: true,
         now: true,
       }),
-      by('A', { w: 'cell', id: '3', f: 't', v: 'v3' }, 2, { now: true }),
-      { t: 'tick', at: 'B' },
+      by('A', { w: 'set', p: 'a.b', v: 'v1' }, 1),
       take('A', 'B', true),
-      by('A', { w: 'cut', id: '3' }),
+      by('A', { w: 'set', p: 'a.b', v: 'v4' }, 2),
     ],
   ],
   [
@@ -3405,6 +3406,19 @@ const NAMED: readonly (readonly [
       by('A', { w: 'archive', id: '3' }, 2),
       over('abort', 1),
       by('A', { w: 'archive', id: '1' }, 2),
+    ],
+  ],
+  [
+    STAYED,
+    40,
+    'end',
+    { keyed: true },
+    [
+      by('A', { w: 'cut', id: '3' }, 1),
+      by('B', { w: 'cell', id: '3', f: 't', v: 'v0' }),
+      { t: 'tick', at: 'B' },
+      take('A', 'B'),
+      over('end', 1),
     ],
   ],
   [

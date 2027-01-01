@@ -762,7 +762,7 @@ describe('session: the journal (D-d)', () => {
 });
 
 describe('generation: the pure pieces the session and the proof share', () => {
-  it('the intent of an envelope is its raw ops without expansion clears, cites or epoch; it bumped when an epoch rises above the baseline', () => {
+  it('the intent of an envelope is its raw ops without expansion clears, cites, epoch or stamps; it bumped when an epoch rises above the baseline', () => {
     const env: OpEnvelope = {
       proto: OP_PROTO_VERSION,
       instance: 'g1',
@@ -785,7 +785,14 @@ describe('generation: the pure pieces the session and the proof share', () => {
           cites: [{ origin: 'y', hlc: h(2) }],
           epoch: 0,
         },
-        { kind: 'delete', path: ['k'], prev: 1, cites: [], epoch: 0 },
+        {
+          kind: 'delete',
+          path: ['k'],
+          prev: 1,
+          cites: [],
+          epoch: 0,
+          st: { origins: ['x'], seen: [[0, 1, 0]] },
+        },
       ],
     };
     expect(intentOf(env, () => 2)).toEqual({

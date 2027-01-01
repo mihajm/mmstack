@@ -5,7 +5,7 @@
 [![npm version](https://badge.fury.io/js/%40mmstack%2Fprimitives.svg)](https://badge.fury.io/js/%40mmstack%2Fprimitives)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/mihajm/mmstack/blob/master/packages/primitives/LICENSE)
 
-`@mmstack/primitives` is a low-level toolbox of Angular Signal primitives. Every value-producing helper is a pure derivation — no `effect()`, no RxJS bridges, no zone churn — so you can compose them freely inside `computed()` graphs without worrying about side-effect lifetimes. Effect-shaped helpers (`tabSync`, `nestedEffect`, sensors) clean up via `DestroyRef`.
+`@mmstack/primitives` is a low-level toolbox of Angular Signal primitives. Every value-producing helper is a pure derivation — no `effect()`, no RxJS bridges, no zone churn — so you can compose them freely inside `computed()` graphs without worrying about side-effect lifetimes. Effect-shaped helpers (`tabSync`, `armedTimer`, `nestedEffect`, sensors) clean up via `DestroyRef`.
 
 ## Install
 
@@ -18,7 +18,7 @@ Everything that is not a directive or component is also exported from `@mmstack/
 ## Contents
 
 - [Writable signal variants](#writable-signal-variants) — `mutable`, `derived`, `store` / `mutableStore`, `forkStore`, `toWritable`
-- [Timing & propagation](#timing--propagation) — `debounced`, `throttled`, `until`
+- [Timing & propagation](#timing--propagation) — `debounced`, `throttled`, `armedTimer`, `until`
 - [Reactive collections](#reactive-collections) — `indexArray`, `mapArray`, `mapObject`, `projection`
 - [Effects](#effects) — `nestedEffect`
 - [Concurrency & transitions](#concurrency--transitions) — `keepPrevious`, keep-alive (`MmActivity`), `pausable*` / `providePausableOptions`, Suspense & the census (`mm-suspense`, error slots, `mmRetryFailed`, `*mmSuspenseError`, retry rounds), hold-and-swap (`*mmTransition`), per-element morphs (`mmViewTransitionName`), async derivations (`latest` / `use` / `useAll`), `deferredValue`, `startTransition` / `startTransaction`, optimistic writes (`guessable`, `optimistic`, `optimisticStore`), `holdUntilReady`
@@ -236,6 +236,25 @@ const lead = throttled(0, { ms: 200, leading: true, trailing: false });
 ```
 
 Same `.original` escape hatch as `debounced`.
+
+### `armedTimer`
+
+Runs the timer that a derived value asks for. You derive which timer must run now, as an identity and a duration (or `undefined` for none), and read back the identity that fired last. The one effect that starts and cancels the timer lives inside.
+
+```typescript
+import { armedTimer } from '@mmstack/primitives';
+
+const fired = armedTimer(() =>
+  loading() ? { id: attempt(), ms: 400 } : undefined,
+);
+
+// true once this attempt has been loading for 400ms
+const showSpinner = computed(() => loading() && fired() === attempt());
+```
+
+A new identity cancels the running timer and starts its own, and `undefined` cancels. The same identity changes nothing, even with another duration or after it has fired, so give each run its own identity. A timer can fire just after you stopped asking for it, and that fire is still answered: compare the result with the identity you are waiting for, as above.
+
+Identities compare with `Object.is` unless you pass `equal`. Pass `arm` to bring your own scheduler, for example a fake clock in tests or one that fires timers of the same duration together. A duration that `setTimeout` cannot hold (negative, not finite, or above 2,147,483,647 ms) never fires. The timer is cancelled with its injection scope, and nothing runs on the server.
 
 ### `until`
 

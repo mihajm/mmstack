@@ -1,3 +1,4 @@
+export * from './lib/armed-timer';
 export * from './lib/chunked';
 export * from './lib/concurrent';
 export * from './lib/debounced';

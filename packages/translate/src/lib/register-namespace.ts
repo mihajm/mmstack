@@ -20,6 +20,7 @@ import {
   type inferCompiledTranslationNamespace,
 } from './compile';
 import { replaceWithDelim } from './delim';
+import { type MessagePart, type MessageValues } from './message-parts';
 import { injectResolveParamLocale } from './resolver-locale';
 import {
   type AnyStringRecord,
@@ -28,6 +29,7 @@ import {
 import {
   injectDefaultLocale,
   injectIntlConfig,
+  type KeySignals,
   TranslationStore,
 } from './translation-store';
 
@@ -673,6 +675,61 @@ export class UnsafeTKeyMap {
   readonly map = new Map<string, string>();
 }
 
+type UnsafeReader<T> = {
+  (key: string, params?: MessageValues): T;
+  asSignal: (key: string, params?: () => MessageValues) => Signal<T>;
+};
+
+function injectUnsafeReader<T>(
+  signalsOf: (store: TranslationStore) => KeySignals<T>,
+): UnsafeReader<T> {
+  const store = inject(TranslationStore);
+  const signals = signalsOf(store);
+  const map = inject(UnsafeTKeyMap).map;
+  const pin = createPinner(store);
+
+  const flatKey = (key: string): string => {
+    let k = map.get(key);
+
+    if (k === undefined) {
+      k = replaceWithDelim(key);
+      map.set(key, k);
+    }
+
+    return k;
+  };
+
+  const simple = (k: string): Signal<T> => {
+    const sig = signals.buildSimpleKeySignal(k);
+    pin?.(sig);
+    return sig;
+  };
+
+  const withParams = (k: string, params: MessageValues): T => {
+    const { signal, container } = signals.buildParamKeySignal(k, params);
+    pin?.(signal, container);
+    return signal();
+  };
+
+  const fn = (key: string, params?: MessageValues): T => {
+    const k = flatKey(key);
+    return params === undefined ? simple(k)() : withParams(k, params);
+  };
+
+  fn.asSignal = (key: string, params?: () => MessageValues): Signal<T> => {
+    const k = flatKey(key);
+    if (!params) return simple(k);
+
+    const paramsSignal = isSignal(params)
+      ? params
+      : computed(() => params(), { equal: equalRecord });
+
+    return computed(() => withParams(k, paramsSignal()));
+  };
+
+  return fn;
+}
+
 /**
  * Power-user escape hatch that returns a fully untyped translation function.
  * Intended for use alongside {@link injectAddTranslations} when translations
@@ -686,61 +743,29 @@ export class UnsafeTKeyMap {
  * const sig = t.asSignal('any.namespace.key', () => ({ name: name() }));
  * ```
  */
-export function injectUnsafeT() {
-  const store = inject(TranslationStore);
-  const map = inject(UnsafeTKeyMap).map;
-  const pin = createPinner(store);
+export function injectUnsafeT(): UnsafeReader<string> {
+  return injectUnsafeReader((store) => store);
+}
 
-  const fn = (
-    key: string,
-    params?: Record<string, string | number>,
-  ): string => {
-    let k = map.get(key);
-
-    if (k === undefined) {
-      k = replaceWithDelim(key);
-      map.set(key, k);
-    }
-
-    if (params === undefined) {
-      const sig = store.buildSimpleKeySignal(k);
-      pin?.(sig);
-      return sig();
-    }
-
-    const { signal, container } = store.buildParamKeySignal(k, params);
-    pin?.(signal, container);
-    return signal();
-  };
-
-  fn.asSignal = (
-    key: string,
-    params?: () => Record<string, string | number>,
-  ): Signal<string> => {
-    let k = map.get(key);
-
-    if (k === undefined) {
-      k = replaceWithDelim(key);
-      map.set(key, k);
-    }
-
-    if (!params) {
-      const sig = store.buildSimpleKeySignal(k);
-      pin?.(sig);
-      return sig;
-    }
-
-    const paramsSignal = isSignal(params)
-      ? params
-      : computed(() => params(), { equal: equalRecord });
-
-    return computed(() => {
-      const vars = paramsSignal();
-      const { signal, container } = store.buildParamKeySignal(k, vars);
-      pin?.(signal, container);
-      return signal();
-    });
-  };
-
-  return fn;
+/**
+ * Like {@link injectUnsafeT}, for a message that holds tags: answers it as a
+ * tree of words and tags, so each tag can be rendered as a component or an
+ * element. Tag names are read from the message, and may differ by locale.
+ *
+ * - Arguments are filled in the locale the message came from, as `t` does.
+ * - A tag that holds no words (`<icon></icon>`) is kept, with empty `parts`.
+ * - A missing key is `[]`; a message that cannot be formatted is its source, as one string.
+ * - An argument must not share its name with a tag of the same message.
+ *
+ * @example
+ * ```ts
+ * // 'cms.terms': 'Hi {name}, read <link>the <b>terms</b></link>'
+ * const parts = injectUnsafeTParts();
+ * parts('cms.terms', { name: 'Alice' });
+ * // ['Hi Alice, read ', { tag: 'link', parts: ['the ', { tag: 'b', parts: ['terms'] }] }]
+ * const sig = parts.asSignal('cms.terms', () => ({ name: name() }));
+ * ```
+ */
+export function injectUnsafeTParts(): UnsafeReader<readonly MessagePart[]> {
+  return injectUnsafeReader((store) => store.parts);
 }

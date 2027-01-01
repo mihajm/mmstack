@@ -31,6 +31,12 @@ import { filter, map } from 'rxjs';
 import { type CompiledTranslation, compileTranslation } from './compile';
 import { prependDelim } from './delim';
 import { LOCALE_SOURCE } from './locale-source';
+import {
+  formatToMessageParts,
+  formatToText,
+  type MessagePart,
+  type MessageValues,
+} from './message-parts';
 import { type UnknownStringKeyObject } from './string-key-object.type';
 import { TRANSLATION_OVERRIDES } from './translation-overrides';
 
@@ -343,18 +349,65 @@ export function createSignalCache<V extends WeakKey>(
   };
 }
 
+export type KeySignals<T> = {
+  buildSimpleKeySignal(key: string): Signal<T>;
+  /**
+   * Caches per-(key, paramsObj) computeds, keyed on Ivy's stable ɵɵpureFunction
+   * object refs. In weak mode the caller must pin both signal and container.
+   */
+  buildParamKeySignal(
+    key: string,
+    values: MessageValues,
+  ): { signal: Signal<T>; container: WeakMap<MessageValues, Signal<T>> };
+};
+
+function createKeySignals<T>(
+  weak: boolean,
+  format: (key: string, values?: MessageValues) => T,
+): KeySignals<T> {
+  const simple = createSignalCache<Signal<T>>(weak);
+  const withParams = createSignalCache<WeakMap<MessageValues, Signal<T>>>(weak);
+
+  return {
+    buildSimpleKeySignal: (key) => {
+      const found = simple.get(key);
+      if (found) return found;
+
+      const sig = computed(() => format(key));
+      simple.set(key, sig);
+      return sig;
+    },
+    buildParamKeySignal: (key, values) => {
+      let container = withParams.get(key);
+      if (!container) {
+        container = new WeakMap();
+        withParams.set(key, container);
+      }
+      let signal = container.get(values);
+      if (!signal) {
+        signal = computed(() => format(key, values));
+        container.set(values, signal);
+      }
+      return { signal, container };
+    },
+  };
+}
+
 @Injectable({
   providedIn: 'root',
 })
-export class TranslationStore {
+export class TranslationStore implements KeySignals<string> {
   private readonly cache = createIntlCache();
   private readonly config = injectIntlConfig();
   readonly cacheIsWeak = this.config?.releaseCachedSignals ?? false;
-  private readonly simpleKeyMap: SignalCache<Signal<string>> =
-    createSignalCache(this.cacheIsWeak);
-  private readonly paramKeyMap: SignalCache<
-    WeakMap<Record<string, string | number>, Signal<string>>
-  > = createSignalCache(this.cacheIsWeak);
+  private readonly text = createKeySignals(this.cacheIsWeak, (key, values) =>
+    this.formatMessageInternal(key, values),
+  );
+  /** The same messages as trees of words and tags. */
+  readonly parts: KeySignals<readonly MessagePart[]> = createKeySignals(
+    this.cacheIsWeak,
+    (key, values) => this.formatPartsInternal(key, values),
+  );
   readonly loadQueue = signal<string[]>([]);
   readonly locale: WritableSignal<string>;
   private readonly defaultLocale = injectDefaultLocale();
@@ -403,15 +456,14 @@ export class TranslationStore {
   // Fallback messages come from the store's default locale, so formatjs must format them with its rules.
   private readonly nonMessageConfig = computed(() => ({
     ...this.config,
+    defaultFormats: this.config?.defaultFormats ?? this.config?.formats ?? {},
     defaultLocale: this.defaultLocale,
     locale: this.locale(),
   }));
 
+  // Only the active locale's own; formatjs would format anything else here with the wrong rules.
   private readonly messages = computed(
-    () =>
-      this.effectiveTranslations()[this.locale()] ??
-      this.effectiveTranslations()[this.defaultLocale] ??
-      {},
+    () => this.effectiveTranslations()[this.locale()] ?? {},
   );
 
   readonly dynamicLocaleLoader = resource({
@@ -576,34 +628,11 @@ export class TranslationStore {
   }
 
   buildSimpleKeySignal(key: string) {
-    const found = this.simpleKeyMap.get(key);
-    if (found) return found;
-
-    const sig = computed(() => this.formatMessageInternal(key));
-    this.simpleKeyMap.set(key, sig);
-    return sig;
+    return this.text.buildSimpleKeySignal(key);
   }
 
-  // Caches per-(key, paramsObj) computeds, keyed on Ivy's stable ɵɵpureFunction
-  // object refs. In weak mode the caller must pin both signal and container.
-  buildParamKeySignal(
-    key: string,
-    values: Record<string, string | number>,
-  ): {
-    signal: Signal<string>;
-    container: WeakMap<Record<string, string | number>, Signal<string>>;
-  } {
-    let container = this.paramKeyMap.get(key);
-    if (!container) {
-      container = new WeakMap();
-      this.paramKeyMap.set(key, container);
-    }
-    let signal = container.get(values);
-    if (!signal) {
-      signal = computed(() => this.formatMessageInternal(key, values));
-      container.set(values, signal);
-    }
-    return { signal, container };
+  buildParamKeySignal(key: string, values: MessageValues) {
+    return this.text.buildParamKeySignal(key, values);
   }
 
   formatMessage(key: string, values?: Record<string, string | number>) {
@@ -612,10 +641,37 @@ export class TranslationStore {
     return this.buildParamKeySignal(key, values).signal();
   }
 
-  private formatMessageInternal(
+  private formatMessageInternal(key: string, values?: MessageValues): string {
+    const message = this.resolveMessage(key);
+    if (!message) return '';
+
+    return formatToText(
+      this.intl(),
+      key,
+      message,
+      values,
+      this.config?.messageFormatOpts,
+    );
+  }
+
+  private formatPartsInternal(
     key: string,
-    values?: Record<string, string | number>,
-  ) {
+    values?: MessageValues,
+  ): readonly MessagePart[] {
+    const message = this.resolveMessage(key);
+    if (!message) return [];
+
+    return formatToMessageParts(
+      this.intl(),
+      key,
+      message,
+      values,
+      this.config?.messageFormatOpts,
+    );
+  }
+
+  /** The source in the active locale, else the default one; a miss warns and queues the fallback load. */
+  private resolveMessage(key: string): string {
     const message =
       this.effectiveTranslations()[this.locale()]?.[key] ??
       this.effectiveTranslations()[this.defaultLocale]?.[key] ??
@@ -641,11 +697,7 @@ export class TranslationStore {
       return '';
     }
 
-    return this.intl().formatMessage(
-      { id: key, defaultMessage: message },
-      values,
-      this.config?.messageFormatOpts,
-    );
+    return message;
   }
 
   register(

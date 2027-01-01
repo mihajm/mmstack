@@ -44,6 +44,8 @@ class Bus implements TabSyncBus {
   private readonly listeners = new Map<string, Set<(v: unknown) => void>>();
   private queue: [string, Msg][] | null = null;
   readonly subscribed: string[] = [];
+  /** How many of the next posts raise, or which. */
+  down: number | ((v: Msg) => boolean) = 0;
   constructor(readonly net: Net) {
     net.add(this);
   }
@@ -55,7 +57,13 @@ class Bus implements TabSyncBus {
     set.add(wrapped);
     return {
       unsub: () => void set?.delete(wrapped),
-      post: (v: T) => this.net.broadcast(this, id, v as Msg),
+      post: (v: T) => {
+        const msg = structuredClone(v) as Msg;
+        const isDown =
+          typeof this.down === 'function' ? this.down(msg) : this.down-- > 0;
+        if (isDown) throw new Error('the bus is down');
+        this.net.broadcast(this, id, msg);
+      },
     };
   }
   post(id: string, value: Msg): void {
@@ -199,14 +207,14 @@ describe('tabSync store mode: the join answer', () => {
     for (const t of [a, b, c]) t.injector.destroy();
   });
 
-  it('a live tab never re-hydrates from a late state answer', () => {
+  it('a live tab joins a late state answer with what it holds', () => {
     const net = new Net();
     const b = liveTab(net);
-    b.s.title.set('mine');
+    b.s.x.set(5);
     TestBed.tick();
     const late = foreignState('other');
     new Bus(net).post('doc', { ...late, to: b.origin() });
-    expect(b.s().title).toBe('mine');
+    expect(b.s()).toEqual({ title: 'other', x: 5 });
     b.injector.destroy();
   });
 });
@@ -239,6 +247,323 @@ describe('tabSync store mode: the join window', () => {
     expect(b.s()).toEqual({ title: 'foreign', x: 1 });
     a.injector.destroy();
     b.injector.destroy();
+  });
+});
+
+describe('tabSync store mode: catching up', () => {
+  let errors: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => errors.mockRestore());
+
+  const write = (t: ReturnType<typeof tab>, doc: Partial<Doc>) => {
+    t.s.update((d) => ({ ...d, ...doc }));
+    TestBed.tick();
+  };
+  const end = (...tabs: ReturnType<typeof tab>[]) => {
+    for (const t of tabs) t.injector.destroy();
+  };
+
+  it('a tab that went live without an answer takes the late one, and hands on no hole', () => {
+    const net = new Net();
+    const a = liveTab(net, { jitterMs: 0 });
+    write(a, { title: 'early' });
+    a.bus.hold();
+    const b = liveTab(net, { jitterMs: 0 });
+    expect(b.s().title).toBe('base');
+    a.bus.release();
+    expect(b.s().title).toBe('early');
+    write(a, { x: 1 });
+    a.bus.hold();
+    const c = tab(net);
+    advance(300);
+    expect(c.s()).toEqual({ title: 'early', x: 1 });
+    end(a, b, c);
+  });
+
+  it('a tab that lacks a write says so to the next tab, which gets it from the one that has it', () => {
+    const net = new Net();
+    const a = liveTab(net, { jitterMs: 0 });
+    write(a, { title: 'early' });
+    a.bus.hold();
+    const b = liveTab(net, { jitterMs: 0 });
+    write(a, { x: 1 }); // b hears of version 2 and asks; the answer waits
+    expect(b.s()).toEqual({ title: 'base', x: 1 });
+    const c = tab(net);
+    advance(300);
+    expect(c.s()).toEqual({ title: 'base', x: 1 });
+    a.bus.release();
+    advance(300);
+    for (const t of [a, b, c]) expect(t.s()).toEqual({ title: 'early', x: 1 });
+    end(a, b, c);
+  });
+
+  it('a tab that holds nothing does not silence the one that holds a write', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    write(a, { title: 'held' });
+    const b = tab(net, { helloTimeoutMs: 1000 });
+    const empty = new Bus(net);
+    empty.post('doc', {
+      t: 'uptodate',
+      proto: helloProto(net),
+      to: b.origin(),
+    });
+    expect(b.s().title).toBe('base');
+    advance(30);
+    expect(b.s().title).toBe('held');
+    end(a, b);
+  });
+
+  it('a write whose post raised reaches the others with no later write', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    const b = liveTab(net);
+    a.bus.down = 1;
+    expect(() => write(a, { title: 'lost?' })).not.toThrow();
+    expect(b.s().title).toBe('base');
+    expect(errors).toHaveBeenCalledTimes(1);
+    advance(300);
+    expect(b.s().title).toBe('lost?');
+    end(a, b);
+  });
+
+  it('a later write shows the others that one is missing, and they ask for it', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    const b = liveTab(net);
+    write(a, { x: 1 });
+    a.bus.down = 1;
+    write(a, { title: 'missed' });
+    write(a, { x: 2 });
+    advance(30);
+    expect(b.s()).toEqual({ title: 'missed', x: 2 });
+    // the first write of an origin that is heard counts from 1
+    const c = liveTab(net);
+    c.bus.down = 1;
+    write(c, { title: 'first' });
+    write(c, { x: 3 });
+    advance(100);
+    for (const t of [a, b]) expect(t.s()).toEqual({ title: 'first', x: 3 });
+    end(a, b, c);
+  });
+
+  it('a hello and an answer that raised are sent again', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    write(a, { title: 'held' });
+    a.bus.down = (m) => m.t === 'state';
+    const b = tab(net);
+    advance(300);
+    expect(b.s().title).toBe('base');
+    a.bus.down = 0;
+    advance(1000);
+    expect(b.s().title).toBe('held');
+
+    const bus = new Bus(net);
+    bus.down = 1;
+    const injector = createEnvironmentInjector(
+      [],
+      TestBed.inject(EnvironmentInjector),
+    );
+    const s = tabSync(store(base(), { injector }), {
+      id: 'doc',
+      injector,
+      bus,
+    });
+    advance(300);
+    advance(300);
+    expect(s().title).toBe('held');
+    injector.destroy();
+    end(a, b);
+  });
+
+  it('two tabs that open together: the one that was asked while joining answers once live', () => {
+    const net = new Net();
+    const a = tab(net);
+    write(a, { title: 'first' }); // nobody else is there yet
+    const b = tab(net);
+    advance(300);
+    advance(300);
+    expect(b.s().title).toBe('first');
+    end(a, b);
+  });
+
+  it('keeps more own writes from before the answer than the replica remembers', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    write(a, { x: -1 });
+    a.bus.hold();
+    const b = tab(net, { helloTimeoutMs: 10_000 });
+    b.bus.down = () => true;
+    write(b, { title: 'mine' });
+    for (let i = 0; i < 70; i++) write(b, { x: i });
+    b.bus.down = 0;
+    a.bus.release();
+    advance(30);
+    advance(1000);
+    expect(b.s()).toEqual({ title: 'mine', x: 69 });
+    expect(a.s()).toEqual(b.s());
+    end(a, b);
+  });
+
+  const hellos = (net: Net, t: ReturnType<typeof tab>) =>
+    net.sentBy(t.bus).filter((m) => m.t === 'hello');
+
+  it.each(['live', 'joining'])(
+    'a %s tab that hears another one being told more than it holds asks too',
+    (phase) => {
+      const state = foreignState('more');
+      const net = new Net();
+      const b = phase === 'live' ? liveTab(net) : tab(net);
+      new Bus(net).post('doc', { ...state, to: 'another' });
+      if (phase === 'joining') {
+        expect(hellos(net, b)).toHaveLength(1);
+        advance(300);
+      }
+      expect(hellos(net, b)).toHaveLength(2);
+      // told the same again while it waits, it does not ask twice
+      new Bus(net).post('doc', { ...state, to: 'another' });
+      expect(hellos(net, b)).toHaveLength(2);
+      end(b);
+    },
+  );
+
+  it('a hole that shows while an answer is awaited is asked about after it', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    const b = liveTab(net);
+    const c = liveTab(net);
+    const before = hellos(net, b).length;
+    for (const t of [a, c]) {
+      t.bus.hold();
+      t.bus.down = 1;
+      write(t, { title: 'missed' });
+      write(t, { x: t === a ? 1 : 2 });
+    }
+    expect(hellos(net, b)).toHaveLength(before + 1);
+    new Bus(net).post('doc', {
+      t: 'uptodate',
+      proto: helloProto(net),
+      to: b.origin(),
+    });
+    expect(hellos(net, b)).toHaveLength(before + 2);
+    end(a, b, c);
+  });
+
+  it('once a hole is filled the tab says it holds all of it again', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    const b = liveTab(net);
+    a.bus.down = 1;
+    write(a, { title: 'missed' });
+    write(a, { x: 1 });
+    expect(hellos(net, b).at(-1)?.['wm']).toEqual({ [a.origin()]: 0 });
+    advance(30);
+    new Bus(net).post('doc', {
+      t: 'hello',
+      proto: helloProto(net),
+      from: 'probe',
+      wm: {},
+    });
+    a.injector.destroy();
+    advance(30);
+    const [answer] = net.answersTo('probe');
+    expect(answer['state']).toMatchObject({ wm: { [a.origin()]: 2 } });
+    end(b);
+  });
+
+  it('a new tab takes values nobody wrote from its first answer, also when it wrote itself', () => {
+    const net = new Net();
+    const a = tab(net, {}, { title: 'base', x: 9 });
+    advance(300);
+    write(a, { title: 'first' });
+    advance(1);
+    const b = tab(net);
+    b.bus.down = 1;
+    write(b, { title: 'mine' });
+    advance(300);
+    advance(300);
+    expect(b.s()).toEqual({ title: 'mine', x: 9 });
+    expect(a.s()).toEqual(b.s());
+    end(a, b);
+  });
+
+  it('a tab that could not take a write in asks for it again', () => {
+    const net = new Net();
+    let isBroken = false;
+    const policies = [
+      {
+        path: 'title',
+        merge: (_a: unknown, mine: unknown) => {
+          if (isBroken) throw new Error('merge');
+          return mine;
+        },
+      },
+    ];
+    const a = liveTab(net, { policies });
+    const b = liveTab(net, { policies });
+    a.bus.hold();
+    b.bus.hold();
+    write(b, { title: 'B' });
+    advance(1);
+    write(a, { title: 'A' });
+    isBroken = true;
+    b.bus.release();
+    expect(b.s().title).toBe('B');
+    isBroken = false;
+    a.bus.release();
+    advance(300);
+    advance(300);
+    for (const t of [a, b]) expect(t.s().title).toBe('A');
+    end(a, b);
+  });
+
+  it('a tab closed while the bus is back sends what it still holds', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    const b = liveTab(net);
+    a.bus.down = 1;
+    write(a, { title: 'last' });
+    a.injector.destroy();
+    expect(b.s().title).toBe('last');
+    end(b);
+  });
+
+  it('a post that never works is tried with a growing pause, and said once per failure', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    let tries = 0;
+    a.bus.down = (m) => m.t === 'env' && ++tries > 0;
+    write(a, { title: 'never' });
+    for (let i = 0; i < 600; i++) advance(100);
+    expect(tries).toBeLessThan(12);
+    expect(errors).toHaveBeenCalledTimes(1);
+    end(a);
+    const after = tries;
+    advance(60_000);
+    expect(tries).toBe(after);
+  });
+
+  it('sends the messages a tab of the version before knows, with the same fields', () => {
+    const net = new Net();
+    const a = liveTab(net);
+    write(a, { x: 1 });
+    a.bus.down = 1;
+    write(a, { x: 2 });
+    write(a, { x: 3 });
+    const b = liveTab(net);
+    write(b, { title: 'b' });
+    const fields: Record<string, string> = {
+      hello: 'from,proto,t,wm',
+      state: 'proto,state,t,to',
+      uptodate: 'proto,t,to',
+      env: 'env,t',
+    };
+    for (const { value } of net.log)
+      expect(Object.keys(value).sort().join()).toBe(fields[value.t]);
+    end(a, b);
   });
 });
 

@@ -24,6 +24,7 @@ import {
   type toStoreOptions,
   type WritableSignalStore,
   type OpEnvelope,
+  type TransactionHold,
 } from '@mmstack/primitives/core';
 import {
   deliverGuarded,
@@ -130,6 +131,15 @@ export type AgentSeatOptions = {
    */
   readonly emit?: DiffOpsOptions;
   /**
+   * With `transactionHold()`, what a transaction writes on the seat's store is kept back until the
+   * transaction ends, and nobody else sees a write that is aborted (forwarded to `opSync`). Absent: it is
+   * sent as it is made, with a warning in dev mode; `false`: the same with no warning. Every sync of a
+   * store wants the same. `acked()` and `whenAcked()` wait for what is kept back; `isHolding(seat.doc)`
+   * tells it from what is on its way. What a transaction wrote before the seat had started is not kept
+   * back: it goes out as a plain edit, and an abort sends the undo.
+   */
+  readonly hold?: TransactionHold | false;
+  /**
    * Emit-side validation, symmetric with the relay's — an optimization, not the
    * enforcement (the relay validates every envelope regardless). A violating write is
    * never sent and ejects the seat exactly as the relay would have; the refused value
@@ -180,8 +190,9 @@ export type AgentSeat<T extends object> = {
   /**
    * The current document, stamped with the relay seq it is provably the pure fold of, or null
    * when that cannot be guaranteed: before the first welcome, while one of the seat's own writes
-   * is still unacknowledged, from a refused write until the snapshot that replaces it lands, and
-   * while the document shows a change that is not sent (`isSettled(seat.doc)` reads `false`).
+   * is still unacknowledged or kept back by `hold`, from a refused write until the snapshot that
+   * replaces it lands, and while the document shows a change that is not sent (`isSettled(seat.doc)`
+   * reads `false`).
    * It stays null for good once the seat ended with writes outstanding, after an emit-side policy
    * reject, and after `close()`.
    */
@@ -203,7 +214,8 @@ export type AgentSeat<T extends object> = {
   readonly compaction: Signal<CompactionState | undefined>;
   /**
    * The seat pressed (`true`) or released Compact: it declares itself ready for a consensus cut
-   * whenever it is connected and nothing it wrote is outstanding, re-declaring on every change. A
+   * whenever it is connected and nothing it sent is outstanding, re-declaring on every change. What a
+   * transaction keeps back does not count: it is stamped at the end, in the generation of then. A
    * reconnect or a new generation releases it.
    */
   declareReady(pressed: boolean): void;
@@ -236,7 +248,8 @@ export type AgentSeat<T extends object> = {
    * (a moment after it is created),
    * while a write waits for the room, while a conflict is held (until it is discarded or written
    * again), while the document shows a change that is not sent, as a call that threw could not take
-   * it back (`isSettled(seat.doc)` reads `false` then), and for good once a write can no longer land:
+   * it back (`isSettled(seat.doc)` reads `false` then), while a transaction keeps a write back (see
+   * `hold`; after an abort it reads as if the write had not been made), and for good once a write can no longer land:
    * a write after an eject, or a write the emit-side policy rejected. After an eject it is `true` exactly when nothing was
    * outstanding at the ejection and nothing was written since. A close freezes it: it keeps the
    * answer it had at the close, and a write after the close does not change it. After a storage
@@ -252,6 +265,10 @@ export type AgentSeat<T extends object> = {
    * terminal reason wins. A write the relay refused rejects the calls pending when it is answered
    * with `refused: <reason>`. The barrier to await before handing a result to something that must
    * contain every edit.
+   *
+   * What a transaction keeps back (see `hold`) is waited for too: until the transaction has ended and
+   * what it sent is acknowledged; an abort leaves nothing to wait for. So code inside a transaction
+   * must not await this before the transaction ends: it would wait for itself.
    */
   whenAcked(): Promise<void>;
   /**
@@ -299,7 +316,8 @@ export type AgentSeat<T extends object> = {
    * of them can no longer land. The seat stays in the room until then. The promise settles as that
    * `whenAcked()` does, after the close: resolved when everything was acknowledged, rejected with
    * its reason otherwise; when the close itself throws (see `close()`), it rejects with that error,
-   * and the seat is closed all the same. Nothing times out: against a relay that never answers, call
+   * and the seat is closed all the same. Nothing times out: against a relay that never answers, or while a
+   * transaction keeps a write back (see `hold`), call
    * `close()` when you have waited long enough, and the promise rejects with `'closed'`.
    * When a write made before the call cannot be taken up because `emit.added` or a merge function
    * throws, the call itself throws and nothing is closed: call it again.
@@ -515,6 +533,7 @@ export function agentSeat<T extends object>(
       policyVersion,
       driver: microtaskDriver(),
       emit: opt.emit,
+      hold: opt.hold,
       emissionFloor: (path) => floorAt(journal.state(), path),
       onReject: (_env, reason) => {
         console.warn(
@@ -537,6 +556,7 @@ export function agentSeat<T extends object>(
       ctx: opt.ctx,
       policyVersion,
       schemaVersion: opt.schemaVersion,
+      holds: !!opt.hold,
       reconnect: opt.reconnect,
       handshake: opt.handshake,
       // the recorded raw ops re-stamped against the current registers, as one new envelope
@@ -591,6 +611,10 @@ export function agentSeat<T extends object>(
     if (!closed) sync?.flush();
   };
 
+  // kept back by a transaction, or on its way out since that ended; a close froze the answer
+  const isKept = (): boolean =>
+    !!opt.hold && !closed && !!sync && (sync.holding() || sync.behind());
+
   // read from the session at each call: after an ending nothing notifies a change
   const acked = (): boolean => {
     if (!session && frozenAcked !== undefined) return frozenAcked;
@@ -600,7 +624,8 @@ export function agentSeat<T extends object>(
       !lostWrites &&
       rejectedFor === undefined &&
       session.acked() &&
-      (!!ended || !!sync?.settled())
+      (!!ended || !!sync?.settled()) &&
+      !isKept()
     );
   };
 
@@ -639,7 +664,7 @@ export function agentSeat<T extends object>(
       markRaise(() => {
         flush();
         // asked by the engine itself, that flush does nothing
-        if (sync?.behind()) untaken();
+        if (sync?.behind() || isKept()) untaken();
       }, untaken),
       () => {
         if (bootFailure !== undefined) frozenAcked = acked();
@@ -689,7 +714,9 @@ export function agentSeat<T extends object>(
         diverged() ||
         pending ||
         session.snapshotOwed() ||
-        !sync?.settled()
+        !sync?.settled() ||
+        // what a transaction keeps back is shown, and no write of the room
+        sync.holding()
       )
         return null;
       return { seq: session.lastSeq(), doc: read() };

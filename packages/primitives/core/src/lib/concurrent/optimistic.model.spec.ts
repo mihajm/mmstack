@@ -146,7 +146,8 @@ function genTrace(seed: number, o: GenOpts): Ev[] {
 
 /**
  * The reference semantics. Truth is a register per node with conditional, generation-owned undo:
- * an aborting body restores its pre-value only where its own last write is still the truth.
+ * an aborting body restores its pre-value only where its own last write is still the truth, and where
+ * a later body wrote over it, that body's pre-value becomes what the aborting one had found.
  * Guesses are a list ordered by (body open order, body generation).
  */
 class Oracle {
@@ -221,10 +222,13 @@ class Oracle {
   }
   settle(b: number, k: SettleKind) {
     if (!keepsWrites(k))
-      for (const e of [...this.logs.get(b)!].reverse())
+      for (const e of [...this.logs.get(b)!].reverse()) {
         // a restore re-instates the pre-value WITH its writer's generation, and buries nothing
         if (this.truthCells.get(e.n)!.id === e.last)
           this.truthCells.set(e.n, e.pre);
+        for (const later of [...this.logs.values()].flat())
+          if (later.pre.id === e.last) later.pre = e.pre;
+      }
     const mine = this.guesses.filter((g) => g.b === b);
     this.settledGuesses.set(
       b,
@@ -453,6 +457,8 @@ class LiveMachine {
         const n = e.n;
         const g = this.o.recordDisplayed ? undefined : this.sync(n);
         const current = g ? g.truth : this.cells.get(n)!;
+        for (const later of [...this.logs.values()].flat())
+          if (later.pre === e.last) later.pre = e.pre;
         if (!this.same(current, e.last)) continue; // a later writer took over: yield
         if (g) g.truth = e.pre;
         else this.cells.set(n, e.pre);
@@ -1534,8 +1540,11 @@ class OverlayMachine {
   }
   settle(b: number, k: SettleKind) {
     if (!keepsWrites(k))
-      for (const e of [...this.logs.get(b)!].reverse())
+      for (const e of [...this.logs.get(b)!].reverse()) {
         if (this.ids.get(e.p) === e.last) this.setBase(e.p, e.pre.v, e.pre.id);
+        for (const later of [...this.logs.values()].flat())
+          if (later.pre.id === e.last) later.pre = e.pre;
+      }
     if (k === 'complete' && this.o.onComplete === 'commit') {
       const staged = this.fork(b);
       for (const p of PATHS)

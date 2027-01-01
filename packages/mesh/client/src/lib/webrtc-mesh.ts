@@ -12,6 +12,7 @@ import {
   type OpEnvelope,
   type OpSyncCheckpoint,
   type OpSyncOptions,
+  type TransactionHold,
 } from '@mmstack/primitives/core';
 import {
   defaultPeerChannels,
@@ -62,6 +63,13 @@ export type WebRtcMeshOptions = {
   readonly injector?: Injector;
   /** How local writes are diffed into ops (forwarded to `opSync`; see `DiffOpsOptions`). Absent: as before. */
   readonly emit?: DiffOpsOptions;
+  /**
+   * With `transactionHold()`, what a transaction writes on the store is kept back until the
+   * transaction ends, and nobody else sees a write that is aborted (forwarded to `opSync`). Absent: it is
+   * sent as it is made, with a warning in dev mode; `false`: the same with no warning. Every sync of a
+   * store wants the same.
+   */
+  readonly hold?: TransactionHold | false;
 };
 
 export type WebRtcMeshRef = {
@@ -243,6 +251,7 @@ export function webRtcMesh<T extends object>(
     policyVersion: opt.policyVersion,
     injector,
     emit: opt.emit,
+    hold: opt.hold,
   });
   const { sync } = replica;
 

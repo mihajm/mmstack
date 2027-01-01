@@ -114,6 +114,7 @@ What the library adds to a store node is a function you import, so that a store 
 | `mutate(store, fn)`      | Changes a mutable node in place; `fn` returns the value                            | `store.mutate(fn)`        |
 | `inline(store, fn)`      | The same, for an `fn` that returns nothing                                         | `store.inline(fn)`        |
 | `isSettled(store)`       | Whether a synced store shows nothing that is still to be taken back (see `opSync`) |                           |
+| `isHolding(store)`       | Whether an edit on a store synced with a `hold` waits for a transaction to end     |                           |
 
 The three methods in the last column still work, are deprecated, and go in a later version. `set`, `update` and `asReadonly` are Angular's own and stay. `mutate` and `inline` take a `mutable()` signal as well, and that signal keeps its two methods.
 
@@ -849,7 +850,7 @@ const t = startTransaction(() => applyBulkEdit()); // live state updates; the di
 await t.done; // committed, display revealed in one frame
 ```
 
-Rollback covers recorded writes, and only those. The store records its root on the first write inside a transaction, and `derived`, `keepPrevious` and the pausable signals record the source they forward to. A plain signal of your own records through `transactional(sig)`, or by calling `activeTransaction()?.record(sig)` before the write. Nothing is intercepted: a write made any other way stays after `abort()`, and an unrecorded writer that re-lands the same value is invisible to the rollback. A `mutable()` is snapshotted when it is recorded, so an in-place write cannot reach the rollback point.
+Rollback covers recorded writes, and only those. The store records its root on the first write inside a transaction, and `derived`, `keepPrevious` and the pausable signals record the source they forward to. A plain signal of your own records through `transactional(sig)`, or by calling `activeTransaction()?.record(sig)` before the write. Nothing is intercepted: a write made any other way stays after `abort()`, and an unrecorded writer that re-lands the same value is invisible to the rollback. Transactions that overlap may end in any order: a later one keeps its values when an earlier one aborts, and when it aborts too, the earlier one's values do not come back. A `mutable()` is snapshotted when it is recorded, so an in-place write cannot reach the rollback point.
 
 Every exit settles: a throwing body rolls back, and if the calling context is **destroyed
 mid-flight** the hold is released (writes kept) and `done` resolves — a transaction can never
@@ -1359,6 +1360,49 @@ function save(edit: (doc: Doc) => Doc) {
 The next `save` tries again. When edits should not wait for one, call `writeWaiting()` on a timer as well.
 
 Code that was only given the store asks it instead: `isSettled(store)` gives the same answer for a store, a readonly view of it or any node in it, and is `true` for a store that is not synced. Both reads are reactive, so a template can disable a button with them.
+
+**With `hold: transactionHold()` a transaction on a synced store is sent when it ends well, and an abort sends nothing.** It is an option of `opSync`, `tabSync` and the syncs of `@mmstack/mesh` and `@mmstack/worker`, and it adds about 15 KB (gzipped) to the bundle. You do not need it when no transaction writes a synced store, or when peers may see a write that is then undone: without it a transaction's write is sent as it is made, and an abort sends the undo. Dev mode warns the first time that happens on a store; `hold: false` keeps it so without the warning.
+
+```typescript
+const sync = opSync(todos, {
+  writer: userId,
+  hold: transactionHold({ onLost: (lost) => tell(lost) }),
+});
+```
+
+Until the transaction ends, what it wrote is shown here and kept back from every other replica. With `txn.clear()` it becomes one envelope, which goes out like any other edit; with `txn.restore()` it is taken back, and no peer ever saw it. What peers write meanwhile comes in under it: a peer's edit of a value the transaction has written is not shown until the transaction ends, and is not overwritten unseen. The merge policy decides between the two.
+
+```typescript
+const txn = createTransaction();
+txn.enter(() => todos.items[0].title.set('Draft'));
+sync.holding(); // true: shown here, sent to nobody
+txn.clear(); // goes out as one envelope
+```
+
+- **Every sync of a store wants the same `hold`**, `tabSync` beside `meshSync` for example. One without it sends what a transaction writes as it is written, so the write leaves by that road, and an abort cannot keep it from the peers. That sync may also raise on an envelope it receives while a transaction is open, for the document then shows something else than what it set. Dev mode warns when they differ. One `transactionHold()` may be given to all of them, and `onLost` is then called once for a write.
+- **What waits with it.** An edit made outside the transaction is sent at once, unless it lies in something that only the transaction has put there, such as a field of a row it added. Such an edit waits for the end, and falls with an abort. The same goes for every edit in a list or record while a transaction holds a changed key in it.
+- **What tells you.** `sync.holding()` is `true` while something is kept back, and `sync.behind()` while something is still to be sent. Together they answer "is everything saved?". `isHolding(store)` gives the first where only the store is at hand.
+- **What can be lost.** When a peer has removed the place an edit was made in, or an edit falls with an aborted transaction, the `onLost` you gave to `transactionHold` is called with the places, the values if they are known, and the reason. A place that was written many times is told once, with its last value. With no hook, dev mode warns.
+- **What you may see in a list.** A row you delete outside the transaction comes back when a peer has edited what the transaction holds in it: that edit was hidden, and a delete does not take away what you were not shown. When the transaction and a peer both put in a row with the same key, both rows show until the end, and `track row.id` in a template warns of a duplicate key.
+- **Lists with no key.** With `keyedArray` a held edit follows its row by the key. Without a key the row is found by its content, so an edit can lose its row when a peer changes that same row and moves it.
+- **Closing the page.** What is kept back is in memory only: closing the page loses it, and also a finished transaction that still waits for another open one.
+- **When the last `opSync` of a store is destroyed** while a transaction is open, the edits stay on screen, an abort still takes them back, and nothing more is sent. A new `opSync` on the store takes over what is held.
+- **Calls that are not kept back.** `emitOps` and `seed` go out at once, also inside a transaction, and an abort takes nothing of them back. The commit of a `syncedFork` inside a transaction is sent when that transaction ends well.
+- **Stores that cannot be held.** On a `derived` or `pausable` source, a mutable store or an `extendStore` the option does nothing, and dev mode says so.
+
+An app that may lose nothing, also when the page is closed, keeps a queue of its own, and writes to the store only what it can write again:
+
+```typescript
+const queue = signal<readonly { id: string; run: () => void }[]>([]);
+const save = (id: string, run: () => void) => {
+  queue.update((all) => [...all, { id, run }]); // store it where a reload finds it
+  run();
+};
+effect(() => {
+  if (sync.holding() || sync.behind()) return;
+  queue.set([]); // all of it has been sent
+});
+```
 
 `seed()` starts a new lineage from the store as it stands, for the client that creates a room. It takes pending local writes up first (they emit as ordinary writes), then drops every register, the recent own envelopes `hydrate` would replay, and this replica's own emission floors, and emits one envelope marked `seed: true`: a single root `set` of the current root, citing nothing, at epoch 0, also inside `override` or a `commitScope`. The next write cites the seed. When it throws before the seed is registered, nothing was dropped and no seed is sent. It is not a way to replace the root of a live document; write the root through the store for that.
 

@@ -1,6 +1,6 @@
 import { untracked, type WritableSignal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTransaction } from '../concurrent/transaction';
 import {
   forkStore,
@@ -18,6 +18,7 @@ import {
   type OpSync,
   type SyncedFork,
 } from './op-sync';
+import { transactionHold } from './transaction-hold';
 import { extendStore, store } from './store';
 import type { WritableSignalStore } from './types';
 
@@ -76,8 +77,7 @@ vi.setConfig({ testTimeout: 120_000 });
 //   - another hand's write on the replica itself while a transaction is open: what the fork shows is
 //     checked, not when that write is sent
 //   - two transactions on one fork, where the second commits what the first wrote and both abort, the
-//     first one first: the edit of the first shows again. What a transaction found before it wrote
-//     may be another's write, and it puts that back
+//     first one first: in `concurrent/transaction-order.spec.ts`, by example
 //   - a peer's write after a commit in a transaction that ends well, beside the same acts without the
 //     transaction: the peer has not seen the commit in the one and has in the other
 
@@ -295,8 +295,12 @@ type Replica = {
   readonly sync: OpSync;
   readonly out: OpEnvelope[];
 };
+// whether the scenarios run on a sync that keeps the writes of a transaction back
+let isHeld = false;
+
 const replica = (origin: string, doc: Base): Replica => {
   const sync = opSync(doc, {
+    hold: isHeld && transactionHold(),
     writer: `${origin}-writer`,
     origin,
     clock: createHlcClock(() => 1),
@@ -904,6 +908,14 @@ const abortMovesBase: Probe = (setup, acts, door) => {
     }
     if (!last) continue;
     const { path, to } = last;
+    // held, and written into what only a commit of the transaction had put there: it goes with that. A list
+    // written over a list, or a record over a record, is a change of it
+    const isIn = (d: Diff): boolean => {
+      const way = path.slice(0, d.path.length).join('.') === d.path.join('.');
+      const isChange = (isArr(d.to) && isArr(to)) || (isRec(d.to) && isRec(to));
+      return way && (at(then, d.path) === ABSENT || isChange);
+    };
+    if (isHeld && made.some(isIn)) continue;
     const here = made.filter((d) => meets(d.path, path));
     // a commit's own value cannot be told from the same value written by another hand: where one
     // still shows, and no later one at, over or under its path has gone, nothing is asked
@@ -969,8 +981,25 @@ const transactionChanges: Probe = (setup, history, door) => {
     };
   });
   const flat = acts.flatMap((act) => (act.t === 'txn' ? act.acts : [act]));
-  const one = play(world(setup), acts, door).real;
-  const other = play(world(setup), flat, door).real;
+  const inside = world(setup);
+  const committed: Rec[] = [];
+  inside.inside = (act, _before, after) => {
+    if (act.t === 'commit') committed.push(after);
+  };
+  const one = play(inside, acts, door).real;
+  const outside = world(setup);
+  const alone: Rec[] = [];
+  for (const act of flat) {
+    perform(outside, act, door);
+    if (act.t === 'commit') alone.push(outside.real.base());
+  }
+  const other = outside.real;
+  // held: that a commit loses to a bump it had not seen shows once it is sent: until then the fork is
+  // written on another document
+  const isBumped = isHeld && flat.some((act) => act.t === 'base' && act.wins);
+  const known = alone.slice(alone.length - committed.length);
+  if (isBumped && committed.some((doc, i) => !same(doc, known[i])))
+    return undefined;
   return (
     differs('the base is', one.base(), other.base()) ??
     differs('the fork shows', one.shown(), other.shown())
@@ -1007,8 +1036,8 @@ const copies: Probe = (setup, acts, door) => {
 // ── the scenarios ───────────────────────────────────────────────────────────
 
 const RED: ReadonlySet<string> = new Set<string>([
-  // rule 10: the replica takes up no own write of an open transaction. That hold is not built yet:
-  // today a commit is stamped and sent at once, and the undo goes out after it
+  // rule 10: the replica takes up no own write of an open transaction. That is what a hold is for:
+  // without one a commit is stamped and sent at once, and the undo goes out after it
   'W13: a transaction that aborts has sent nothing',
   'while a transaction is open its commit has not left the replica; it leaves when the transaction ends',
   'an abort around a commit: nothing was sent, and the own number is as before',
@@ -1024,7 +1053,10 @@ const scenario = (
 ): void => {
   for (const setup of setups) {
     named.add(name);
-    (RED.has(name) ? it.fails : it)(`${setup}: ${name}`, () => body(setup));
+    if (isHeld && setup === PLAIN) continue; // nothing is synced there
+    (RED.has(name) && !isHeld ? it.fails : it)(`${setup}: ${name}`, () =>
+      body(setup),
+    );
   }
 };
 
@@ -1063,7 +1095,7 @@ const raises = (run: () => void): boolean => {
   }
 };
 
-describe('the fork, an edit kept until its commit is taken: the real forkStore and syncedFork', () => {
+const rules = (): void => {
   describe('over random histories', () => {
     const over = (
       name: string,
@@ -2103,7 +2135,18 @@ describe('the fork, an edit kept until its commit is taken: the real forkStore a
         };
         const plain = sent(COMMIT);
         expect(plain.length).toBe(1);
-        expect(sent(ENDS_WELL(COMMIT))).toEqual(plain);
+        if (!isHeld) return expect(sent(ENDS_WELL(COMMIT))).toEqual(plain);
+        // held, what the replica itself has sent counts as seen once the transaction ends: it is
+        // cited, and replaced either way
+        const withoutOwn = (envs: readonly OpEnvelope[]) =>
+          envs.map((env) => ({
+            ...env,
+            ops: env.ops.map((op) => ({
+              ...op,
+              cites: op.cites?.filter((c) => c.origin !== env.origin),
+            })),
+          }));
+        expect(withoutOwn(sent(ENDS_WELL(COMMIT)))).toEqual(withoutOwn(plain));
       },
     );
 
@@ -2269,4 +2312,18 @@ describe('the fork, an edit kept until its commit is taken: the real forkStore a
   it('every name listed as red is a scenario of this file', () => {
     expect([...RED].filter((name) => !named.has(name))).toEqual([]);
   });
-});
+};
+
+describe.each([
+  { sync: 'a sync with no hold', held: false },
+  { sync: 'a sync with a hold', held: true },
+])(
+  'the fork, an edit kept until its commit is taken: the real forkStore and syncedFork, on $sync',
+  ({ held }) => {
+    isHeld = held;
+    beforeAll(() => {
+      isHeld = held;
+    });
+    rules();
+  },
+);

@@ -14,6 +14,7 @@ import {
   declareRecordOptions,
   isRecordedElsewhere,
   recordWrite,
+  writeHoldOf,
 } from '../concurrent/active-transaction';
 import {
   declareWalked,
@@ -309,12 +310,23 @@ export function toStore<T extends AnyRecord>(
   const writeMethod = (prop: PropertyKey, fn: (...args: any[]) => any) => {
     let w = writes.get(prop);
     if (w) return w;
-    const inner = recordsRoot
+    const recorded = recordsRoot
       ? (...args: any[]) => {
           recordWrite(backing as WritableSignal<unknown>);
           return fn(...args);
         }
       : fn;
+    // looked up at each write: a sync may come after the store
+    const inner = (...args: any[]) => {
+      const hold = writeHoldOf(node.root);
+      return hold
+        ? hold.write(
+            node.path,
+            () => fn(...args),
+            () => recorded(...args),
+          )
+        : recorded(...args);
+    };
     const at = node.hook;
     w = at
       ? (...args: any[]) => {
@@ -455,7 +467,7 @@ export function toStore<T extends AnyRecord>(
         };
 
       if (
-        (recordsRoot || node.hook) &&
+        isWritableSource &&
         (prop === 'set' ||
           prop === 'update' ||
           prop === 'mutate' ||

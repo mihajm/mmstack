@@ -127,6 +127,13 @@ meshSync(doc, {
 });
 ```
 
+A write made inside a transaction (`createTransaction`, `startTransaction`) is sent as it is made, and
+an abort sends the undo. To send it when the transaction ends well, and nothing after an abort, pass
+`hold: transactionHold()` (from `@mmstack/primitives`) to `meshSync`, `agentSeat` or `webRtcMesh`.
+`acked` reads `false` and `whenAcked()` waits while something is kept back; see
+[Knowing a write landed](#knowing-a-write-landed). What a transaction wrote before `meshSync` or the
+seat had started is not kept back: it goes out as a plain edit, and an abort sends the undo.
+
 ## Interop with other CRDTs
 
 A merge policy is a plain function, so one path can hold another CRDT and merge through that
@@ -638,6 +645,13 @@ document cannot be read), the change stays on screen until a later call takes it
 `acked()` reads `false` and `whenAcked()` waits. A handle has no signal of its own for this: ask the
 store, `isSettled(store)` from `@mmstack/primitives`, or `isSettled(seat.doc)` for a seat. A session
 that ends meanwhile counts it as outstanding.
+
+With `hold: transactionHold()` both wait for what a transaction keeps back, too. `acked()` reads
+`false` from the write on, until the transaction has ended well and the room has what it sent, or
+until it aborts. `whenAcked()` and `closeWhenAcked()` wait for the same, for as long as the
+transaction stays open, so code inside it must not await them before its end. A session that ends
+meanwhile counts the write as outstanding. To tell "still a draft" from "on its way", ask the store:
+`isHolding(store)` from `@mmstack/primitives`.
 
 The same holds for writes made at the edges of a session. A write made after an eject is never
 sent, so it turns `acked()` to `false` and `whenAcked()` rejects with the terminal reason. A write

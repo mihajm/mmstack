@@ -21,6 +21,76 @@ export function swapRecorder(next: Recorder | null): Recorder | null {
   return prev;
 }
 
+/** @internal What a synced document does with the writes made on it. */
+export interface WriteHold {
+  /** Whether it keeps writes back. One that does not only looks at them. */
+  readonly isKeeping: boolean;
+  /**
+   * Runs a write of the node at `path` with `run`, or with `recorded`, the same with an undo entry,
+   * when nothing has to be kept back.
+   */
+  write<R>(path: readonly PropertyKey[], run: () => R, recorded: () => R): R;
+  /**
+   * A transaction is about to write the signal. The answer runs as its slice ends. `true`: the write
+   * is kept back already; `undefined`: record the signal as any other.
+   */
+  expect(recorder: object): (() => void) | true | undefined;
+}
+
+const writeHolds = new WeakMap<object, WriteHold>();
+
+/** @internal Sets, or with `undefined` ends, what holds the writes of a document back. */
+export function declareWriteHold(
+  root: object,
+  hold: WriteHold | undefined,
+): void {
+  if (hold) writeHolds.set(root, hold);
+  else writeHolds.delete(root);
+}
+
+/** @internal What holds the writes of a document back; `undefined` for one that is not synced. */
+export function writeHoldOf(root: object): WriteHold | undefined {
+  return writeHolds.get(root);
+}
+
+type Closing = { readonly closed: boolean };
+type CloseHook = (isAborted: boolean) => void;
+type HeldMark = (sig: WritableSignal<unknown>, pre: unknown) => void;
+const closeHooks = new WeakMap<Closing, CloseHook[]>();
+const heldMarks = new WeakMap<object, HeldMark>();
+
+/** @internal Run `fn` once when `txn` closes (after its undo pass, on commit and abort alike). */
+export function onTransactionClose(txn: Closing, fn: CloseHook): void {
+  if (txn.closed) return fn(false);
+  let list = closeHooks.get(txn);
+  if (!list) closeHooks.set(txn, (list = []));
+  list.push(fn);
+}
+
+/** @internal What is to run now that `txn` has closed. */
+export function takeCloseHooks(txn: Closing): readonly CloseHook[] | undefined {
+  const hooks = closeHooks.get(txn);
+  closeHooks.delete(txn);
+  return hooks;
+}
+
+/** @internal How a transaction logs a write that a document keeps back. */
+export function declareHeldMark(txn: object, mark: HeldMark): void {
+  heldMarks.set(txn, mark);
+}
+
+/**
+ * @internal `txn` writes `sig`, which showed `pre`, and the document of `sig` keeps that back: it is
+ * in the log without an undo. What an entry recorded before is fixed as it is now.
+ */
+export function markHeld(
+  txn: object,
+  sig: WritableSignal<unknown>,
+  pre: unknown,
+): void {
+  heldMarks.get(txn)?.(sig, pre);
+}
+
 let announce: ((sig: WritableSignal<unknown>) => void) | null = null;
 
 /**

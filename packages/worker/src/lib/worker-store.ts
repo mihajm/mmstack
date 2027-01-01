@@ -12,9 +12,13 @@ import {
 } from '@angular/core';
 import { createWatch } from '@angular/core/primitives/signals';
 import {
+  activeTransaction,
+  applyOps,
   compareHlc,
+  diffOps,
   frontierEquals,
   injectTransitionScope,
+  onTransactionClose,
   opSync,
   toStore,
   type Hlc,
@@ -22,7 +26,10 @@ import {
   type OpEnvelope,
   type OpLogDriver,
   type SignalStore,
+  type StoreOp,
+  type Transaction,
   type WritableSignalStore,
+  type TransactionHold,
 } from '@mmstack/primitives/core';
 import {
   deserializeError,
@@ -77,6 +84,14 @@ export type WorkerStoreOptions<T> = {
    * leaf-wise so concurrent first writers merge instead of one winning.
    */
   readonly emit?: DiffOpsOptions;
+  /**
+   * With `transactionHold()`, what a transaction writes on this replica is kept back until the
+   * transaction ends, and nobody else sees a write that is aborted (forwarded to `opSync`). Absent: it is
+   * sent as it is made, with a warning in dev mode; `false`: the same with no warning. Every sync of a
+   * store wants the same. The promise of a `write()` made inside a transaction then waits for its end:
+   * see {@link WorkerStoreWrite.write}. `isHolding(store)` tells of what is kept back.
+   */
+  readonly hold?: TransactionHold | false;
 };
 
 const FAILED_WRITES_KEPT = 64;
@@ -104,6 +119,33 @@ function defer(): Deferred {
   return { promise, resolve, reject, isHanded: false };
 }
 
+/** A `write()` that a transaction keeps back, in whole or in part. */
+type HeldCall = {
+  readonly own: Deferred;
+  /** Whether what keeps it back has ended: what is emitted from then on may carry it. */
+  readonly isOver: () => boolean;
+  /** The versions that carry it and have no answer yet. */
+  readonly open: Set<number>;
+  /** Everything that carries it was emitted. */
+  isSent: boolean;
+  stop: () => void;
+};
+
+/** Runs `then` once `isTrue()` is, now or in the microtask after a signal it read changed. */
+const once = (isTrue: () => boolean, then: () => void): (() => void) => {
+  const watch = createWatch(
+    () => {
+      if (!isTrue()) return;
+      watch.destroy();
+      untracked(then);
+    },
+    (w) => queueMicrotask(() => w.run()),
+    true,
+  );
+  watch.run();
+  return () => watch.destroy();
+};
+
 const destroyedError = () => new WorkerAbortError('worker store destroyed');
 
 /** A write made on `store` directly that did not end as held by the owner. */
@@ -123,7 +165,9 @@ export type WorkerStoreFailedWrite = {
 export type WorkerStoreWrite<T> = {
   /**
    * The writes made on `store` directly that failed, in the order they failed; the newest 64 are
-   * kept. A write made through `write()` is never listed here: its promise rejects.
+   * kept. A write made through `write()` is never listed here: its promise rejects. One that a
+   * transaction keeps back (see `hold`) has not failed, and is listed once what the transaction sent
+   * has.
    */
   readonly failedWrites: Signal<readonly WorkerStoreFailedWrite[]>;
   /**
@@ -135,7 +179,9 @@ export type WorkerStoreWrite<T> = {
    *
    * There is no limit on how many are held. An app that can stay down for long can disable editing
    * once this passes a number of its choice, or while it is not 0, or keep a queue of its own. After
-   * `destroy()` it keeps the number of writes that were dropped unsent.
+   * `destroy()` it keeps the number of writes that were dropped unsent. What a transaction keeps back
+   * (see `hold`) is not counted before the transaction has ended well, as it may never be sent:
+   * `isHolding(store)` tells of it.
    */
   readonly heldWrites: Signal<number>;
   /**
@@ -160,6 +206,13 @@ export type WorkerStoreWrite<T> = {
    * When `recipe` raises, the call raises the same, the edits of `recipe` are taken back and nothing
    * is sent; edits made on `store` before the call stay. A `write()` called inside `recipe` takes
    * back its own edits only, so when `recipe` catches the raise, the rest is still sent.
+   *
+   * With `hold`, a write made inside a transaction is sent when the transaction ends well, in one
+   * envelope with the rest of it, and the promise settles as that envelope does: do not await it
+   * inside the transaction before its end, it would never settle. After an abort it resolves, as
+   * nothing of it is owed any more. While it is kept back a worker that goes down does not reject it:
+   * it is sent to the next one. A write made outside a transaction, in something that only an open one
+   * has put there, waits until nothing is kept back.
    */
   write(recipe: (draft: WritableSignalStore<T>) => void): Promise<void>;
 };
@@ -194,7 +247,8 @@ export type WorkerStoreRef<T, W extends boolean = true> = {
    * microtask). It is unknown (`instance: ''`) while the replica waits for a checkpoint: before the
    * first one, after a disconnect, after a write that was refused or could not be sent, and after an
    * arriving write it could not take or does not show, or a version gap. The checkpoint then
-   * replaces it, so a stamp can also go back. Compare it
+   * replaces it, so a stamp can also go back. It reads unknown as well while a transaction keeps a
+   * write back (see `hold`), which is shown here and has no stamp. Compare it
    * with the frontier a published derivation carries (`storeFrontierEquals`) to tell whether that
    * result describes the document this replica shows. Compare it only with a frontier that came over
    * this replica's own connection: one that was read elsewhere can for a moment be equal while this
@@ -252,6 +306,7 @@ function build<T extends object>(
     writer: worker.clientId,
     driver: microtaskDriver(),
     emit: opt?.emit,
+    hold: opt?.hold,
     onGap: () => rehydrate(),
   });
 
@@ -294,6 +349,8 @@ function build<T extends object>(
   let firstPostedHere: number | undefined; // first own version posted on the current connection
   let flushFailures: WorkerStoreFailedWrite[] | undefined; // set while a write() call flushes
   let running: Deferred | undefined; // the write() whose recipe runs, the innermost one
+  const heldCalls = new Set<HeldCall>();
+  let emitted: StoreOp[] | undefined; // set while a write() call flushes, with a hold
   // the last status the host told on this connection, for a published source
   let told: EnvelopeOf<'store:status'> | undefined;
   let isUnloadable = false; // the checkpoint that came could not be loaded; until one can
@@ -314,10 +371,60 @@ function build<T extends object>(
     );
   };
 
-  /** Rejects the `write()` promise that waits on `version`; false when there is none. */
+  const endHeld = (call: HeldCall, settle: () => void): void => {
+    if (!heldCalls.delete(call)) return;
+    call.stop();
+    settle();
+  };
+
+  const sendHeld = (call: HeldCall): void => {
+    call.isSent = true;
+    if (call.open.size === 0) endHeld(call, call.own.resolve);
+  };
+
+  /** Settles `own` as what carries it does, once `txn` has ended, or once nothing is kept back. */
+  const awaitHeld = (
+    own: Deferred,
+    txn: Transaction | null,
+    version?: number,
+  ): void => {
+    const call: HeldCall = {
+      own,
+      isOver: txn ? () => txn.closed : () => !untracked(sync.holding),
+      open: new Set(version === undefined ? [] : [version]),
+      isSent: false,
+      stop: () => undefined,
+    };
+    heldCalls.add(call);
+    if (!txn) {
+      call.stop = once(
+        () => !sync.holding() && !sync.behind(),
+        () => sendHeld(call),
+      );
+      return;
+    }
+    onTransactionClose(txn, (isAborted) => {
+      if (!heldCalls.has(call)) return;
+      if (isAborted) return endHeld(call, own.resolve);
+      call.stop = once(
+        () => !sync.behind(),
+        () => sendHeld(call),
+      );
+    });
+  };
+
+  /** Rejects each held `write()` that `version` carries; false when there is none. */
+  const rejectHeld = (version: number, error: unknown): boolean => {
+    const carried = [...heldCalls].filter((call) => call.open.has(version));
+    for (const call of carried) endHeld(call, () => call.own.reject(error));
+    return carried.length > 0;
+  };
+
+  /** Rejects the `write()` promises that wait on `version`; false when there is none. */
   const rejectWrite = (version: number, error: unknown): boolean => {
+    const isHeld = rejectHeld(version, error);
     const pending = writePending.get(version);
-    if (!pending) return false;
+    if (!pending) return isHeld;
     writePending.delete(version);
     pending.reject(error);
     return true;
@@ -343,8 +450,11 @@ function build<T extends object>(
   const canPost = (): boolean =>
     !awaitingCheckpoint && isOwned() && untracked(worker.connected);
 
-  const shipUnsub = sync.subscribe((env) => {
+  const shipUnsub = sync.subscribe((env, ctx) => {
     lastEmitted = env.version;
+    emitted?.push(...(ctx?.raws ?? []));
+    for (const call of heldCalls)
+      if (!call.isSent && call.isOver()) call.open.add(env.version);
     unacked.set(env.version, env);
     const isHeld = !canPost();
     const failed = isHeld ? undefined : post(env);
@@ -458,6 +568,8 @@ function build<T extends object>(
         if (msg.refused === undefined) {
           writePending.get(msg.version)?.resolve();
           writePending.delete(msg.version);
+          for (const call of [...heldCalls])
+            if (call.open.delete(msg.version) && call.isSent) sendHeld(call);
           return;
         }
         const refused: WorkerStoreFailedWrite = {
@@ -545,9 +657,11 @@ function build<T extends object>(
     told = undefined;
     for (const [version, p] of writePending) {
       unacked.delete(version);
-      p.reject(
-        new WorkerCrashedError(posted.has(version) ? UNANSWERED : UNPOSTED),
+      const crashed = new WorkerCrashedError(
+        posted.has(version) ? UNANSWERED : UNPOSTED,
       );
+      p.reject(crashed);
+      rejectHeld(version, crashed);
     }
     writePending.clear();
     // a store write that was never posted stays held for the next connection
@@ -565,7 +679,7 @@ function build<T extends object>(
       // the owner generation is gone: nothing this replica shows is comparable until the next checkpoint
       () => applied.set(UNKNOWN_FRONTIER),
       countHeld, // a `write()` that was held is not any more
-      () => list(failed),
+      () => tellFailed(failed),
     ]);
   });
 
@@ -585,7 +699,9 @@ function build<T extends object>(
     error,
     isLoading,
     connected: worker.connected,
-    applied: applied.asReadonly(),
+    applied: opt?.hold
+      ? computed(() => (sync.holding() ? UNKNOWN_FRONTIER : applied()))
+      : applied.asReadonly(),
     failedWrites: failedWrites.asReadonly(),
     heldWrites: heldWrites.asReadonly(),
     hasValue,
@@ -637,26 +753,50 @@ function build<T extends object>(
       const stamp = sync.lastStamp();
       const failures: WorkerStoreFailedWrite[] = [];
       let unsent: WorkerStoreFailedWrite | undefined;
+      const made = untracked(root);
+      const active = opt?.hold ? activeTransaction() : null;
+      const txn = active?.closed ? null : active;
+      let isHeld = false;
       flushFailures = failures;
+      emitted = opt?.hold ? [] : undefined;
       try {
         sync.flush(); // emit the routed write synchronously (driver-backed opSync)
-        // the promise is for the last write this flush emitted; one before it is a store write
-        unsent = failures.find((f) => f.version === lastEmitted);
+        isHeld =
+          !!emitted &&
+          untracked(sync.holding) &&
+          !Object.is(made, base) &&
+          (!!txn || diffOps(applyOps(base, emitted), made).length > 0);
+        // the promise is for the last write this flush emitted; one before it is a store write, and so
+        // is each one when the transaction keeps this one back
+        if (!isHeld || !txn)
+          unsent = failures.find((f) => f.version === lastEmitted);
       } catch (raised) {
         if (sync.lastStamp() === stamp) takeBack(base); // not stamped: it would leave later
         if (own.isHanded) own.reject(raised);
         throw raised;
       } finally {
         flushFailures = undefined;
+        emitted = undefined;
         runEach([
           () => {
             if (failures.length > 0) rehydrate();
           },
-          () => list(failures.filter((f) => f !== unsent)),
+          () =>
+            list(
+              failures.filter(
+                (f) => !rejectHeld(f.version, f.error) && f !== unsent,
+              ),
+            ),
         ]);
       }
-      if (lastEmitted === before) own.resolve(); // no-op recipe: nothing shipped
-      else if (unsent) own.reject(unsent.error);
+      if (unsent) own.reject(unsent.error);
+      else if (isHeld)
+        awaitHeld(
+          own,
+          txn,
+          txn || lastEmitted === before ? undefined : lastEmitted,
+        );
+      else if (lastEmitted === before) own.resolve(); // no-op recipe: nothing shipped
       else writePending.set(lastEmitted, own);
       return promise;
     },
@@ -669,6 +809,8 @@ function build<T extends object>(
       offDisconnect();
       for (const [, p] of writePending) p.reject(destroyedError());
       writePending.clear();
+      for (const call of [...heldCalls])
+        endHeld(call, () => call.own.reject(destroyedError()));
       unacked.clear();
       posted.clear();
       worker._send({

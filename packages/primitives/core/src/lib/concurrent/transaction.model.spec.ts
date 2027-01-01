@@ -14,12 +14,16 @@
  *    this entry AND the current value is still `mine` (one atomic step), then hand ownership back.
  *    Store root: `merge3(ancestor = mine, ours = current, theirs = pre)`, undoing this entry's diff
  *    on top of whatever is current.
+ *  - Writers may end in any order. An abort also takes its write out of what every later entry on
+ *    the target goes back to (`back`): the write is followed from entry to entry, at each path as
+ *    long as nobody has written over it. So the last abort lands on what was there before any.
+ *    The ledger here remembers every writer for that. The real one forgets those that committed, so on
+ *    a store it can take a committed write for the undone one where both wrote an equal value.
  *  - A guess entry is revert-always: at commit it is undone under the same rule.
  *
  * Oracle: the IDEAL value of every atomic key (a signal, or one leaf of the tree) is the last write
  * still alive (writes of aborted writers and settled guesses are dead). Property: the ledger equals
- * the ideal, except where the restored value is itself a dead write (the resurrection LIMIT, pinned
- * below). Killed alternatives run under the same generators and are shown to violate a property.
+ * the ideal. Killed alternatives run under the same generators and are shown to violate a property.
  *
  * A writer the transactions do not record can ANNOUNCE its write (a transaction journal's own write
  * does): the entry that owns the target is fixed at the value before that write and the target is
@@ -104,8 +108,13 @@ type Entry = {
   readonly target: Target;
   readonly pre: unknown;
   mine: unknown;
+  /** What an abort goes back to, and what the entry left, without the writes undone since. */
+  back: unknown;
+  left: unknown;
   open: boolean;
-  readonly prev: Entry | undefined;
+  prev: Entry | undefined;
+  /** An announced write was made over it. */
+  isAnnouncedOver: boolean;
 };
 
 export type Variant =
@@ -116,6 +125,8 @@ export type Variant =
   | 'blind-root' // store root restored by set(pre) instead of merge3
   | 'no-owner' // value compare without the ownership half
   | 'no-compare' // ownership without the value half
+  | 'no-lift' // a later writer goes back to what it found, also when that has been undone since
+  | 'lift-next' // only the entry right above is told, and only what it goes back to
   | 'unannounced' // an announced write treated as a plain one: seen by its value only
   | 'announce-keeps-owner'; // an announced write fixes the open entry but leaves it the owner
 
@@ -124,6 +135,8 @@ export class Ledger implements Engine {
   readonly owner = new Map<Target, Entry>();
   readonly logs = new Map<number, Entry[]>();
   readonly closed = new Set<number>();
+  /** Every entry that was not undone, committed ones too, oldest first. */
+  private readonly history = new Map<Target, Entry[]>();
   private readonly gens = new Map<number, number>();
   private readonly depth = new Map<number, number>();
   /** Every restore that wrote a value: (target, value). The oracle classifies them. */
@@ -165,13 +178,52 @@ export class Ledger implements Engine {
     const cur = this.owner.get(target);
     if (!cur) return;
     this.finalize(cur);
-    if (this.variant !== 'announce-keeps-owner') this.owner.delete(target);
+    if (this.variant === 'announce-keeps-owner') return;
+    cur.isAnnouncedOver = true;
+    this.owner.delete(target);
   }
 
   private finalize(e: Entry) {
     if (!e.open) return;
     e.open = false;
-    e.mine = this.cells.get(e.target);
+    e.mine = e.left = this.cells.get(e.target);
+  }
+
+  /** What `value` is without what led from `without` to `was`. */
+  private rebased(
+    target: Target,
+    was: unknown,
+    value: unknown,
+    without: unknown,
+  ): unknown {
+    if (target === ROOT) return merge3(was, value, without);
+    return Object.is(value, was) ? without : value;
+  }
+
+  /** Takes the write of an undone entry out of the later ones. */
+  private lift(e: Entry) {
+    const line = this.history.get(e.target) ?? [];
+    const at = line.indexOf(e);
+    const later = line.slice(at + 1);
+    line.splice(at, 1);
+    const v = this.variant;
+    const above = later.find((l) => l.prev === e);
+    if (above && v !== 'no-lift') above.prev = e.prev;
+    // on a signal an announced write is whole and stays; in the tree it is told by its value
+    if (v === 'no-lift' || (e.target !== ROOT && e.isAnnouncedOver)) return;
+    let was = e.left;
+    let without = e.back;
+    for (const l of later) {
+      const back = this.rebased(e.target, was, l.back, without);
+      was = l.back;
+      without = l.back = back;
+      if (v === 'lift-next') return;
+      if (l.open) return;
+      const left = this.rebased(e.target, was, l.left, without);
+      was = l.left;
+      without = l.left = left;
+      if (e.target !== ROOT && l.isAnnouncedOver) return;
+    }
   }
 
   record(tx: number, target: Target, kind: Kind) {
@@ -203,20 +255,31 @@ export class Ledger implements Engine {
       target,
       pre: this.cells.get(target),
       mine: undefined,
+      back: this.cells.get(target),
+      left: undefined,
       open: true,
       prev: cur,
+      isAnnouncedOver: false,
     };
     log.push(e);
+    let line = this.history.get(target);
+    if (!line) this.history.set(target, (line = []));
+    line.push(e);
     this.owner.set(target, e);
   }
 
-  /** One atomic compare-and-restore. */
+  /** One atomic compare-and-restore, and the later entries told. */
   private undo(e: Entry) {
+    this.restore(e);
+    this.lift(e);
+  }
+
+  private restore(e: Entry) {
     const cur = this.cells.get(e.target);
     const v = this.variant;
     const owned = this.owner.get(e.target) === e;
     if (e.target === ROOT && v !== 'blind' && v !== 'blind-root') {
-      const next = merge3(e.mine, cur, e.pre);
+      const next = merge3(e.left, cur, e.back);
       if (next !== cur) {
         this.cells.set(ROOT, next);
         this.restores.push({ target: ROOT, value: next });
@@ -233,8 +296,9 @@ export class Ledger implements Engine {
             ? owned
             : owned && Object.is(cur, e.mine);
     if (restore) {
-      this.cells.set(e.target, e.pre);
-      this.restores.push({ target: e.target, value: e.pre });
+      const value = v === 'blind' ? e.pre : e.back;
+      this.cells.set(e.target, value);
+      this.restores.push({ target: e.target, value });
     }
     if (owned) this.handBack(e);
   }
@@ -381,7 +445,7 @@ type Write = {
 
 export type Report = {
   readonly violations: string[];
-  /** Keys that diverged from the ideal by showing a dead (resurrected) value: the stated limit. */
+  /** Keys that show the write of a writer that was undone: none, but under a killed alternative. */
   resurrections: number;
   /** Aborts that changed at least one key, and aborts that yielded at least one key to a later writer. */
   effectiveAborts: number;
@@ -558,6 +622,7 @@ describe('transaction overlap model: properties', () => {
       length: 24,
     });
     expect(t.violations).toEqual([]);
+    expect(t.resurrections).toBe(0);
     // non-vacuous: aborts really undo things, and really yield to later writers
     expect(t.effectiveAborts).toBeGreaterThan(SEEDS);
     expect(t.yields).toBeGreaterThan(SEEDS / 4);
@@ -569,15 +634,8 @@ describe('transaction overlap model: properties', () => {
       length: 24,
     });
     expect(t.violations).toEqual([]);
+    expect(t.resurrections).toBe(0);
     expect(t.effectiveAborts).toBeGreaterThan(SEEDS);
-  });
-
-  it('the resurrection limit is real under generated traces (divergences are only dead values)', () => {
-    const t = sweep(() => new Ledger('generation'), {
-      guesses: true,
-      length: 24,
-    });
-    expect(t.resurrections).toBeGreaterThan(0);
   });
 });
 
@@ -590,6 +648,7 @@ describe('transaction overlap model: an announced write inside a slice', () => {
         announced: true,
       });
       expect(t.violations).toEqual([]);
+      expect(t.resurrections).toBe(0);
       expect(t.announced).toBeGreaterThan(SEEDS);
       expect(t.effectiveAborts).toBeGreaterThan(SEEDS);
     });
@@ -623,6 +682,21 @@ describe('transaction overlap model: killed alternatives violate a property', ()
       expect(t.failingSeeds).toBeGreaterThan(0);
     });
   }
+  it('no-lift: an undone write comes back under the same generators, and nothing else goes wrong', () => {
+    const t = sweep(() => new Ledger('no-lift'), {
+      guesses: false,
+      length: 24,
+    });
+    expect(t.resurrections).toBeGreaterThan(0);
+    expect(t.violations).toEqual([]);
+  });
+  it('lift-next: with only the next entry told, an undone write comes back through the ones above', () => {
+    const t = sweep(() => new Ledger('lift-next'), {
+      guesses: false,
+      length: 24,
+    });
+    expect(t.resurrections).toBeGreaterThan(0);
+  });
   it('reuse (one entry for a guess and a later authoritative write): fails once guesses are generated', () => {
     expect(
       sweep(() => new Ledger('reuse'), { guesses: false, length: 24 })
@@ -841,17 +915,36 @@ export function definePins(
     }
   });
 
-  it('resurrection LIMIT: both writers abort, the earlier one first; the later restores the earlier aborted value', () => {
+  it('both writers abort, the earlier one first: the later lands on what was there before both', () => {
+    for (const v of ['generation', 'no-lift'] as const) {
+      const e = make(v);
+      const h = pinHarness(e);
+      e.set('x0', 0);
+      e.open(1);
+      h.w(1, 'x0', 1);
+      e.open(2);
+      h.w(2, 'x0', 2);
+      e.abort(1); // yields: B owns x0
+      expect(e.get('x0')).toBe(2);
+      e.abort(2);
+      expect(e.get('x0')).toBe(v === 'no-lift' ? 1 : 0);
+    }
+  });
+
+  it('three writers, the middle one commits: the last goes back to what it left, the first is gone', () => {
     const e = make();
     const h = pinHarness(e);
-    e.set('x0', 0);
     e.open(1);
-    h.w(1, 'x0', 1);
+    h.leaf(1, 'c', 'A');
     e.open(2);
-    h.w(2, 'x0', 2);
-    e.abort(1); // yields: B owns x0
-    e.abort(2); // undoes its own diff: back to what it overwrote
-    expect(e.get('x0')).toBe(1);
+    h.leaf(2, 'b.r', 'B');
+    e.commit(2);
+    e.open(3);
+    h.leaf(3, 'c', 'C');
+    e.abort(1);
+    expect(h.tree()).toEqual({ ...initialTree(), b: { r: 'B' }, c: 'C' });
+    e.abort(3);
+    expect(h.tree()).toEqual({ ...initialTree(), b: { r: 'B' } });
   });
 
   it('restore hands ownership back to the pre-value writer: X writes, Y writes, Y aborts, X aborts -> pre-X', () => {

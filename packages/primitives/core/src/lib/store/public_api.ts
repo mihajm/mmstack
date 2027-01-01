@@ -8,7 +8,13 @@ export {
 } from './fork-store';
 export { isStore, isStoreReservedKey, STORE_RESERVED_KEYS } from './internals';
 export { isLeaf } from './leaf';
-export { isSettled } from './is-settled';
+export { isHolding, isSettled } from './is-settled';
+export { type LostWrite } from './txn-hold-document';
+export {
+  transactionHold,
+  type TransactionHold,
+  type TransactionHoldOptions,
+} from './transaction-hold';
 export {
   applyOps,
   diffOps,

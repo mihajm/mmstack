@@ -274,6 +274,8 @@ A recipe that throws leaves nothing: its edits are taken back, nothing is sent, 
 
 Writes made on `todos.store` while the worker is down are held and sent after the next checkpoint. The library puts no limit on how many are held; `todos.heldWrites()` says how many wait, and is `0` while the replica is live. An app that can stay down for long (with `restart: 'manual'`, say) uses it to decide what to do: disable the edit button once too many wait, or stop writing to the store and keep a queue of its own.
 
+A write made inside a transaction is routed as it is made, and an abort routes the undo. With `hold: transactionHold()` (from `@mmstack/primitives`) it is routed when the transaction ends well, and never when it aborts. The promise of a `write()` made inside the transaction then settles with what the transaction sends at its end, and resolves after an abort, as nothing is owed any more; do not await it inside the transaction before that end, it would never settle. If the worker goes down meanwhile, the write goes to the next one. Until the end the write is in neither `heldWrites` nor `failedWrites`: `isHolding(todos.store)` tells of it, and `todos.applied()` reads unknown, so no published result compares equal with what is on screen. `createWorkerHost` takes the same option for transactions on the owned stores inside the worker; its `frontiers` read unknown in the same way.
+
 ### Hide until confirmed (opt-in)
 
 Optimistic is the default because it matches how the rest of the stack syncs. When you would rather not show a value until the owner accepts it (say the owner can correct or reject the write), fork the store, write to the fork, and reveal it only when the promise resolves:

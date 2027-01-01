@@ -22,6 +22,7 @@ import {
   type WorkerPortLike,
   type WorkerSchema,
 } from '@mmstack/worker/protocol';
+import { runEach } from './run-each';
 
 /** What the worker advertised in its `ready` handshake. */
 export type WorkerManifest = {
@@ -83,6 +84,9 @@ export type ConnectWorkerOptions = {
    * on its own; `restart()` tries once more, so a handler that calls it on every error respawns
    * for as long as the mismatch lasts. Without `onError` this one is logged as an error, in
    * production too.
+   *
+   * A host that hangs up (its `dispose()`, or the handle its `connect()` returned) is told the same
+   * way: a `WorkerCrashedError`, the connection has ended, and `restart()` connects again.
    */
   readonly onError?: (e: unknown) => void;
 };
@@ -109,7 +113,8 @@ export type WorkerRef<M extends WorkerSchema = WorkerSchema> = HasSchema<M> & {
    * `restart: 'manual'` alike: the option only governs automatic respawn after a startup failure,
    * while an explicit call always respawns once. A call while a respawn is already pending
    * (scheduled, or spawned but not yet `ready`) does nothing, and so does a call after `destroy()`
-   * or on the server. Typical use: an `onError` handler that decides the worker is no longer usable.
+   * or on the server. When `spawn` throws, so does this call, and a later one tries again. Typical
+   * use: an `onError` handler that decides the worker is no longer usable.
    */
   restart(): void;
   destroy(): void;
@@ -170,7 +175,7 @@ function build(
   let destroyed = false;
   let crashed = false;
   let handshaken = false; // the current port has answered `ready`
-  // why the last port was refused in the handshake; kept until restart() tries again
+  // why the last port was refused, or hung up; kept until restart() tries again
   let refusal: WorkerCrashedError | null = null;
   // a respawn is on its way: scheduled after a startup failure, or spawned by restart() and not yet ready
   let respawnTimer: ReturnType<typeof setTimeout> | null = null;
@@ -182,11 +187,10 @@ function build(
   };
 
   const onMessage = (msg: WorkerEnvelope): void => {
-    if (msg.type === 'fatal' && !handshaken) {
-      refuseConnection(msg.error.message);
-      return;
-    }
     switch (msg.type) {
+      case 'fatal': // refused in the handshake, or a host that hangs up
+        refuseConnection(msg.error.message);
+        return;
       case 'ready':
         if (msg.proto !== PROTO_VERSION) {
           refuseConnection(
@@ -198,14 +202,17 @@ function build(
         crashed = false;
         handshaken = true;
         restarting = false;
-        manifest.set({
-          hostId: msg.hostId,
-          stores: msg.stores,
-          published: msg.published,
-          tasks: msg.tasks,
-        });
-        connected.set(true);
-        for (const hook of readyHooks) hook();
+        runEach([
+          () =>
+            manifest.set({
+              hostId: msg.hostId,
+              stores: msg.stores,
+              published: msg.published,
+              tasks: msg.tasks,
+            }),
+          () => connected.set(true),
+          ...readyHooks,
+        ]);
         return;
       case 'task:ok': {
         const p = taskPending.get(msg.runId);
@@ -233,16 +240,15 @@ function build(
         return;
       }
       default:
-        for (const h of storeHandlers) h(msg);
+        runEach([...storeHandlers].map((handler) => () => handler(msg)));
     }
   };
 
   const dropConnection = (): void => {
     crashed = true;
-    connected.set(false);
     for (const [, p] of taskPending) p.reject(new WorkerCrashedError());
     taskPending.clear();
-    for (const fn of disconnectHooks) fn();
+    runEach([() => connected.set(false), ...disconnectHooks]);
   };
 
   const endConnection = (): void => {
@@ -253,19 +259,21 @@ function build(
     dropConnection();
   };
 
-  /** The handshake failed for good: a respawn would load the same worker, so none is scheduled. */
+  /**
+   * The host refused the connection or ended it: a respawn would load the same worker, or undo what
+   * the host decided, so none is scheduled.
+   */
   const refuseConnection = (message: string): void => {
     const error = new WorkerCrashedError(message);
     refusal = error;
-    endConnection();
-    // last: the handler may call restart()
-    if (onError) onError(error);
-    else console.error(error);
+    runEach([
+      endConnection,
+      // last: the handler may call restart()
+      () => (onError ? onError(error) : console.error(error)),
+    ]);
   };
 
-  const handleCrash = (): void => {
-    if (destroyed) return;
-    endConnection();
+  const respawnLater = (): void => {
     if (restart === 'manual') return;
     const delay = restartDelay(attempt++);
     respawnTimer = setTimeout(() => {
@@ -276,12 +284,21 @@ function build(
     }, delay);
   };
 
+  const handleCrash = (): void => {
+    if (!destroyed) runEach([endConnection, respawnLater]);
+  };
+
   const restartNow = (): void => {
     if (destroyed || isServer || respawnTimer !== null || restarting) return;
-    dropConnection();
-    refusal = null;
-    restarting = true;
-    openPort(); // closes the old worker before spawning the new one
+    runEach([
+      dropConnection,
+      () => {
+        if (destroyed) return; // by a hook, as the connection dropped
+        refusal = null;
+        restarting = true;
+        openPort(); // closes the old worker before spawning the new one
+      },
+    ]);
   };
 
   const report = (e: unknown): void => {
@@ -296,7 +313,14 @@ function build(
   const openPort = (): void => {
     if (port) closePort(port);
     handshaken = false;
-    const current = spawn();
+    port = null as unknown as WorkerPortLike;
+    let current: WorkerPortLike;
+    try {
+      current = spawn();
+    } catch (error) {
+      restarting = false; // nothing is on its way: restart() can try again
+      throw error;
+    }
     port = current;
     current.onmessage = (ev) => {
       if (!destroyed && port === current) onMessage(ev.data as WorkerEnvelope);
@@ -326,13 +350,18 @@ function build(
   inject(DestroyRef).onDestroy(() => teardown());
 
   const teardown = (): void => {
+    if (destroyed) return;
     destroyed = true;
-    connected.set(false);
     for (const [, p] of taskPending)
       p.reject(new WorkerAbortError('worker connection destroyed'));
     taskPending.clear();
-    for (const fn of disconnectHooks) fn();
-    if (port) closePort(port);
+    runEach([
+      () => connected.set(false),
+      ...disconnectHooks,
+      () => {
+        if (port) closePort(port);
+      },
+    ]);
   };
 
   const ref: WorkerRef = {

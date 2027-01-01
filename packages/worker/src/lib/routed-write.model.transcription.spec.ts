@@ -41,7 +41,7 @@ import { workerStore } from './worker-store';
 //
 // NON-COVERAGE: the owner's door beyond one kind of bad path, a raise in a `receive` on either
 // side beyond the one that leaves an own write untold, a peer of another protocol version, more
-// than one replica, and a recipe that throws with no `write()` joined to it.
+// than one replica, and what else a recipe that throws leaves (worker-store-faults.spec.ts).
 
 const RED: ReadonlySet<string> = new Set<string>();
 
@@ -1114,8 +1114,8 @@ describe('routed write on the real host and replica', () => {
         const thrown = new Error('recipe raised');
         let joined: Promise<void> | undefined;
         expect(() =>
-          w.replica.write(() => {
-            w.edit(1);
+          w.replica.write((d) => {
+            put(d, 'w1');
             joined = w.replica.write(() => undefined);
             throw thrown;
           }),
@@ -1123,9 +1123,10 @@ describe('routed write on the real host and replica', () => {
         const told = w.hear(null, joined as Promise<void>);
         await task();
         expect(told.error).toBe(thrown);
-        // the edit stays on the store and leaves as a store write
+        // the edit is taken back, and nothing is sent
+        expect(w.replica.value()).toEqual(start());
         await w.settle();
-        expect(w.posted()).toEqual([1]);
+        expect(w.posted()).toEqual([]);
         expect(w.listed()).toEqual([]);
         w.expectSettled();
       },
@@ -1345,19 +1346,19 @@ describe('routed write on the real host and replica', () => {
 
           const thrown = new Error('recipe raised');
           expect(() =>
-            w.replica.write(() => {
-              w.edit(2);
+            w.replica.write((d) => {
+              put(d, 'thrown');
               throw thrown;
             }),
           ).toThrow(thrown);
           await task();
-          expect(w.posted()).toEqual([1, 2]);
+          expect(w.posted()).toEqual([1]);
 
-          const next = w.commit(3);
-          expect(w.posted()).toEqual([1, 2, 3]);
+          const next = w.commit(2);
+          expect(w.posted()).toEqual([1, 2]);
           await w.settle();
           expect(next.state).toBe('taken');
-          expect(w.outcomes()).toEqual(['taken', 'taken', 'taken']);
+          expect(w.outcomes()).toEqual(['taken', 'taken']);
           expect(unheard).toEqual([]);
           w.expectSettled();
         } finally {

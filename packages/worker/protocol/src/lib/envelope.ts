@@ -33,6 +33,7 @@ export type WorkerEnvelope =
       published: readonly string[];
       tasks: readonly string[];
     }
+  // before `ready` the host refuses the connection; after it, the host hangs up
   | { type: 'fatal'; error: SerializedError }
   | { type: 'task:run'; runId: number; task: string; input: unknown }
   | { type: 'task:abort'; runId: number }
@@ -76,6 +77,9 @@ export type WorkerEnvelope =
       clientId: string;
       subscriber?: string;
     }
+  // Sent when it changes, before each checkpoint and after it: the value of a checkpoint is as
+  // final as the status ahead of it says. For an owned store it is sent only while the owner holds
+  // a value that cannot be sent (`error`), and as that is mended.
   | {
       type: 'store:status';
       store: string;

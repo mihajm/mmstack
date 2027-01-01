@@ -5,6 +5,7 @@ import {
   EnvironmentInjector,
   runInInjectionContext,
   signal,
+  type WritableSignal,
 } from '@angular/core';
 import {
   producerUpdateValueVersion,
@@ -14,14 +15,14 @@ import {
 import { TestBed } from '@angular/core/testing';
 import fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { debounced } from './debounced';
+import { debounce, debounced } from './debounced';
 import { derived } from './derived';
 import { keepPrevious } from './keep-previous';
 import { mapArray } from './mappers';
 import { mutable } from './mutable';
 import { forkStore } from './store/fork-store';
-import { store } from './store/store';
-import { throttled } from './throttled';
+import { store, toStore } from './store/store';
+import { throttle, throttled } from './throttled';
 import { withHistory } from './with-history';
 
 // Does reading a value change what a later read returns?
@@ -38,18 +39,27 @@ import { withHistory } from './with-history';
 // after asking each node to bring itself up to date, and a rebuild: running the function of each stale
 // computed whose inputs are all fresh, outside the graph.
 //
+// The same question is asked of two instances over one source: the extra reads are of the one, the kept
+// reads of the other. When they change nothing, the order in which two instances are read changes nothing.
+//
 // No break in a bounded search is evidence, not a proof.
 //
 // NON-COVERAGE (what this search does not reach):
 // - primitives not listed below: chunked, pooled, stored, until, tabSync, the sensors, the pipeable
 //   operators, the concurrency primitives and the keyed and index mappers
 // - a reader that is itself read by the rig, and readers nested in one another
-// - more than one instance wired together, and options other than the ones each rig sets
+// - one instance that reads another, two instances of different kinds, and options other than the ones
+//   each rig sets
 // - schedules above 24 steps
+
+// the searches run for seconds; the default limit is too close when the whole suite runs beside them
+vi.setConfig({ testTimeout: 60_000 });
 
 type Rig = {
   readonly acts: readonly ((value: number | undefined) => void)[];
   read(): unknown;
+  /** What the extra reads read, when it is not what the kept reads read. */
+  other?(): unknown;
 };
 
 type Subject = {
@@ -134,19 +144,22 @@ async function observe(
   const created = setPostProducerCreatedFn((node) => nodes.push(node));
   try {
     const rig = runInInjectionContext(injector, subject.make);
-    read = () => rig.read();
+    read = () => (rig.other ? rig.other() : rig.read());
     if (extraReads && reader === 'effect')
-      runInInjectionContext(injector, () => effect(() => void rig.read()));
+      runInInjectionContext(injector, () => effect(() => void read()));
     const seen: unknown[] = [];
     for (const step of steps) {
       if (step.do === 'act')
         rig.acts[step.which % rig.acts.length](
           values[step.value % values.length],
         );
-      else if (step.do === 'time') vi.advanceTimersByTime(step.ms);
-      else if (step.do === 'flush') await flush();
+      else if (step.do === 'time') {
+        vi.advanceTimersByTime(step.ms);
+        // microtasks run after a timer: until they do, a tick on it changes how the next write schedules
+        await Promise.resolve();
+      } else if (step.do === 'flush') await flush();
       else if (step.kept) seen.push(frozen(rig.read()));
-      else if (extraReads && reader === 'plain') rig.read();
+      else if (extraReads && reader === 'plain') read();
       else if (extraReads && reader === 'computed') through();
       else if (extraReads && reader === 'structure') look(nodes, looked);
       else if (extraReads && reader === 'refresh') {
@@ -540,7 +553,165 @@ const SUBJECTS = {
       };
     },
   },
+  storeVivify: {
+    make: () => {
+      const s = store<{ a: Record<string, number> }>(
+        { a: { 0: 0 } },
+        { vivify: 'auto' },
+      );
+      return {
+        acts: [() => s.a.set(null as never), (v) => s.a['0'].set(v ?? 0)],
+        read: () => [s.a['0'](), s()],
+      };
+    },
+  },
 } satisfies Record<string, Subject>;
+
+type Instance = { readonly acts?: Rig['acts']; readonly read: () => unknown };
+
+/** Two instances over one source. The extra reads are of the one, the kept reads of the other. */
+const beside = <S>(
+  source: () => { readonly on: S; readonly acts: Rig['acts'] },
+  over: (on: S) => Instance,
+): Subject => ({
+  make: () => {
+    const { on, acts } = source();
+    const looked = over(on);
+    const kept = over(on);
+    return {
+      acts: [...acts, ...(kept.acts ?? [])],
+      read: kept.read,
+      other: looked.read,
+    };
+  },
+});
+
+const numberSource = () => {
+  const s = signal<number | undefined>(0);
+  return { on: s, acts: [(v: number | undefined) => s.set(v)] };
+};
+
+const listSource = () => {
+  const s = signal<Item[]>([0, 1, 2].map((id) => ({ id, n: 0 })));
+  return {
+    on: s,
+    acts: [
+      () => s.update((list) => [...list].reverse()),
+      () => s.update((list) => list.slice(1)),
+      (v: number | undefined) =>
+        s.update((list) => [
+          ...list.map((x) => ({ ...x, n: v ?? 0 })),
+          { id: Math.max(0, ...list.map((x) => x.id)) + 1, n: 0 },
+        ]),
+    ],
+  };
+};
+
+const rowsOf = (list: WritableSignal<Item[]>) =>
+  mapArray(list, (item) => computed(() => item().n), { key: (x) => x.id });
+
+const BESIDE: [string, Subject][] = [
+  ['a computed', beside(numberSource, (s) => ({ read: computed(s) }))],
+  [
+    'a computed with a coarser equal',
+    beside(numberSource, (s) => ({ read: computed(s, { equal: parity }) })),
+  ],
+  [
+    'a signal an effect copies into',
+    beside(numberSource, (s) => {
+      const copy = signal(s());
+      effect(() => copy.set(s()));
+      return { read: copy };
+    }),
+  ],
+  [
+    'derived',
+    beside(
+      () => {
+        const s = signal({ a: 0, b: 0 });
+        return {
+          on: s,
+          acts: [(v) => s.set({ a: v ?? 0, b: v ?? 0 })],
+        };
+      },
+      (s) => {
+        const a = derived(s, 'a');
+        return { acts: [(v) => a.set(v ?? 0)], read: () => [a(), s().b] };
+      },
+    ),
+  ],
+  [
+    'withHistory',
+    beside(numberSource, (s) => {
+      const h = withHistory(s);
+      return {
+        acts: [(v) => h.set(v), () => h.undo(), () => h.redo()],
+        read: () => ({ value: h(), history: [...h.history()] }),
+      };
+    }),
+  ],
+  [
+    'a store',
+    beside(
+      () => {
+        const s = signal({ a: { b: 0 }, c: 0 });
+        return {
+          on: s,
+          acts: [(v) => s.set({ a: { b: v ?? 0 }, c: v ?? 0 })],
+        };
+      },
+      (s) => {
+        const view = toStore(s);
+        return {
+          acts: [(v) => view.a.b.set(v ?? 0), (v) => view.c.set(v ?? 0)],
+          read: () => [view.a.b(), view.c(), view()],
+        };
+      },
+    ),
+  ],
+  [
+    'the rows of mapArray',
+    beside(listSource, (list) => {
+      const rows = rowsOf(list);
+      return { read: () => rows().map((row) => row()) };
+    }),
+  ],
+  [
+    'the reorders of mapArray',
+    beside(listSource, (list) => ({ read: rowsOf(list).reorders })),
+  ],
+  [
+    'debounced',
+    beside(numberSource, (s) => {
+      const d = debounce(s, { ms: 10 });
+      return { acts: [(v) => d.set(v)], read: d };
+    }),
+  ],
+  [
+    'throttled',
+    beside(numberSource, (s) => {
+      const t = throttle(s, { ms: 10 });
+      return { acts: [(v) => t.set(v)], read: t };
+    }),
+  ],
+  ['keepPrevious', beside(numberSource, (s) => ({ read: keepPrevious(s) }))],
+  [
+    'a fork of a store',
+    beside(
+      () => {
+        const base = store({ x: 0 });
+        return { on: base, acts: [(v) => base.x.set(v ?? 0)] };
+      },
+      (base) => {
+        const fork = forkStore(base);
+        return {
+          acts: [(v) => fork.store.x.set(v ?? 0)],
+          read: () => fork.store().x,
+        };
+      },
+    ),
+  ],
+];
 
 describe('a read and the reads after it', () => {
   beforeEach(() => {
@@ -648,6 +819,20 @@ describe('a read and the reads after it', () => {
       ).not.toBeNull();
     });
 
+    it('a store with vivify, as its documentation says', async () => {
+      expect(await search(SUBJECTS.storeVivify)).not.toBeNull();
+    });
+
+    it('pinned: a level read before it is set to null comes back as it was, one never read takes its shape from the key', async () => {
+      const found = await breakOf(SUBJECTS.storeVivify, [
+        extra,
+        act(0, 0),
+        act(1, 1),
+      ]);
+      expect(found).toContain('with the extra reads:    [1,{"a":{"0":1}}]');
+      expect(found).toContain('without the extra reads: [1,{"a":[1]}]');
+    });
+
     it('throttled', async () => {
       expect(await search(SUBJECTS.throttled)).not.toBeNull();
     });
@@ -691,6 +876,7 @@ describe('a read and the reads after it', () => {
       SUBJECTS.equalByParity,
     ],
     ['debounced', SUBJECTS.debounced],
+    ['a store with vivify', SUBJECTS.storeVivify],
     ['throttled', SUBJECTS.throttled],
     ['keepPrevious', SUBJECTS.keepPrevious],
     ['the reorders of mapArray', SUBJECTS.mapArrayReorders],
@@ -711,7 +897,44 @@ describe('a read and the reads after it', () => {
     },
   );
 
-  // a tool that looks at the graph without calling anything changes nothing, for all fourteen; a tool
+  // several values above change what they show later when they are read; another instance over the same
+  // source does not see it
+  describe('a read of one instance and the reads of another over the same source', () => {
+    it.each(BESIDE)('%s: nothing changes', async (_name, subject) => {
+      const over = { values: [undefined, 0, 1, 2, 3], ...subject };
+      expect(await search(over, 4000)).toBeNull();
+      expect(await search(over, 2000, 'effect')).toBeNull();
+    });
+
+    // the mapper writes the item of a row when the list is read, as its documentation says
+    it('a row that was kept shows the change once its list is read', async () => {
+      const held: Subject = {
+        make: () => {
+          const { on, acts } = listSource();
+          const rows = rowsOf(on);
+          const [row] = rows();
+          return { acts, read: row, other: rows };
+        },
+      };
+      expect(await search(held, 1000)).not.toBeNull();
+      expect(await breakOf(held, [act(2, 1), extra])).not.toBeNull();
+    });
+
+    it('planted: instances that share a count of their reads are found', async () => {
+      let reads = 0;
+      const counted = beside(
+        () => {
+          reads = 0;
+          return numberSource();
+        },
+        (s) => ({ read: () => [s(), ++reads] }),
+      );
+      expect(await search(counted, 1000)).not.toBeNull();
+      expect(await search(counted, 500, 'effect')).not.toBeNull();
+    });
+  });
+
+  // a tool that looks at the graph without calling anything changes nothing, for all fifteen; a tool
   // that first asks each node for its present value is a reader like any other
   describe('when the extra reads look at every node and link and call nothing', () => {
     it.each([...UNCHANGED, ...CHANGED])(
@@ -743,8 +966,17 @@ describe('a read and the reads after it', () => {
       expect(await search(subject, 2000, 'refresh')).toBeNull();
     });
 
-    it.each(CHANGED)('%s: a later read changes', async (_name, subject) => {
-      expect(await search(subject, 1500, 'refresh')).not.toBeNull();
+    const vivifies = (name: string) => name === 'a store with vivify';
+
+    it.each(CHANGED.filter(([name]) => !vivifies(name)))(
+      '%s: a later read changes',
+      async (_name, subject) => {
+        expect(await search(subject, 1500, 'refresh')).not.toBeNull();
+      },
+    );
+
+    it('a store with vivify: nothing changes, since a level nobody asked for has no node yet', async () => {
+      expect(await search(SUBJECTS.storeVivify, 2000, 'refresh')).toBeNull();
     });
   });
 

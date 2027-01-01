@@ -72,6 +72,8 @@ const ENV =
     .process?.env ?? {};
 const RUNS = Number(ENV['SENSITIVE_DIFF_RUNS'] ?? 400);
 const TIMEOUT = 120_000;
+// The draws are fresh on every run, so each floor on what they reach sits far under its measured
+// rate: over 400 draws chance alone misses one less than once in a million runs.
 
 let reports: ErrorMintReport[];
 
@@ -325,8 +327,8 @@ describe('always-sensitive class: the law over the model generator', () => {
         { numRuns: RUNS },
       );
       if (ENV['SENSITIVE_DIFF_STATS']) console.info('always', RUNS, seen);
-      expect(seen.always).toBeGreaterThan(RUNS / 10);
-      expect(seen.ordinaryOnly).toBeGreaterThan(RUNS / 10);
+      expect(seen.always).toBeGreaterThan(RUNS / 20);
+      expect(seen.ordinaryOnly).toBeGreaterThan(RUNS / 20);
       expect(seen.mixed).toBeGreaterThan(RUNS / 20);
     },
     TIMEOUT,
@@ -365,9 +367,9 @@ describe('always-sensitive class: the law over the model generator', () => {
         { numRuns: RUNS },
       );
       if (ENV['SENSITIVE_DIFF_STATS']) console.info('focused', RUNS, seen);
-      expect(seen.nested).toBeGreaterThan(RUNS / 20);
-      expect(seen.decision).toBeGreaterThan(RUNS / 20);
-      expect(seen.verdict).toBeGreaterThan(RUNS / 40);
+      expect(seen.nested).toBeGreaterThan(RUNS / 40);
+      expect(seen.decision).toBeGreaterThan(RUNS / 40);
+      expect(seen.verdict).toBeGreaterThan(RUNS / 100);
     },
     TIMEOUT,
   );

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createRelay,
   type CutRow,
@@ -29,6 +29,9 @@ import {
   type SyncSibling,
   type WelcomeMsg,
 } from './wire';
+
+// hundreds of random histories: far over the five second default on a loaded machine
+vi.setConfig({ testTimeout: 60_000 });
 
 let rids = 0;
 const nextRid = (): number => ++rids;

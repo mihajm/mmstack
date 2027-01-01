@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
 import { createHlcClock } from './hlc';
 import {
   applyOps,
@@ -20,6 +21,9 @@ import {
 import { store } from './store';
 import { storeHistory } from './store-history';
 import type { WritableSignalStore } from './types';
+
+// the random runs take seconds; the default limit is too close when the whole suite runs beside them
+vi.setConfig({ testTimeout: 60_000 });
 
 // The committer of a fork is a replica like any other: after its own commit, its store must equal the
 // materialization of its own registers (what every peer's store becomes on receiving the same envelope).

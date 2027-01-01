@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { compareHlc, type Hlc } from './hlc';
 import type { StoreOp } from './op-log';
 import {
@@ -10,6 +10,9 @@ import {
   type RegisterCheckpoint,
   type SyncOp,
 } from './op-sync';
+
+// the random runs take seconds; the default limit is too close when the whole suite runs beside them
+vi.setConfig({ testTimeout: 60_000 });
 
 // `settle(settled, paths)` collects where a write landed, in place. Collection must stay invisible:
 // a fold that collects after every ingest emits the same deltas, reports the same applied frontier

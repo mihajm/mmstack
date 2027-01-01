@@ -266,25 +266,35 @@ export function keyedMapper<T, U, K>(
     return mapped;
   }
 
-  // `reorders` keeps its own baseline: a copy of the handles at its last evaluation, in one of two
-  // buffers (the table's own arrays are reused by later recomputes of the mapped signal)
+  // `reorders` keeps its own baseline: a copy of the entries at its last evaluation, in one of two
+  // buffers (the mapper's own arrays are reused by later recomputes). An entry is told by its index
+  // signal, made with it and carried for its life: a raw key handle can come back for a later entry.
   const reorders = () => {
-    const perm = createSurvivorPermutation<Handle<K>>();
-    let fill: Handle<K>[] = [];
-    let held: Handle<K>[] = [];
-    return linkedSignal<readonly Handle<K>[], Permutation<Handle<K>> | null>({
+    type Entry = WritableSignal<number>;
+    const perm = createSurvivorPermutation<Entry>();
+    let fill: Entry[] = [];
+    let held: Entry[] = [];
+    const named = (
+      moved: Permutation<Entry> | null,
+    ): Permutation<Handle<K>> | null => {
+      if (!moved || !table) return null;
+      const hs = table.handles;
+      const handleOf = new Map(indexes.map((entry, i) => [entry, hs[i]]));
+      const name = (entry: Entry) => handleOf.get(entry) as Handle<K>;
+      return { before: moved.before.map(name), after: moved.after.map(name) };
+    };
+    return linkedSignal<readonly Entry[], Permutation<Handle<K>> | null>({
       source: () => {
         out();
-        const hs = untracked(() => (table ? table.handles : EMPTY));
         const snap = fill;
-        snap.length = hs.length;
-        for (let i = 0; i < hs.length; i++) snap[i] = hs[i];
+        snap.length = indexes.length;
+        for (let i = 0; i < indexes.length; i++) snap[i] = indexes[i];
         fill = held;
         held = snap;
         return snap;
       },
-      computation: (hs, previous) =>
-        previous ? perm(previous.source, hs) : null,
+      computation: (entries, previous) =>
+        previous ? named(perm(previous.source, entries)) : null,
     }).asReadonly();
   };
 

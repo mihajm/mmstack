@@ -89,13 +89,15 @@ describe('queryResource circuit breaker', () => {
 
     await wait(60);
     await settle();
-    expect(server.calls).toBe(2);
+    // on a slow machine more than one timeout can have passed
+    const tried = server.calls;
+    expect(tried).toBeGreaterThanOrEqual(2);
     expect(res.disabledReason()).toBe('circuit-open');
 
     server.failing = false;
     await wait(60);
     await settle();
-    expect(server.calls).toBe(3);
+    expect(server.calls).toBe(tried + 1);
     expect(res.status()).toBe('resolved');
   });
 

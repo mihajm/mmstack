@@ -129,7 +129,7 @@ form.user.address.city.set('NYC');
 // form() === { user: { address: { city: 'NYC' } } }
 ```
 
-Each level's shape is resolved from what's known: a value that is currently an object/array re-creates as that same shape (resolved per path and cached, so it survives the value later being nulled), while genuinely-unknown levels follow your option — `'auto'` (an array for index keys, an object otherwise), `'object'`, `'array'`, or a `() => container` factory. An explicit shape or factory applies to the root container only (the factory returns the root's value); deeper unknown levels infer their shape from the key, as `'auto'` does. `false` (the default) keeps writes through `null` as no-ops. Adding a key that simply wasn't present on an existing object always works and needs no `vivify`.
+Each level's shape is resolved from what's known: a value that is currently an object/array re-creates as that same shape (resolved per path and cached, so it survives the value later being nulled), while genuinely-unknown levels follow your option — `'auto'` (an array for index keys, an object otherwise), `'object'`, `'array'`, or a `() => container` factory. An explicit shape or factory applies to the root container only (the factory returns the root's value); deeper unknown levels infer their shape from the key, as `'auto'` does. A level nobody read or wrote while it held a value is unknown too, so with `'auto'` it takes its shape from the key: `{ 0: x }` set to `null` and then written at `'0'` comes back as an object if it was read before, and as an array if it was not. `false` (the default) keeps writes through `null` as no-ops. Adding a key that simply wasn't present on an existing object always works and needs no `vivify`.
 
 Top-level array support isn't exposed yet — use `indexArray` / `mapArray` for those.
 
@@ -325,6 +325,20 @@ const seconds = computed(() => Math.max(clock.now() - start, 0) / 1000);
 
 `onFrame(fn)` is an ask that also calls `fn` once in every frame, after `now` has moved. Callbacks run outside Angular's zone. Times are in milliseconds. On the server an ask schedules nothing.
 
+A frame that moves the clock costs one check of the application, with or without zone.js. Angular runs that check after the frame is painted, so the page shows each value one frame later (16 ms at 60 frames a second). For most motion nobody sees that. Where it matters, as for something that follows the pointer, check at the end of the frame while the spring moves; it stays one check per frame:
+
+```typescript
+const x = spring(target);
+const clock = frameClock();
+const app = inject(ApplicationRef);
+
+effect((onCleanup) => {
+  if (!x.atRest()) onCleanup(clock.onFrame(() => app.tick()));
+});
+```
+
+With zone.js, call `zone.run(() => app.tick())` when such a check can create components, so that they are created in the zone.
+
 Pass your own `FrameClock` as the `clock` option of `spring` to move it with another source of frames. It has to call an `onFrame` callback in every frame while the ask stands, after `now` has moved.
 
 ### `until`
@@ -381,7 +395,7 @@ const keyed = mapArray(
 
 **Duplicate keys.** Every occurrence gets its own entry, and an entry follows the occurrence it was built for, not its position among the duplicates. An item that is the same reference before and after keeps its entry, so `[a1, a2] → [a2]` (two objects, one key) destroys the entry built from `a1` and re-creates nothing. The same object listed several times only changes its count: entries are created or destroyed for the difference, never swapped. Fresh objects of one key (an immutable update) are matched in order while their count stays the same; when the count changes, nothing shows which one survived, so those entries are re-created. The 4th argument of `mapFn` is the entry's lifetime handle — the raw key while that key never had duplicates, an opaque `{ key, n }` otherwise (`isKeyHandle` tells them apart). A key whose only occurrence is new gets its raw key back, unless an earlier occurrence ever held it. `onDuplicates(keys)` is told which keys repeat, once per recompute that sees any, with the actual key values in first-occurrence order (nothing is coerced to a string, so `1` and `"1"` are different keys). A handle is identified by reference, so one sent through `postMessage`, a worker or JSON comes back as a plain object that matches nothing. The same matching is available on its own as `handles(prev, items, keyOf)`; like `pooled`, its table and `destroyed` are reused by the next call, so the previous state stays readable for exactly one call, and an unchanged input returns the previous table as it is.
 
-**Relative order.** The result of `mapArray` always has `reorders`: a read-only signal of the permutation among the entries present both at its own last evaluation and now, named by handle (`before` in the old order, the same handles in the new order), or `null` when they kept their relative order. Inserts and removals alone are not reorders: a prepend bumps every `index` and leaves `reorders()` at `null`. Its baseline is its own last evaluation, shared by everyone who reads it: changes it did not see fold into one transition (`[a, b]` read, then `[b, a]` and `[a, b]` written, gives `null`), and none is lost because the mapped array was read in between (`[a, b]` read, then `[b, a]` and `[b, a, c]`, gives `[a, b] → [b, a]`). Its first read is `null`. Unread, nothing is computed for it.
+**Relative order.** The result of `mapArray` always has `reorders`: a read-only signal of the permutation among the entries present both at its own last evaluation and now, named by handle (`before` in the old order, the same handles in the new order), or `null` when they kept their relative order. Inserts and removals alone are not reorders: a prepend bumps every `index` and leaves `reorders()` at `null`. Its baseline is its own last evaluation, shared by everyone who reads it: changes it did not see fold into one transition (`[a, b]` read, then `[b, a]` and `[a, b]` written, gives `null`), and none is lost because the mapped array was read in between (`[a, b]` read, then `[b, a]` and `[b, a, c]`, gives `[a, b] → [b, a]`). Its first read is `null`. Unread, nothing is computed for it. An entry that was destroyed and built again under its old key is not one that stayed.
 
 ```typescript
 const rows = mapArray(items, (item, index) => render(item, index), {
@@ -1315,6 +1329,8 @@ const board = tabSync(store({ title: 'Board', todos: [] }), {
 });
 ```
 
+Tabs that were apart catch up. A tab that finds it lacks a write asks the others again, and an answer is joined with what the tab already holds, so neither side loses a write, however late the answer comes. A send or a receive that throws (a value `BroadcastChannel` cannot clone, a policy that throws) is reported once with `console.error` and tried again with a growing pause, up to 30 seconds; it does not throw into the code that wrote. A value nobody wrote is not exchanged between two tabs that both wrote, so start every tab from the same initial value.
+
 A **merge policy** decides the result when two peers change one path at once: `lww` (the last writer's value, whole), `replace` (as `lww`, and the path keeps no ancestor: a `set` there travels without its `prev`, so a register holds the value alone — for records that are swapped whole, where the ancestor would only double what is stored), `mergeThree` (three-way, against the value the other write replaced), `keyedArray(idFn)` (list reconcile by identity), or `preserve` (both sides survive as a `Conflicted` value; `isConflicted(v)` narrows it, resolution is a later write; a side that deleted the value is a `Deleted` marker, never `undefined`, and `isDeleted(side)` tells it apart, so the value survives JSON and structured clone whenever its values do; its `ancestor` is the runner-up's previous value, not a common ancestor, and the key is left out when the runner-up is a delete or replaced nothing). The merges that look for an unchanged side (`mergeThree`, the positional default, `undoMerge`, the `keyedArray` merge policy) decide it by value: a side that equals what it replaced made no change, even as a fresh copy. `lww` and `preserve` do not look for one: `lww` always keeps the winner, `preserve` always keeps both.
 
 ```typescript
@@ -1400,6 +1416,8 @@ todos.rebalance(sync, board.todos); // authority sweep when positions grow long
 Reading order is a pure function of the materialized value, so every replica agrees without consulting the op log. `wrappedContainer` stores elements as `{ '~pos', value }` instead, keeping the payload a closed record a schema can validate; the choice is fixed when the container is created and never inferred from data, so peers of a synced container must agree on it. `posBetween(before, after)` is the fractional index underneath.
 
 A move or an insert can name its place by a neighbour instead of an index (an external drop, from a palette or another container, needs this as much as a local reorder): `{ after: key }`, `{ before: key }`, or `{ empty: true }` for a container with nothing else in it (the `Anchor` type). The anchor is resolved when the move is applied, against the order the container has then, so a drop decided as "after `t7`" still lands right after `t7` when a peer inserted elsewhere in the meantime; an index would land in the slot it named, whatever sits there now. An anchor that names no other element present (an absent key, the moved key itself, or `empty` while siblings remain) writes nothing and returns `undefined`. Resolving an anchor is one pass over the container with no sort. An anchor is resolved locally: two peers that apply the same anchor against different states can place the element differently, exactly as with an index; the resulting `~pos` writes still converge. When two neighbours hold the same `~pos` (concurrent inserts into one gap), there is no position strictly between them, so a move "after" the first can land after both; an index has the same limit.
+
+**A move between two containers is a remove and an insert**, two writes that nothing ties together, so a record can end up in two containers. When two peers move it to different containers at once, both inserts stand and the record is in both. When you move it, a peer edits it in its new place and you undo the move, it is back in the old place and still in the new one: an undo takes an insert back only while the record is as you inserted it. The peers agree on the result; it only has one copy too many. If that matters, keep the records in one container and store the place as a field (`{ id, list: 'doing' }`): a move is then one write to `list`, one of two moves at once wins, and an undo sets the field back and keeps the peer's edit. If you need separate containers, look for an id that is in more than one and remove all but one, chosen by a rule every peer shares (the first container by name, say).
 
 ## Async state values & sentinels
 

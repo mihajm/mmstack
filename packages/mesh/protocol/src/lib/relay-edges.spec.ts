@@ -866,6 +866,8 @@ const generation = (instance: string, seq: number) =>
     preCutMax: {},
     firstStamps: {},
     receipts: {},
+    floor: 0,
+    passing: {},
   }) as const;
 
 describe('relay.hydrate: what a checkpoint restores', () => {

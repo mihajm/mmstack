@@ -26,7 +26,9 @@ vi.mock('./register', async (importOriginal) => {
 });
 
 import {
+  admits,
   createRelay,
+  type CoverContext,
   type Relay,
   type RelayConnection,
   type RelayRow,
@@ -66,6 +68,8 @@ const genesisOf = (instance: string): GenerationState => ({
   preCutMax: {},
   firstStamps: {},
   receipts: {},
+  floor: 0,
+  passing: {},
 });
 
 function socket() {
@@ -1854,6 +1858,163 @@ describe('createRelay: citation-existence admission (verifyCitations)', () => {
       set(['y'], 'w', { cites: [{ origin: 'oa', hlc: { p: 3, l: 0 } }] }),
     ]);
     expect(dropReason(b.sock, 'ob', 1)).toBe('citation');
+  });
+
+  /**
+   * A room after a compaction cut: `oa` holds the root (5) and `doc` (6) in the seed, and wrote `doc`
+   * (10) and `other` (12) since. `ob` cites the dot at the path; the answer is why it is refused.
+   */
+  const citedAfterCut = (path: string, cite: Dot): string | undefined => {
+    const relay = createRelay({ policy: { verifyCitations: true } });
+    const a = client(relay, 'wa', 'oa');
+    const b = client(relay, 'wb', 'ob');
+    a.hello();
+    b.hello();
+    a.env([set([], {})], { hlc: { p: 5, l: 0 } });
+    a.env([set(['doc'], 1)], { hlc: { p: 6, l: 0 } });
+    expect(relay.cut('r', { reason: 'compaction' })).toBe(true);
+    a.env([set(['doc'], 2)], { hlc: { p: 10, l: 0 } });
+    a.env([set(['other'], 1)], { hlc: { p: 12, l: 0 } });
+    b.env([set([path], 'w', { cites: [cite] })], { hlc: { p: 20, l: 0 } });
+    const why = dropReason(b.sock, 'ob', 1);
+    expect(admitted(b.sock, 'ob', 1)).toBe(why === undefined);
+    return why;
+  };
+
+  it("a dot the room never admitted is refused, though its origin's newer sibling is above it", () => {
+    // between the cut and the first write of `oa` after it: nobody was ever sent it
+    expect(citedAfterCut('doc', { origin: 'oa', hlc: { p: 8, l: 0 } })).toBe(
+      'citation',
+    );
+  });
+
+  it.each<[string, string, Dot, string | undefined]>([
+    [
+      'a dot of the seed at its path',
+      'doc',
+      { origin: 'oa', hlc: { p: 6, l: 0 } },
+      undefined,
+    ],
+    [
+      'an older dot of an origin the seed holds there',
+      'doc',
+      { origin: 'oa', hlc: { p: 5, l: 0 } },
+      undefined,
+    ],
+    [
+      'a dot from before the cut where the seed holds nothing',
+      'gone',
+      { origin: 'oa', hlc: { p: 6, l: 0 } },
+      'citation',
+    ],
+    [
+      'the first dot since the cut',
+      'doc',
+      { origin: 'oa', hlc: { p: 10, l: 0 } },
+      undefined,
+    ],
+    [
+      'the first dot since the cut at a path it left no trace at',
+      'gone',
+      { origin: 'oa', hlc: { p: 10, l: 0 } },
+      undefined,
+    ],
+    [
+      'the latest dot',
+      'other',
+      { origin: 'oa', hlc: { p: 12, l: 0 } },
+      undefined,
+    ],
+    [
+      'a dot above the latest',
+      'other',
+      { origin: 'oa', hlc: { p: 13, l: 0 } },
+      'citation',
+    ],
+    [
+      'a dot of an origin that never wrote',
+      'doc',
+      { origin: 'oz', hlc: { p: 1, l: 0 } },
+      'citation',
+    ],
+  ])('after a cut: %s', (_, path, cite, why) => {
+    expect(citedAfterCut(path, cite)).toBe(why);
+  });
+
+  it('below the first stamp of a generation the extent alone answers, with no preCutMax of the origin', () => {
+    const store = createRegisterStore();
+    store.load([
+      {
+        path: ['doc'],
+        siblings: [
+          {
+            kind: 'set',
+            value: 2,
+            writer: 'wa',
+            origin: 'oa',
+            hlc: { p: 10, l: 0 },
+            epoch: 0,
+          },
+        ],
+        water: {},
+      },
+    ]);
+    const ctx: CoverContext = {
+      extent: { doc: { oa: { p: 6, l: 0 } } },
+      preCutMax: {},
+      firstStamp: (origin) => (origin === 'oa' ? { p: 10, l: 0 } : undefined),
+      settled: (origin) => (origin === 'oa' ? { p: 10, l: 0 } : undefined),
+    };
+    const covered = (p: number): boolean =>
+      admits(store, ctx, ['doc'], { origin: 'oa', hlc: { p, l: 0 } });
+    expect([5, 6, 7, 9, 10, 11].filter(covered)).toEqual([5, 6, 10]);
+  });
+
+  it('a late cite of a dropped origin is refused, though its origin wrote the path again', () => {
+    const relay = createRelay({
+      policy: { verifyCitations: true },
+      compaction: { origins: { afterCuts: 1 } },
+    });
+    const a = client(relay, 'wa', 'oa');
+    const b = client(relay, 'wb', 'ob');
+    const c = client(relay, 'wc', 'oc');
+    a.conn.receive({
+      t: 'hello',
+      room: 'r',
+      origin: 'oa',
+      proto: MESH_PROTO_VERSION,
+      policyVersion: 0,
+      rid: nextRid(),
+      passing: true,
+    });
+    b.hello();
+    c.hello();
+    b.env([set([], {})], { hlc: { p: 1, l: 0 } });
+    const seen: Dot = { origin: 'oa', hlc: { p: 2, l: 0 } };
+    a.env([set(['k'], 1)], { hlc: seen.hlc });
+    expect(relay.cut('r', { reason: 'compaction' })).toBe(true);
+    const root: RegisterCheckpoint = {
+      path: [],
+      siblings: [
+        {
+          kind: 'set',
+          value: {},
+          writer: 'wb',
+          origin: 'ob',
+          hlc: { p: 1, l: 0 },
+          epoch: 0,
+        },
+      ],
+      water: {},
+    };
+    relay.cut('r', { reason: 'rollback', seed: [root] });
+    a.env([set(['k'], 2)], { hlc: { p: 5, l: 0 } });
+    expect(admitted(a.sock, 'oa', 2)).toBe(true);
+    // the room holds one receipt of `oa` again: what it kept of the first write is gone
+    b.hello();
+    expect(snapshotOf(b.sock).preCutMax).toEqual({ ob: { p: 1, l: 0 } });
+    c.env([set(['k'], 'w', { cites: [seen] })], { hlc: { p: 6, l: 0 } });
+    expect(dropReason(c.sock, 'oc', 1)).toBe('citation');
   });
 
   it('a stale-schema straggler stays a silent drop, never an ejection for its now-unverifiable cites', () => {

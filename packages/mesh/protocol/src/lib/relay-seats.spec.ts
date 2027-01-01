@@ -293,11 +293,11 @@ describe('an origin named __proto__ keeps its admission evidence', () => {
     expect(fresh.commits).toEqual([]);
   });
 
-  it('in the snapshot a later joiner is welcomed with', () => {
+  it('in the snapshot it is welcomed back with', () => {
     const { h } = run((s) => s as Record<string, unknown>);
-    const late = h.open('late');
-    late.hello();
-    const w = late.welcome();
+    const back = h.open('a', '__proto__');
+    back.hello();
+    const w = back.welcome();
     expect(w?.mode).toBe('snapshot');
     if (w?.mode !== 'snapshot') return;
     expect(keysOf(w.ranges)).toEqual(['__proto__']);

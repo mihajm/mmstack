@@ -398,4 +398,63 @@ describe('a session against a relay that collects at the write', () => {
     }
     for (const x of [a, b, c]) x.session.close();
   });
+
+  it('a newcomer drops the watermark of a late cite, though the extent alone names the cited origin', async () => {
+    let atRelay: readonly RegisterCheckpoint[] = [];
+    let last: OpEnvelope | undefined;
+    const relay: Relay = createRelay({
+      policy: { verifyCitations: true },
+      onCommit: (_room, env, state) => {
+        last = env;
+        atRelay = state.checkpoint();
+      },
+    });
+    let isDeaf = false;
+    const deafened =
+      (open: MeshTransportFactory): MeshTransportFactory =>
+      () => {
+        const t = open();
+        return {
+          ...t,
+          onMessage: (cb) =>
+            t.onMessage((m) => {
+              if (!isDeaf) cb(m);
+            }),
+        };
+      };
+    const join = async (writer: string) => {
+      const direct = directTransport(relay, { writer });
+      const x = await client(
+        writer === 'c' ? deafened(direct) : direct,
+        writer,
+      );
+      x.session.connect();
+      await flush();
+      return x;
+    };
+    // the first one seeds the room, so the root is not a value of `a`
+    const b = await join('b');
+    const a = await join('a');
+    const c = await join('c');
+    await a.write({ title: 'branch' });
+    const origin = a.sync.origin;
+    expect(relay.cut('r', { reason: 'compaction' })).toBe(true);
+    await flush();
+
+    // `b` replaces the value of `a`; `c` does not hear of it and replaces it as well
+    isDeaf = true;
+    await b.write({ title: 'main' });
+    expect(holds(atRelay, origin)).toBe(false);
+    const newcomer = await join('d');
+    await c.write({ title: 'side' });
+    expect(last?.origin).toBe(c.sync.origin);
+    expect(last?.ops[0].cites.map((x) => x.origin)).toEqual([origin]);
+
+    expect(holds(atRelay, origin), 'relay').toBe(false);
+    expect(holds(newcomer.sync.snapshot().registers, origin), 'fold').toBe(
+      false,
+    );
+    expect(holds(coverOf(newcomer.session) ?? [], origin), 'cover').toBe(false);
+    for (const x of [a, b, c, newcomer]) x.session.close();
+  });
 });

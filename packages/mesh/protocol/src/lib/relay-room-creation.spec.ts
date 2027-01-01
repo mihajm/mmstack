@@ -1591,7 +1591,11 @@ describe('relay: receipts that are not one list of ranges per origin make the re
       mode: 'snapshot',
       instance: 'kept',
       lineage: 'Lk',
-      receipts,
+      receipts: { b: [] },
+    });
+    expect(welcomes(h.join('a').got)[0]).toMatchObject({
+      mode: 'snapshot',
+      receipts: { a: [[1, 3]] },
     });
     expect(h.rows).toEqual([]);
   });
@@ -1611,6 +1615,8 @@ describe('relay: a record with any malformed restored part is legacy', () => {
     preCutMax: { z: stamp },
     firstStamps: { a: stamp },
     receipts: { a: [[1, 3]] },
+    floor: 1,
+    passing: { a: 2 },
   });
   const parts: [string, Partial<Record<keyof GenerationState, unknown>>][] = [
     ['seq missing', { seq: undefined }],
@@ -1641,6 +1647,15 @@ describe('relay: a record with any malformed restored part is legacy', () => {
       'an extent stamp that is not finite',
       { extent: { '': { z: { p: 1, l: Infinity } } } },
     ],
+    ['a floor that is no count', { floor: -1 }],
+    ['a floor that is a string', { floor: '1' }],
+    ['a floor that is null', { floor: null }],
+    ["a floor at the generation's index", { floor: 2 }],
+    ['passing null', { passing: null }],
+    ['passing a list', { passing: [1] }],
+    ['a passing age that is no count', { passing: { a: 0.5 } }],
+    ["a passing age above the generation's index", { passing: { a: 3 } }],
+    ['a passing origin with no receipts', { passing: { z: 1 } }],
   ];
 
   it.each(parts)(
@@ -1667,6 +1682,8 @@ describe('relay: a record with any malformed restored part is legacy', () => {
           preCutMax: {},
           firstStamps: {},
           receipts: {},
+          floor: 0,
+          passing: {},
         },
       });
       expect(restore.record.lineage).not.toBe('Lk');
@@ -1685,7 +1702,7 @@ describe('relay: a record with any malformed restored part is legacy', () => {
     expect(
       welcomes(h.join('a', { seq: 3, instance: 'kept' }).got)[0],
     ).toMatchObject({ mode: 'up-to-date', instance: 'kept' });
-    expect(welcomes(h.join('b').got)[0]).toMatchObject({
+    expect(welcomes(h.join('a').got)[0]).toMatchObject({
       mode: 'snapshot',
       seq: 3,
       instance: 'kept',
@@ -1698,8 +1715,28 @@ describe('relay: a record with any malformed restored part is legacy', () => {
       preCutMax: full.preCutMax,
       firstStamps: full.firstStamps,
       receipts: full.receipts,
+      floor: 1,
     });
     expect(h.rows).toEqual([]);
+  });
+
+  it('a record from before the floor and the passing origins restores with neither', () => {
+    const { floor: _f, passing: _p, ...older } = full;
+    const h = harness({
+      snapshot: {
+        seq: 3,
+        registers: rootSeed,
+        generation: older as GenerationState,
+      },
+    });
+    expect(welcomes(h.join('a').got)[0]).toMatchObject({
+      mode: 'snapshot',
+      lineage: 'Lk',
+      floor: 0,
+    });
+    h.relay.cut('r', { reason: 'rollback', seed: rootSeed });
+    const [cut] = cutRows(h.rows);
+    expect(cut.record).toMatchObject({ lineage: 'Lk', floor: 0, passing: {} });
   });
 });
 

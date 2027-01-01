@@ -272,6 +272,8 @@ describe('relay: a duplicate is acknowledged only once its row is durable', () =
           preCutMax: {},
           firstStamps: {},
           receipts: {},
+          floor: 0,
+          passing: {},
         },
         ranges: {
           a: [
@@ -1099,5 +1101,144 @@ describe('relay: a failure hook that throws', () => {
     h.gates[1].resolve();
     await flush();
     expect(envSeqs(a.got)).toEqual([]);
+  });
+});
+
+describe('relay: an answer waiting for storage reaches a client that says hello again', () => {
+  const again = (a: { conn: RelayConnection }, origin: string): void =>
+    a.conn.receive({
+      t: 'hello',
+      room: 'r',
+      origin,
+      proto: MESH_PROTO_VERSION,
+      policyVersion: 0,
+      rid: nextRid(),
+    });
+  /** A write that cites one the room never had. */
+  const unfounded = (got: readonly ServerMsg[], origin: string, v: number) =>
+    envelope(got, origin, v, {
+      ops: [
+        {
+          kind: 'set',
+          path: ['k'],
+          next: v,
+          cites: [{ origin: 'nobody', hlc: { p: 1, l: 0 } }],
+          epoch: 0,
+        },
+      ],
+    });
+  /** What a connection heard, but for who came and went: welcomes, answers, echoes. */
+  const kinds = (got: readonly ServerMsg[]): string[] =>
+    got
+      .filter((m) => m.t !== 'member')
+      .map((m) => (m.t === 'drop' ? `${m.version} ${m.reason}` : m.t));
+  const settle = async (gates: readonly Gate[]): Promise<void> => {
+    for (const gate of gates) gate.resolve();
+    await flush();
+  };
+  const refusing = (row: 'gated' | 'void' = 'gated') =>
+    harness({ commit: 'void', row, cuts: true });
+
+  it('on the same connection: the refusal once, then the welcome', async () => {
+    const h = refusing();
+    const a = h.join('a');
+    a.send(unfounded(a.got, 'a', 1));
+    again(a, 'a');
+    await flush();
+    expect(kinds(a.got)).toEqual(['welcome']);
+    await settle(h.rowGates);
+    expect(kinds(a.got)).toEqual(['welcome', '1 citation', 'welcome']);
+  });
+
+  it('after two more hellos, and one under another origin in between: still once', async () => {
+    const h = refusing();
+    const a = h.join('a');
+    a.send(unfounded(a.got, 'a', 1));
+    again(a, 'other');
+    again(a, 'a');
+    again(a, 'a');
+    await settle(h.rowGates);
+    expect(kinds(a.got)).toEqual(['welcome', '1 citation', 'welcome']);
+  });
+
+  it('an acknowledgement of a resend the same', async () => {
+    const h = harness();
+    const a = h.join('a');
+    const e = envelope(a.got, 'a', 1);
+    a.send(e);
+    a.send(e);
+    again(a, 'a');
+    await settle(h.gates);
+    expect(kinds(a.got)).toEqual(['welcome', '1 duplicate', 'welcome']);
+  });
+
+  it('a write of an older data shape the same', async () => {
+    const h = harness();
+    const a = h.join('a');
+    const b = h.join('b');
+    b.send(envelope(b.got, 'b', 1, { seed: true, schemaVersion: 2 }));
+    a.send(envelope(a.got, 'a', 1, { schemaVersion: 1 }));
+    again(a, 'a');
+    await settle(h.gates);
+    expect(kinds(a.got)).toEqual(['welcome', '1 schema', 'welcome']);
+  });
+
+  it('not under another origin: the seat it was for is gone', async () => {
+    const h = refusing();
+    const a = h.join('a');
+    a.send(unfounded(a.got, 'a', 1));
+    again(a, 'other');
+    await settle(h.rowGates);
+    expect(kinds(a.got)).toEqual(['welcome', 'welcome']);
+  });
+
+  it('not on another connection: the write is sent again there, and answered', async () => {
+    const h = refusing();
+    const a = h.join('a');
+    const e = unfounded(a.got, 'a', 1);
+    a.send(e);
+    const next = h.join('a');
+    next.send(e);
+    await settle(h.rowGates);
+    expect(kinds(a.got)).toEqual(['welcome', 'reject']);
+    expect(kinds(next.got)).toEqual(['welcome', '1 citation']);
+    expect(h.rowGates).toHaveLength(1);
+  });
+
+  it('not once the connection is gone', async () => {
+    const h = refusing();
+    const a = h.join('a');
+    a.send(unfounded(a.got, 'a', 1));
+    again(a, 'a');
+    a.conn.disconnect();
+    await settle(h.rowGates);
+    expect(kinds(a.got)).toEqual(['welcome']);
+  });
+
+  it('an echo is not sent beside it: the welcome holds the write, and says it was taken', async () => {
+    for (const isBehind of [true, false]) {
+      const h = harness();
+      const a = h.join('a');
+      a.send(envelope(a.got, 'a', 1));
+      await settle(h.gates);
+      a.send(envelope(a.got, 'a', 2));
+      const held = isBehind ? { seq: 1, instance: instanceOf(a.got) } : {};
+      a.conn.receive({
+        t: 'hello',
+        room: 'r',
+        origin: 'a',
+        proto: MESH_PROTO_VERSION,
+        policyVersion: 0,
+        rid: nextRid(),
+        ...held,
+      });
+      await settle(h.gates);
+      expect(kinds(a.got)).toEqual(['welcome', 'env', 'welcome']);
+      const w = a.got.at(-1);
+      if (w?.t !== 'welcome') throw new Error('no welcome');
+      if (w.mode === 'delta') expect(w.envs.map((e) => e.version)).toEqual([2]);
+      else expect(w).toMatchObject({ receipts: { a: [[1, 2]] } });
+      expect(w.mode).toBe(isBehind ? 'delta' : 'snapshot');
+    }
   });
 });

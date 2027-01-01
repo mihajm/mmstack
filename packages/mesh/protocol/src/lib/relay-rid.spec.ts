@@ -247,6 +247,8 @@ describe('relay: a hydrated checkpoint at seq 0', () => {
           preCutMax: {},
           firstStamps: {},
           receipts: {},
+          floor: 0,
+          passing: {},
         },
       }),
     ).toBe(true);

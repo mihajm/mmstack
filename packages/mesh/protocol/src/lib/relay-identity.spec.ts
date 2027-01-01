@@ -274,9 +274,12 @@ describe('an envelope is admitted only under the origin its connection said hell
     expect(commits).toEqual(['tab-a@1', 'tab-a@2']);
     const late = h.open('late');
     late.hello();
-    const w = late.welcome() as { ranges?: object; receipts?: object };
+    const w = late.welcome() as { ranges?: object };
     expect(Object.keys(w.ranges ?? {})).toEqual(['tab-a']);
-    expect(Object.keys(w.receipts ?? {})).toEqual(['tab-a']);
+    const { generation } = saved.state() as {
+      generation: { receipts: object };
+    };
+    expect(Object.keys(generation.receipts)).toEqual(['tab-a']);
   });
 
   it('after a restart from the saved state, the owner writes that version without a duplicate', () => {

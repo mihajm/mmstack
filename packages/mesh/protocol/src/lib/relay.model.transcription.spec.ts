@@ -72,8 +72,9 @@ import {
  * the model):
  *  - one release of one answer: the relay releases every releasable answer in one microtask drain, so a
  *    release and a drain are one step and nothing falls between two releases.
- *  - an answer queued to a member who left (or was ejected, or said hello again on its connection) is not
- *    delivered: the model's abstraction counts it, the relay checks membership at release.
+ *  - an answer queued to a member who left (or was ejected) is not delivered: the model's abstraction counts
+ *    it, the relay checks membership at release. To a member that said hello again on its connection every
+ *    drop is delivered; its earlier welcome and its echoes are not, as the later welcome holds what they say.
  *  - a migration cut that raises the version by one and admits nothing: the relay raises a version only
  *    through a migration envelope, which is admitted, ends emptiness and cuts with `discard` (an
  *    empty room stays empty: that has no case in the code). The generator's migration flag is dropped.
@@ -995,9 +996,17 @@ class World {
     return false;
   }
 
-  // the relay delivers nothing queued to a member who left, was ejected or said hello again (NON-COVERAGE)
+  // the relay delivers nothing queued to a member who left or was ejected (NON-COVERAGE)
   private dropMember(m: string): void {
     this.fifo.delete(m);
+  }
+  // to one that said hello again it delivers the drops alone: the new welcome holds the rest
+  private joinAgain(m: string): void {
+    const drops = (this.fifo.get(m) ?? []).filter(
+      (e) => e.kind === 'answer' && e.reason !== 'admitted',
+    );
+    if (drops.length) this.reached.add('join:dropWaiting');
+    this.fifo.set(m, drops);
   }
 
   // the relay answers delta from its journal, which holds admissions only: the host hands back every
@@ -1209,7 +1218,7 @@ class World {
       (forget || !c.known ? {} : { inst: c.known.inst, seq: c.known.seq });
     if (!this.cur()) this.newLineage('gen', true, 0);
     const g = this.cur() as SGen;
-    if (this.members.has(m)) this.dropMember(m);
+    if (this.members.has(m)) this.joinAgain(m);
     this.members.add(m);
     const seq = this.seqAt(this.rows.length);
     if (g.lin.from !== undefined && hello.seq === g.lin.from)
@@ -2689,6 +2698,7 @@ const REACHED = [
   'seedVersionless:admitted',
   'seedVersionless:admittedAboveZero',
   'seedVersionless:seeded',
+  'join:dropWaiting',
   'restore:helloOldSeq',
   'seedAbove:admitted',
   'seedAbove:afterCut',
@@ -2857,6 +2867,8 @@ const emptyAtOne = (): RoomSnapshot => ({
     preCutMax: {},
     firstStamps: {},
     receipts: {},
+    floor: 0,
+    passing: {},
   },
 });
 

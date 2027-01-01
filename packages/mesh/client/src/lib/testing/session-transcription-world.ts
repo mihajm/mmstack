@@ -362,6 +362,7 @@ const REASON_VERDICT: Record<UnstoredReason, Verdict> = {
   order: 'order',
   compacting: 'compacting',
   incompatible: 'discarded',
+  expired: 'discarded',
 };
 
 type StoredBatch = {

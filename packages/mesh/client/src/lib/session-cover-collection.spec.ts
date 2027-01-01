@@ -2,6 +2,7 @@ import {
   createRegisterStore,
   createRelay,
   MESH_PROTO_VERSION,
+  type Dot,
   type Hlc,
   type RegisterStore,
   type RelayConnection,
@@ -76,10 +77,18 @@ type Reach = {
   barred: number;
   cuts: number;
   refused: number;
+  forged: number;
 };
 
-/** `forged`: also probe a cite no honest writer makes (teeth: the comparison must see it). */
-function run(seed: number, steps: number, forged = false) {
+/**
+ * `forged`: also probe cites no honest writer makes. `'overcollected'` probes them against a store
+ * that collects one stamp above what the evidence bounds (teeth: the comparison must see it).
+ */
+function run(
+  seed: number,
+  steps: number,
+  forged?: 'collected' | 'overcollected',
+) {
   const r = rng(seed * 104729 + 7);
   const relay = createRelay({ policy: { verifyCitations: true } as never });
   let clock = 0;
@@ -92,6 +101,7 @@ function run(seed: number, steps: number, forged = false) {
     barred: 0,
     cuts: 0,
     refused: 0,
+    forged: 0,
   };
   const fail = (what: string) => {
     if (differences.length < 3) differences.push(`seed ${seed}: ${what}`);
@@ -288,8 +298,8 @@ function run(seed: number, steps: number, forged = false) {
     if (r() < 0.6) send(x, env);
   };
 
-  // a cite below the cited origin's first stamp, at a register where the uncollected store still
-  // holds that origin's superseded value: covered there, not once the value is collected
+  // two cites at a register where the uncollected store still holds a superseded value the other one
+  // let go: below the cited origin's first stamp, and at a watermark above everything it wrote
   const probeForged = (x: Client) => {
     const held = new Set(
       x.col
@@ -298,29 +308,38 @@ function run(seed: number, steps: number, forged = false) {
           reg.siblings.map((sib) => `${reg.path.join('/')} ${sib.origin}`),
         ),
     );
+    const cites = (path: readonly Key[], dot: Dot): OpEnvelope => ({
+      proto: OP_PROTO_VERSION,
+      instance: x.instance ?? '',
+      origin: x.origin,
+      writer: x.origin,
+      version: x.version + 1,
+      hlc: { p: clock + 1, l: 0 },
+      policyVersion: 0,
+      ops: [{ kind: 'set', path, next: 0, cites: [dot], epoch: 0 }],
+    });
     for (const reg of x.never.checkpoint()) {
-      for (const sib of reg.siblings) {
-        if (sib.origin === x.origin || x.gen.preCutMax[sib.origin]) continue;
-        if (held.has(`${reg.path.join('/')} ${sib.origin}`)) continue;
-        const probe: OpEnvelope = {
-          proto: OP_PROTO_VERSION,
-          instance: x.instance ?? '',
-          origin: x.origin,
-          writer: x.origin,
-          version: x.version + 1,
-          hlc: { p: clock + 1, l: 0 },
-          policyVersion: 0,
-          ops: [
-            {
-              kind: 'set',
-              path: reg.path,
-              next: 0,
-              cites: [{ origin: sib.origin, hlc: { p: 0, l: 1 } }],
-              epoch: 0,
-            },
-          ],
-        };
-        compare(x, probe);
+      for (const { origin } of reg.siblings) {
+        if (origin === x.origin || x.gen.preCutMax[origin]) continue;
+        if (held.has(`${reg.path.join('/')} ${origin}`)) continue;
+        reach.forged++;
+        compare(x, cites(reg.path, { origin, hlc: { p: 0, l: 1 } }));
+
+        const last = boundOf(x)[origin];
+        const above = { p: last.p, l: last.l + 1 };
+        const marked = cites(reg.path, { origin, hlc: above });
+        const [never, col] = [x.never, x.col].map((store) => {
+          const copy = createRegisterStore();
+          copy.load(store.checkpoint());
+          copy.ingest({ ...marked, origin: 'forger' });
+          return copy;
+        });
+        col.settle(
+          forged === 'overcollected'
+            ? { ...boundOf(x), [origin]: above }
+            : boundOf(x),
+        );
+        compare({ ...x, never, col }, marked);
         return;
       }
     }
@@ -356,6 +375,7 @@ describe('the replay pre-check over a register store that collects at the write'
       barred: 0,
       cuts: 0,
       refused: 0,
+      forged: 0,
     };
     for (let seed = 1; seed <= 60; seed++) {
       const out = run(seed, 160);
@@ -371,10 +391,20 @@ describe('the replay pre-check over a register store that collects at the write'
     expect(reach.uncovered + reach.refused).toBeGreaterThan(0);
   });
 
-  it('teeth: a cite no honest writer makes is answered differently once its register is collected', () => {
+  it('answers a cite no honest writer makes the same as well', () => {
+    let forged = 0;
+    for (let seed = 1; seed <= 60; seed++) {
+      const { differences, reach } = run(seed, 160, 'collected');
+      expect(differences).toEqual([]);
+      forged += reach.forged;
+    }
+    expect(forged).toBeGreaterThan(50);
+  });
+
+  it('teeth: a store that collects above what the evidence bounds is told apart', () => {
     let seen = 0;
     for (let seed = 1; seed <= 60 && seen === 0; seed++)
-      if (run(seed, 160, true).differences.length) seen++;
+      if (run(seed, 160, 'overcollected').differences.length) seen++;
     expect(seen).toBeGreaterThan(0);
   });
 });

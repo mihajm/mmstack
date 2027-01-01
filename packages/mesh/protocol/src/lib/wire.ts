@@ -231,6 +231,13 @@ export type HelloMsg = {
    * must be a non-empty string, or the hello is rejected `'malformed'`.
    */
   readonly instance?: string;
+  /**
+   * This client keeps its journal in memory: its origin is gone when its page is. A relay with
+   * `compaction.origins` may then drop what it keeps of the origin once it has been silent for the
+   * configured number of cuts. Absent: the origin has a saved outbox and is kept. A client says it
+   * in every hello, and what an origin is never changes.
+   */
+  readonly passing?: true;
 };
 
 export type ClientEnvMsg = {
@@ -310,7 +317,11 @@ export type SnapshotState = GenerationFields & {
   readonly wm: Readonly<Record<string, number>>;
   /** The first stamp admitted from each origin in this generation, as of the welcome's seq. */
   readonly firstStamps: Readonly<Record<string, Hlc>>;
-  /** Admitted versions per origin over the lineage, carried across cuts (see {@link Receipts}). */
+  /**
+   * The versions of the origin the welcome is sent to that the lineage admitted, carried across cuts
+   * (see {@link Receipts}); empty when it admitted none. No other origin is named: a stored record
+   * carries them all.
+   */
   readonly receipts: Receipts;
   /** This generation's admitted-version ranges per origin, as of the welcome's seq. */
   readonly ranges: Readonly<Record<string, readonly VersionRange[]>>;
@@ -346,6 +357,14 @@ export type WelcomeMsg = {
    * creation. A pending write of this lineage at index `i` continues here iff `i >= replayBase`.
    */
   readonly replayBase: number;
+  /**
+   * The index below which the room no longer answers for a passing origin it holds no receipts of
+   * (see {@link HelloMsg.passing}): a passing client that holds a generation of this lineage below
+   * it, whose origin the welcome carries no receipts for, and that has a sent write with no answer,
+   * sends none of its pending writes again. 0, or absent from a relay that never drops: nothing
+   * expires.
+   */
+  readonly floor?: number;
   /** No envelope was ever admitted in this lineage: a marked seed would be admitted. */
   readonly empty: boolean;
   /** The room's current data shape. */
@@ -443,7 +462,7 @@ export type SettledMsg = {
  * The relay's answer for an envelope it neither echoed nor ejected: sent to the submitting
  * connection only, never broadcast. `'generation'` and `'order'` go out at once; every other
  * reason stands for committed state and is released behind everything the room has not released
- * yet. `'duplicate'` is an acknowledgement: the room's lineage already holds that (origin,
+ * yet, also to a client that said hello again on that connection in the meantime. `'duplicate'` is an acknowledgement: the room's lineage already holds that (origin,
  * version).
  * The others refuse an honest writer: `'generation'` (written in another room generation),
  * `'schema'` (a data shape older than the room's), `'order'` (a version below the origin's
@@ -525,7 +544,9 @@ export type GenerationFields = {
   readonly extent: Readonly<Record<string, Readonly<Record<string, Hlc>>>>;
   /**
    * Per origin, the highest stamp the room held before the cut (seed dots included): a cited dot
-   * at or below it is pre-cut and answered by `extent` alone.
+   * at or below it is pre-cut and answered by `extent` alone. A stored record carries every origin.
+   * A welcome carries the origin it is sent to and every origin with a trace in the registers (a
+   * sibling or a watermark) or the extent it carries: nothing asks for another one's.
    */
   readonly preCutMax: Readonly<Record<string, Hlc>>;
 };
@@ -547,6 +568,18 @@ export type GenerationState = GenerationFields & {
   readonly seq: number;
   readonly firstStamps: Readonly<Record<string, Hlc>>;
   readonly receipts: Receipts;
+  /**
+   * See {@link WelcomeMsg.floor}. A host that builds the record from its parts has to carry it: a
+   * room restored without it takes a write it had taken before a second time. A record stored before
+   * this existed has none, and is read as 0.
+   */
+  readonly floor: number;
+  /**
+   * Per passing origin (see {@link HelloMsg.passing}), the index of the latest generation it was
+   * admitted in, as of the last cut (its first admission before that). A record stored before this
+   * existed has none.
+   */
+  readonly passing: Readonly<Record<string, number>>;
 };
 
 /**

@@ -410,6 +410,8 @@ the default. Return a **promise** and the relay holds everything that carries th
 echo, the `'duplicate'` answer to a resend of it, and any
 welcome answered while it is in flight) until the promise resolves. Presence, signal, direct, membership and ejection are not document state and always
 pass immediately.
+An answer that waited also reaches a client that said hello again on the same connection in the
+meantime. On a new connection the client sends the write again, and that is answered there.
 
 ```ts
 const relay = createRelay({
@@ -504,15 +506,48 @@ ride on the envelope: a nonce announced in welcomes alone cannot stop an envelop
 flight or a persisted outbox restored after the cut.
 
 **What grows.** Collection bounds what a room keeps per path. What it keeps per origin is not
-collected: `ranges`, `settled`, `receipts` and the generation's stamps hold one entry for every origin
-that ever wrote in the room, and a cut empties some of them and never `receipts` or `preCutMax`. They
-are in every checkpoint and in every snapshot welcome. With the 36-character origins the client mints
-and one write from each, an origin adds about 330 bytes of JSON to a checkpoint and 265 to a snapshot
-welcome; after a cut, about 180 and 110. So a room that a thousand origins wrote in answers a
-newcomer with about 270 kB, or 110 kB after a cut, however small its document is. An origin that only
-reads adds nothing. This release has no way to drop an entry: a write of that origin that comes late
-could not be told from a new one. Keep the number of origins low instead: a client that keeps its
-origin over reloads (an `outbox` in `@mmstack/mesh`) stays one entry for good.
+collected unless you ask for it (below): `ranges`, `settled`, `receipts` and the generation's stamps
+hold one entry for every origin that ever wrote in the room, and a cut empties some of them and never
+`receipts` or `preCutMax`. Every checkpoint carries all of them. A snapshot welcome carries less: the `receipts`
+of the origin it is sent to and of no other, and `preCutMax` for that origin and for the origins
+with a trace in what the welcome sends (a value or a watermark in the registers, or a name in the
+`extent`). The rest of what it carries per origin is of the current generation and is empty after a
+cut. With the 36-character origins the client mints and one write from each, an origin adds about
+330 bytes of JSON to a checkpoint and 220 to a snapshot welcome. After a cut it adds about 180 to a
+checkpoint. To a welcome it then adds nothing if none of its values is left in the document, and
+otherwise about 65 beside the value and its name in the `extent`. So right after a cut the welcome
+of a newcomer follows the size of the document, and the checkpoint follows the number of origins
+that ever wrote. An origin that only reads adds nothing. A client that keeps its origin over reloads
+(an `outbox` in `@mmstack/mesh`) stays one entry for good; the ones that pile up have none, a new
+origin for every page load and every agent seat.
+
+`compaction: { origins: { afterCuts: 8 } }` drops those. A client without an outbox says so in its
+hello, and at a cut the room forgets such an origin once more than `afterCuts` cuts have passed since
+the generation of its last write and no write of it stands in the document any more (what it wrote
+can live on inside a later write of somebody else, as an item of a list does). The price: a tab with
+no outbox that was offline across more than `afterCuts` cuts loses the writes it had not heard back
+about, with whatever it wrote since, and is told (`'expired'` in its `unstored`). Origins with an
+outbox are kept for good, so they still add up.
+
+- It is off by default. `afterCuts` is an integer of 1 or more; anything else means off.
+- A cut is not a unit of time. A room that is cut every minute passes 8 of them in 8 minutes, so
+  choose the number from how often your rooms are cut and how long a tab may be offline. Being
+  connected is not enough to be safe at 1: a client whose write crossed two quick cuts can miss the
+  first one. Use 1 in tests only.
+- It is one-way for a room. The `floor` in the generation record and in every welcome says which
+  clients were away for too long, and it stays when you raise the number or turn the option off. A
+  relay from before the option does not read it and would let a forgotten write in a second time, so
+  do not serve a room that dropped an origin with an older release.
+- **Store the generation record whole.** The room remembers what it forgot in `generation.floor`, and
+  who has no outbox in `generation.passing`. A host that copies the record field by field must copy
+  these two: a room restored without its `floor` takes a write a second time, and what somebody
+  deleted is back for everybody. A host that rebuilds a cut's record from its rows takes both from
+  the record of the generation before, and for each origin listed in `passing` that wrote in the
+  generation the cut closed, sets the number to that generation's index.
+- A room rebuilt from a checkpoint older than an origin's first write does not know that the origin
+  had no outbox, and keeps it.
+- A client that is not `@mmstack/mesh`, such as a script that writes under a new origin each time,
+  has to send `passing: true` in its hello, or it is kept for good.
 
 `relay.unload(room)` is the other half of the same contract: it drops a quiescent room from
 memory, so a relay serving thousands of them holds only the ones somebody is in. It refuses a

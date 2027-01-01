@@ -361,7 +361,8 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * the handle could not start, with `'cleared'` after `clearOutbox()`, and with `'schema'` when this client's data shape is older than the
    * room's. While a conflict is held it rejects at once with `conflict: <cause>`; a terminal reason
    * wins. A write the relay refused rejects the calls pending when its answer is saved with
-   * `refused: <reason>`; a later call does not wait for it. The barrier to await before publishing
+   * `refused: <reason>`; a later call does not wait for it (`refused: expired` is no answer of the
+   * relay: the room may or may not have that write). The barrier to await before publishing
    * something that must contain every edit; `synced()` is a connection indicator, not a save
    * barrier.
    *
@@ -416,9 +417,11 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
   /**
    * Own writes that are not in the room and never will be, in the order they were made: refused by
    * the relay, discarded with a room generation, or saved offline and no longer sendable by this
-   * boot (`'incompatible'`). Each entry holds the write, so it can be offered again, its reason, and
-   * `dismiss()`, which removes it. An entry is listed once its answer is saved and stays listed
-   * across reboots until its dismissal is saved. Empty before the outbox has loaded.
+   * boot (`'incompatible'`). One reason says less: `'expired'` is a write of a handle without an
+   * outbox that was away for more cuts than the room keeps an origin for; it is not sent again, and
+   * the room may or may not have it. Each entry holds the write, so it can be offered again, its
+   * reason, and `dismiss()`, which removes it. An entry is listed once its answer is saved and stays
+   * listed across reboots until its dismissal is saved. Empty before the outbox has loaded.
    */
   readonly unstored: Signal<readonly UnstoredWrite[]>;
   /** The room's compaction state as the relay last announced it; undefined before any notice. */
@@ -1038,6 +1041,7 @@ export function meshSync<T extends object>(
     session = meshSession({
       room: opt.room,
       writer: opt.writer,
+      passing: memory,
       transport: opt.transport,
       sync,
       journal,

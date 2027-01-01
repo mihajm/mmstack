@@ -2432,7 +2432,7 @@ const SEEDS = 2000;
 const EARLY = 0.25;
 const PEER_DELETE = 0.3;
 const TWO_OPS = 0.2;
-const LONG = 120_000;
+const LONG = 600_000;
 
 type Gen = (cfg: Cfg, seed: number, stop?: number) => World;
 

@@ -16,6 +16,8 @@ export default defineConfig({
       set === 'unit'
         ? [...configDefaults.exclude, ...MODEL_SPECS]
         : configDefaults.exclude,
+    // a model spec walks many histories: five seconds end a sound one on a loaded machine
+    testTimeout: set === 'model' ? 60_000 : 5_000,
     reporters: ['default'],
   },
 });

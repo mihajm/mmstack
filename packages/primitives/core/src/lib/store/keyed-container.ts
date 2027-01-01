@@ -458,6 +458,13 @@ export type SelfKeyedContainer<T extends object, E extends object = T> = Omit<
  * A key names one element for good: never give a removed element's key to a new element, or a
  * concurrent edit to the old one lands in the new one. Mint keys that cannot come back (an id, not
  * a name, a date or a counter that restarts).
+ *
+ * Moving an element to ANOTHER container is a remove plus an insert, and nothing ties the two
+ * writes together. Two peers that move one element to different containers at once leave it in both.
+ * So does undoing a move after a peer edited the element in its new place: the undo puts the old one
+ * back and leaves the edited one. When that matters, keep the elements in one container and store
+ * the place as a field of the element, so a move is one write; or remove all but one of the copies
+ * by a rule every peer shares.
  */
 export function keyedContainer<T extends object>(config: {
   key: (value: T) => string;

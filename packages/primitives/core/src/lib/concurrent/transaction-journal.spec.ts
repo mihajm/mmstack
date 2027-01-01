@@ -20,6 +20,7 @@ import { createTransaction } from './transaction';
 import {
   createTransactionJournal,
   type JournaledTransaction,
+  type TransactionJournalEntry,
 } from './transaction-journal';
 
 // ─── real-only pins: limits and the defaults taken where the semantics are silent ────────
@@ -651,61 +652,156 @@ describe('createTransactionJournal: the node identity of a tracked signal', () =
  * entry the journal did not hand out is refused, never located by a search that can miss.
  */
 describe('createTransactionJournal: cost per entry and entry identity', () => {
-  const N = 50_000;
-  const timed = (fn: () => void): number => {
-    const t0 = performance.now();
-    fn();
-    return performance.now() - t0;
+  type ChainNode = { prev: ChainNode | null; next: ChainNode | null };
+  /** What an undo could walk: the links of the chain, and the entries of the transaction. */
+  type Walked = {
+    readonly lines: readonly { readonly node: ChainNode }[];
+    readonly owner: { entries: Set<unknown> };
   };
 
-  it('restore of 50k entries on one target takes under 100 ms', () => {
-    const journal = createTransactionJournal();
-    const x = journal.track(signal(0));
-    const txn = journal.begin();
-    for (let i = 1; i <= N; i++) txn.set(x, i);
-    expect(timed(() => txn.restore())).toBeLessThan(100);
-    expect(untracked(x)).toBe(0);
-    expect(journal.isHeld(x)).toBe(false);
+  /** Calls `visited` each time a link's neighbor is read. */
+  const watchLinks = (first: ChainNode, visited: () => void): void => {
+    let node: ChainNode | null = first;
+    while (node) {
+      const following: ChainNode | null = node.next;
+      for (const side of ['prev', 'next'] as const) {
+        let at = node[side];
+        Object.defineProperty(node, side, {
+          get: () => {
+            visited();
+            return at;
+          },
+          set: (to: ChainNode | null) => {
+            at = to;
+          },
+        });
+      }
+      node = following;
+    }
+  };
+
+  /** Every method that may walk the set counts as a walk over the whole of it; so does a new set. */
+  const watchEntries = (
+    log: Walked['owner'],
+    visited: (n: number) => void,
+  ): void => {
+    const watched = (set: Set<unknown>): Set<unknown> => {
+      for (const name of Reflect.ownKeys(Set.prototype)) {
+        const method: unknown = Object.getOwnPropertyDescriptor(
+          Set.prototype,
+          name,
+        )?.value;
+        if (typeof method !== 'function') continue;
+        if (['constructor', 'has', 'add', 'delete'].some((k) => k === name))
+          continue;
+        Object.defineProperty(set, name, {
+          value: (...args: unknown[]) => {
+            visited(set.size);
+            return Reflect.apply(method, set, args);
+          },
+        });
+      }
+      return set;
+    };
+    let entries = watched(log.entries);
+    Object.defineProperty(log, 'entries', {
+      get: () => entries,
+      set: (to: Set<unknown>) => {
+        visited(to.size);
+        entries = watched(to);
+      },
+    });
+  };
+
+  /**
+   * How many links and entries `run` visits, from the chain and the transaction of `first` on. A
+   * count and not a time: a ratio of times goes red on a busy machine with nothing wrong.
+   */
+  const visits = (first: TransactionJournalEntry, run: () => void): number => {
+    let seen = 0;
+    const { lines, owner } = first as unknown as Walked;
+    watchLinks(lines[0].node, () => {
+      seen++;
+    });
+    watchEntries(owner, (n) => {
+      seen += n;
+    });
+    run();
+    return seen;
+  };
+
+  const linearIn = (cost: (n: number) => number) => {
+    const small = cost(1_000) / 1_000;
+    const large = cost(10_000) / 10_000;
+    expect(small).toBeGreaterThan(0);
+    // per entry: linear stays where it is, quadratic goes up tenfold
+    expect(large).toBeLessThan(1.1 * small);
+  };
+
+  it('restore of many entries on one target visits a number of links and entries linear in them', () => {
+    linearIn((n) => {
+      const journal = createTransactionJournal();
+      const x = journal.track(signal(0));
+      const txn = journal.begin();
+      for (let i = 1; i <= n; i++) txn.set(x, i);
+      const seen = visits(txn.entries()[0], () => txn.restore());
+      expect(untracked(x)).toBe(0);
+      expect(journal.isHeld(x)).toBe(false);
+      return seen;
+    });
   });
 
-  it('undoing 50k entries one by one, oldest first, takes under 100 ms', () => {
-    const journal = createTransactionJournal();
-    const x = journal.track(signal(0));
-    const txn = journal.begin();
-    for (let i = 1; i <= N; i++) txn.set(x, i);
-    const all = txn.entries();
-    expect(timed(() => all.forEach((entry) => txn.undo(entry)))).toBeLessThan(
-      100,
-    );
-    expect(untracked(x)).toBe(0);
-    expect(txn.entries()).toEqual([]);
+  it('undoing many entries one by one, oldest first, visits a number of links and entries linear in them', () => {
+    linearIn((n) => {
+      const journal = createTransactionJournal();
+      const x = journal.track(signal(0));
+      const txn = journal.begin();
+      for (let i = 1; i <= n; i++) txn.set(x, i);
+      const all = txn.entries();
+      const seen = visits(all[0], () => {
+        for (const entry of all) txn.undo(entry);
+      });
+      expect(untracked(x)).toBe(0);
+      expect(txn.entries()).toEqual([]);
+      return seen;
+    });
   });
 
-  it('an undo does not rescan visitor links: anchor, N visitors, 2,000 append/undo cycles — the cost is flat in N', () => {
+  it('an undo does not rescan the links before it: anchor, N known and N visitor links, 100 append/undo cycles visit the same number whatever N is', () => {
     const cycles = (n: number): number => {
       const journal = createTransactionJournal();
       const x = journal.track(signal(0));
       const anchor = journal.begin();
       anchor.set(x, -1);
-      for (let i = 0; i < n; i++) x.set(i);
+      for (let i = 0; i < n; i++) {
+        journal.write(x, i);
+        // two visitor writes in a row are one link
+        x.set(-i);
+        x.set(-i - 1);
+      }
+      expect(
+        journal.chainOf(x).filter((link) => link.kind === 'visitor'),
+      ).toHaveLength(n);
       const txn = journal.begin();
-      const t = timed(() => {
-        for (let i = 0; i < 2_000; i++) {
+      return visits(anchor.entries()[0], () => {
+        for (let i = 0; i < 100; i++) {
           txn.set(x, n + i);
           txn.undo(txn.entries()[0]);
         }
       });
-      // the rule changed: visitor writes in a row are one link, whatever n is
-      expect(
-        journal.chainOf(x).filter((link) => link.kind === 'visitor'),
-      ).toHaveLength(1);
-      return t;
     };
-    cycles(1_000); // warm-up
-    const small = Math.min(cycles(1_000), cycles(1_000));
-    const large = Math.min(cycles(50_000), cycles(50_000));
-    // Rescanning, the 50k runs cost ~30× the 1k ones (6 ms vs 191 ms); flat, about the same.
-    expect(large).toBeLessThan(5 * Math.max(small, 1));
+    expect(cycles(1_000)).toBe(cycles(10));
+  });
+
+  it('control: a walk over the chain is counted', () => {
+    const journal = createTransactionJournal();
+    const x = journal.track(signal(0));
+    const txn = journal.begin();
+    for (let i = 1; i <= 100; i++) txn.set(x, i);
+    const seen = visits(txn.entries()[0], () => {
+      expect(journal.chainOf(x)).toHaveLength(100);
+    });
+    expect(seen).toBe(100);
   });
 
   it('a copied entry is refused; the chain and the entries are untouched', () => {

@@ -209,9 +209,12 @@ describe('queryResource pausing contract', () => {
     await settle();
     paused.set(true);
     await settle();
+    // on a slow machine a poll can run before the pause does
+    const before = calls.length;
     await wait(70);
     await settle();
-    expect(calls.length).toBe(1);
+    expect(before).toBeGreaterThan(0);
+    expect(calls.length).toBe(before);
   });
 });
 

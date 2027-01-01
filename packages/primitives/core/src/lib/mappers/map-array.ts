@@ -61,7 +61,9 @@ export type MappedArray<U, K> = Signal<U[]> & {
  * its own last evaluation and now, or `null` when they kept their relative order. Inserts and
  * removals alone are not reorders (a prepend bumps every `index` but yields `null`). Its baseline
  * is its own last evaluation, shared by all its readers: changes it did not see fold into one
- * transition. Its first evaluation is `null`. Unread, nothing is computed for it.
+ * transition. Its first evaluation is `null`. Unread, nothing is computed for it. An entry that was
+ * destroyed and built again under its old key is not one that stayed, though it can have the same
+ * handle. A key that left and came back between two reads of the list kept its entry, so it stayed.
  *
  * @param source A `Signal<T[]>` or a function returning `T[]`.
  * @param mapFn Builds an entry from its item signal, index signal, raw key and handle.

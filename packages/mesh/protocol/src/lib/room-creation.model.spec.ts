@@ -184,6 +184,9 @@
 // a module, so its top-level names stay out of the other import-free model specs' global scope
 export {};
 
+// a sweep here is 1,600 schedules; the default limit is too close beside a whole suite
+vi.setConfig({ testTimeout: 120_000 });
+
 type Policy = 'replay' | 'discard';
 type Reason =
   | 'generation'

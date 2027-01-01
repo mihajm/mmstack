@@ -36,6 +36,7 @@
     "test-model": {
       "executor": "@nx/angular:unit-test",
       "options": {
+        "setupFiles": ["tools/vitest/model-time-limit.ts"],
         "include": ["**/*.model.spec.ts", "**/*.model.*.spec.ts"],
         "exclude": ["**/*.browser.spec.ts"]
       }

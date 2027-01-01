@@ -509,6 +509,90 @@ describe('mapArray — MA5 reorders', () => {
     );
   });
 
+  it('[PIN MA5 rebuilt] entries built again under their old keys are not survivors', () => {
+    for (const subject of ['mapArray', 'keyArray'] as const) {
+      const [a, b] = [user('a'), user('b')];
+      const source = signal([a, b]);
+      const key = (u: User) => u.id;
+      const list =
+        subject === 'mapArray'
+          ? mapArray(source, (item) => ({ item }), { key })
+          : keyArray(source, (item) => ({ item }), { key, order: true });
+      expect(list.reorders()).toBeNull();
+      const before: readonly unknown[] = list();
+      source.set([]);
+      list();
+      source.set([b, a]);
+      const after: readonly unknown[] = list();
+      expect(after.some((e) => before.includes(e))).toBe(false);
+      expect(list.reorders(), subject).toBeNull();
+      // and it is the baseline of the next one
+      source.set([a, b]);
+      expect(list.reorders(), subject).toEqual({
+        before: ['b', 'a'],
+        after: ['a', 'b'],
+      });
+    }
+  });
+
+  it('[PIN MA5 rebuilt] a key that left and came back between two reads of the list kept its entry', () => {
+    const [a, b] = [user('a'), user('b')];
+    const t = keyed([a, b]);
+    expect(t.list.reorders()).toBeNull();
+    const before = t.list();
+    t.source.set([]);
+    t.source.set([b, a]);
+    expect(t.list()).toEqual([before[1], before[0]]);
+    expect(t.list.reorders()).toEqual({
+      before: ['a', 'b'],
+      after: ['b', 'a'],
+    });
+  });
+
+  it('[PIN MA5 lag] the list read at every state and reorders at some: the survivors are the entries that stayed', () => {
+    type Row = { readonly handle: unknown };
+    const states = fc.array(
+      fc.record({
+        ids: fc.array(fc.constantFrom('a', 'b', 'c', 'd'), { maxLength: 5 }),
+        look: fc.boolean(),
+      }),
+      { minLength: 1, maxLength: 12 },
+    );
+    let rebuilt = 0;
+    fc.assert(
+      fc.property(states, (history) => {
+        const t = keyed([]);
+        expect(t.list.reorders()).toBeNull();
+        let prev: Row[] = t.list();
+        for (const { ids, look } of [...history, { ids: ['a'], look: true }]) {
+          t.source.set(ids.map((id) => user(id)));
+          const next: Row[] = t.list();
+          if (!look) continue;
+          const before = prev.filter((e) => next.includes(e));
+          const after = next.filter((e) => prev.includes(e));
+          if (
+            next.some(
+              (e) =>
+                !prev.includes(e) && prev.some((p) => p.handle === e.handle),
+            )
+          )
+            rebuilt++;
+          expect(t.list.reorders()).toEqual(
+            before.some((e, i) => e !== after[i])
+              ? {
+                  before: before.map((e) => e.handle),
+                  after: after.map((e) => e.handle),
+                }
+              : null,
+          );
+          prev = next;
+        }
+      }),
+      { numRuns: 300 },
+    );
+    expect(rebuilt).toBeGreaterThan(30);
+  });
+
   it('[PIN MA5 cost] unread, reorders adds no recompute and no key read: the same counts as keyArray without order', () => {
     const run = (subject: 'mapArray' | 'keyArray') => {
       let sourceRuns = 0;

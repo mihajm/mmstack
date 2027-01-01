@@ -77,7 +77,9 @@ export type toStoreOptions = {
    * `null`/`undefined`) levels: `'auto'` (an array for index keys, an object otherwise), an
    * explicit `'object'`/`'array'`, or a `() => container` factory. An explicit shape or factory
    * applies to the root container only (the factory returns the root's value); deeper unknown
-   * levels infer their shape from the key, as `'auto'` does. See {@link Vivify}.
+   * levels infer their shape from the key, as `'auto'` does. A level nobody read or wrote while
+   * it held a value is unknown too, so an earlier read can decide what a later write creates.
+   * See {@link Vivify}.
    */
   vivify?: Vivify;
   /**
@@ -710,7 +712,9 @@ export function store<T extends AnyRecord>(
      * `null`/`undefined`) levels: `'auto'` (an array for index keys, an object otherwise), an
      * explicit `'object'`/`'array'`, or a `() => container` factory. An explicit shape or factory
      * applies to the root container only (the factory returns the root's value); deeper unknown
-     * levels infer their shape from the key, as `'auto'` does. See {@link Vivify}.
+     * levels infer their shape from the key, as `'auto'` does. A level nobody read or wrote while
+     * it held a value is unknown too, so an earlier read can decide what a later write creates.
+     * See {@link Vivify}.
      */
     vivify?: Vivify;
     /**
@@ -748,7 +752,9 @@ export function mutableStore<T extends AnyRecord>(
      * `null`/`undefined`) levels: `'auto'` (an array for index keys, an object otherwise), an
      * explicit `'object'`/`'array'`, or a `() => container` factory. An explicit shape or factory
      * applies to the root container only (the factory returns the root's value); deeper unknown
-     * levels infer their shape from the key, as `'auto'` does. See {@link Vivify}.
+     * levels infer their shape from the key, as `'auto'` does. A level nobody read or wrote while
+     * it held a value is unknown too, so an earlier read can decide what a later write creates.
+     * See {@link Vivify}.
      */
     vivify?: Vivify;
     /**

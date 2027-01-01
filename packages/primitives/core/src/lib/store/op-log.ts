@@ -141,6 +141,31 @@ export type OpLog<T extends object> = {
   destroy(): void;
 };
 
+/** How many calls are in progress to code that is called for an answer only. */
+export type AskedCalls = { running: number };
+
+/** Runs `fn`, which may reach code that is called for an answer only, and counts it meanwhile. */
+export const whileAsked = <R>(calls: AskedCalls, fn: () => R): R => {
+  calls.running++;
+  try {
+    return fn();
+  } finally {
+    calls.running--;
+  }
+};
+
+/** An {@link OpLog} with what a replica built on it needs. Internal: not in the public api. */
+export type ReplicaLog<T extends object> = OpLog<T> & {
+  /** The value the last emission, apply or `moveBaseline` left off at. */
+  baseline(): T;
+  /** Moves the baseline alone: what differs from `root` afterwards is a pending write. */
+  moveBaseline(root: T): void;
+  /** Whether the source, read now, holds a write not taken up. Raises when it cannot be read. */
+  pending(): boolean;
+  /** Whether that write is there and the diff has not already raised on this very value. */
+  worthRetrying(): boolean;
+};
+
 function generateOrigin(): string {
   const c = globalThis.crypto;
   if (c?.randomUUID) return c.randomUUID();
@@ -433,6 +458,23 @@ export function opLog<T extends object>(
   source: WritableSignal<T>,
   opt?: CreateOpLogOptions,
 ): OpLog<T> {
+  const { subscribe, latest, flush, behind, apply, destroy } = createReplicaLog(
+    source,
+    opt,
+  );
+  return { subscribe, latest, flush, behind, apply, destroy };
+}
+
+/**
+ * {@link opLog} for a replica: `calls` is counted up around the code it calls for an answer, and
+ * `onRun` replaces the flush of the driver's run. Internal: not in the public api.
+ */
+export function createReplicaLog<T extends object>(
+  source: WritableSignal<T>,
+  opt?: CreateOpLogOptions,
+  replica?: { readonly calls: AskedCalls; readonly onRun: () => void },
+): ReplicaLog<T> {
+  const calls = replica?.calls ?? { running: 0 };
   const origin = opt?.origin ?? generateOrigin();
 
   const storeKind = (source as { [STORE_KIND]?: StoreKind })[STORE_KIND];
@@ -453,16 +495,26 @@ export function opLog<T extends object>(
   let destroyed = false;
   const subscribers = new Set<(batch: OpBatch, ctx?: EmitContext) => void>();
   const latest = signal<OpBatch | null>(null);
+  // the value a diff raised on: a retry would raise again until the source changes
+  let undiffable: { readonly root: T } | undefined;
+
+  const read = (): T => whileAsked(calls, () => untracked(source));
+  const moveBaseline = (root: T): void =>
+    whileAsked(calls, () => baseline.set(root));
+  const pending = (): boolean =>
+    !destroyed && !Object.is(read(), untracked(baseline));
 
   /** Diff now, emit if there's a delta, advance the baseline. */
   const flush = () => {
     if (destroyed) return;
-    const next = untracked(source);
+    const next = read();
     const from = untracked(baseline);
     if (Object.is(from, next)) return;
     const ops: StoreOp[] = [];
-    diffNode(from, next, [], ops, added, unit);
-    baseline.set(next);
+    undiffable = { root: next };
+    whileAsked(calls, () => diffNode(from, next, [], ops, added, unit));
+    undiffable = undefined;
+    moveBaseline(next);
     if (!ops.length) return; // fresh refs, equal values — spurious-write tolerance
     const batch: OpBatch = { origin, version: ++version, ops };
     latest.set(batch);
@@ -470,10 +522,12 @@ export function opLog<T extends object>(
     for (const cb of [...subscribers]) cb(batch, ctx);
   };
 
-  const run = () => {
-    source(); // track every commit…
-    untracked(flush); // …and emit the delta since the last flush
-  };
+  const run =
+    replica?.onRun ??
+    (() => {
+      source(); // track every commit…
+      untracked(flush); // …and emit the delta since the last flush
+    });
 
   // default driver is an Angular effect (needs an injector); a supplied driver runs injector-free
   // (the worker-side seam, e.g. microtaskOpLogDriver from @mmstack/worker/host)
@@ -498,9 +552,20 @@ export function opLog<T extends object>(
       if (!ops.length) return;
       // pending local writes must emit BEFORE the baseline advances past them
       flush();
-      const root = applyOps(untracked(source), ops); // one atomic root, structural-shared
-      source.set(root);
-      baseline.set(root); // an applied batch never echoes
+      whileAsked(calls, () => {
+        const root = applyOps(untracked(source), ops); // one atomic root, structural-shared
+        source.set(root);
+        baseline.set(root); // an applied batch never echoes
+      });
+    },
+    baseline: () => untracked(baseline),
+    moveBaseline,
+    pending,
+    worthRetrying: () => {
+      if (destroyed) return false;
+      const root = read();
+      if (undiffable && Object.is(root, undiffable.root)) return false;
+      return !Object.is(root, untracked(baseline));
     },
     destroy: () => {
       destroyed = true;

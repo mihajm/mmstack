@@ -4,6 +4,7 @@ import { createStoreContext, store } from '@mmstack/primitives/core';
 import {
   createWorkerHost,
   storeFrontierEquals,
+  UNKNOWN_FRONTIER,
   type WorkerEnvelope,
 } from '@mmstack/worker/host';
 import { describe, expect, it } from 'vitest';
@@ -59,7 +60,7 @@ describe('workerStore over a hand-driven link', () => {
     expect(replica.status()).toBe('resolved');
   });
 
-  it('an echo acknowledges only its own write', async () => {
+  it('an answer settles only its own write, and a relayed envelope settles none', async () => {
     const { replica, link } = linked();
     await link().pump();
     let first = false;
@@ -69,16 +70,18 @@ describe('workerStore over a hand-driven link', () => {
     link().deliver('up');
     link().deliver('up');
     await link().task();
-    link().deliver('down');
-    await link().task();
-    expect(first).toBe(true);
-    expect(second).toBe(false);
-    link().deliver('down');
-    await link().task();
-    expect(second).toBe(true);
+    const land = async (type: WorkerEnvelope['type']) => {
+      expect(link().deliver('down')?.type).toBe(type);
+      await link().task();
+      return [first, second];
+    };
+    expect(await land('store:answer')).toEqual([true, false]);
+    expect(await land('store:sync')).toEqual([true, false]);
+    expect(await land('store:answer')).toEqual([true, true]);
+    expect(await land('store:sync')).toEqual([true, true]);
   });
 
-  it('an envelope the replica rejects moves neither the value nor the frontier', async () => {
+  it('an envelope the replica rejects leaves the value, and the replica asks for a checkpoint', async () => {
     const { owned, host, replica, link } = linked();
     await link().pump();
     owned.user.age.set(50);
@@ -87,12 +90,17 @@ describe('workerStore over a hand-driven link', () => {
       WorkerEnvelope,
       { type: 'store:sync' }
     >;
-    const before = replica.applied();
     link().client.onmessage?.({
       data: { ...frame, env: { ...frame.env, proto: 999 } },
     });
-    expect(replica.applied()).toEqual(before);
     expect(replica.value()?.user.age).toBe(36);
+    expect(replica.applied()).toEqual(UNKNOWN_FRONTIER);
+    expect(link().up.map((m) => m.type)).toEqual(['store:subscribe']);
+    await link().pump();
+    expect(replica.value()?.user.age).toBe(50);
+    expect(
+      storeFrontierEquals(host.frontiers['app'](), replica.applied()),
+    ).toBe(true);
   });
 
   it('shows reloading through a re-hydrate after the connection drops', async () => {

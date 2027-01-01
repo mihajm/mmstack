@@ -1,6 +1,7 @@
 import type { WritableSignal } from '@angular/core';
 import {
   createWorkerHost,
+  PROTO_VERSION,
   type CreateWorkerHostOptions,
   type WorkerHost,
   type WorkerEnvelope,
@@ -260,7 +261,11 @@ export function createTestMesh(
         return undefined;
       },
       hello: () =>
-        clientSide.postMessage({ type: 'hello', proto: 1, clientId: id }),
+        clientSide.postMessage({
+          type: 'hello',
+          proto: PROTO_VERSION,
+          clientId: id,
+        }),
       subscribe: (store) =>
         clientSide.postMessage({
           type: 'store:subscribe',

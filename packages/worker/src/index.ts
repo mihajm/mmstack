@@ -4,6 +4,7 @@ export {
   connectWorker,
   WorkerAbortError,
   WorkerCrashedError,
+  WorkerWriteRefusedError,
   type ConnectWorkerOptions,
   type WorkerManifest,
   type WorkerRef,
@@ -18,6 +19,7 @@ export {
 } from './lib/worker-resource';
 export {
   workerStore,
+  type WorkerStoreFailedWrite,
   type WorkerStoreOptions,
   type WorkerStoreRef,
 } from './lib/worker-store';

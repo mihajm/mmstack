@@ -3,6 +3,7 @@ import { createStoreContext, opLog, store } from '@mmstack/primitives/core';
 import {
   createWorkerHost,
   microtaskOpLogDriver,
+  PROTO_VERSION,
   type WorkerEnvelope,
   type WorkerPortLike,
 } from '@mmstack/worker/host';
@@ -96,7 +97,7 @@ describe('host dispose()', () => {
     expect(p.ofType('task:aborted')).toHaveLength(1);
 
     const before = p.posted.length;
-    p.send({ type: 'hello', proto: 1, clientId: 'c1' });
+    p.send({ type: 'hello', proto: PROTO_VERSION, clientId: 'c1' });
     p.send({ type: 'task:run', runId: 2, task: 'echo', input: 1 });
     app.count.set(5);
     host.flush();

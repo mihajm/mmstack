@@ -88,7 +88,7 @@ derived(user, 'name', { vivify: 'object' }).set('Ada');
 Proxies an object (or signal of an object) into a tree of `WritableSignal`s — one per property, lazily created and cached via `WeakRef`. Arrays expose indices as signals plus a `.length` signal and `Symbol.iterator`. Mutability propagates: if the root is a `MutableSignal`, every child is too.
 
 ```typescript
-import { store, mutableStore } from '@mmstack/primitives';
+import { inline, mutableStore, store } from '@mmstack/primitives';
 
 const state = store({
   user: { name: 'Alice', address: { city: 'NYC', zip: 10001 } },
@@ -101,10 +101,21 @@ state.tags[0](); // 'admin'
 state.tags.length(); // 2 (reactive)
 
 const settings = mutableStore({ notifications: { email: true } });
-settings.notifications.mutate((n) => {
+inline(settings.notifications, (n) => {
   n.email = false;
 });
 ```
+
+What the library adds to a store node is a function you import, so that a store holds as few names of its own as it can:
+
+| Function                 | What it does                                                                      | Replaces                  |
+| ------------------------ | --------------------------------------------------------------------------------- | ------------------------- |
+| `asReadonlyStore(store)` | A readonly view of a store that follows its writes                                | `store.asReadonlyStore()` |
+| `mutate(store, fn)`      | Changes a mutable node in place; `fn` returns the value                           | `store.mutate(fn)`        |
+| `inline(store, fn)`      | The same, for an `fn` that returns nothing                                        | `store.inline(fn)`        |
+| `isSettled(store)`       | Whether a synced store shows nothing that is still to be taken back (see `opSync`) |                           |
+
+The three methods in the last column still work, are deprecated, and go in a later version. `set`, `update` and `asReadonly` are Angular's own and stay. `mutate` and `inline` take a `mutable()` signal as well, and that signal keeps its two methods.
 
 **Autovivification (opt-in).** By default, a write through a `null`/`undefined` path is dropped. Pass `vivify` to create the missing intermediate containers instead:
 
@@ -126,7 +137,7 @@ Top-level array support isn't exposed yet — use `indexArray` / `mapArray` for 
 
 **Unions are fully supported by default.** A node may flip between array ↔ record ↔ primitive ↔ `null` freely: routing (`keys`/iteration/prototype) follows the live kind, and a child signal you grabbed **before** a flip stays correct after it — reads resolve against the new shape (`undefined` through a `null` parent, no throw) and writes copy by the container's live shape, so writing through a pre-flip child never turns an array into a plain object.
 
-> Reserved keys: `set`, `update`, `mutate`, `inline`, `asReadonly` and `asReadonlyStore` resolve to the signal's own methods, so record keys with those names aren't reachable as child stores — read them off the value (`s().set`) instead. `then` is an ordinary data key, and a store node is a function-valued proxy, so a node can look like a thenable: `await`, `Promise.resolve` or an async return would call its `then` child and never settle. Pass a store through a promise boxed, for example `return { store }`. In dev mode an awaited store rejects at once with an error that says to box it; in production it stays pending. `__proto__` is not a key a store can address: `s['__proto__']` reads `undefined`, and a write to it or beneath it is dropped (dev mode logs an error).
+> Reserved keys: `set`, `update`, `mutate`, `inline`, `asReadonly` and `asReadonlyStore` resolve to the signal's own methods, so record keys with those names aren't reachable as child stores — read them off the value (`s().set`) instead. `mutate`, `inline` and `asReadonlyStore` leave this list when the deprecated methods go. `then` is an ordinary data key, and a store node is a function-valued proxy, so a node can look like a thenable: `await`, `Promise.resolve` or an async return would call its `then` child and never settle. Pass a store through a promise boxed, for example `return { store }`. In dev mode an awaited store rejects at once with an error that says to box it; in production it stays pending. `__proto__` is not a key a store can address: `s['__proto__']` reads `undefined`, and a write to it or beneath it is dropped (dev mode logs an error).
 
 ### `extendStore` (scoped overlay)
 
@@ -158,7 +169,7 @@ A few release notes:
 
 - The scope inherits the parent's config (`vivify` / `noUnionLeaves`) and its injector-scoped proxy cache, so **both** inherited and local paths vivify when the parent was created with `vivify`. `extendStore` doesn't accept `vivify` / `noUnionLeaves` — they always come from the parent.
 - Reserved names — `asReadonlyStore` and the signal methods (`set` / `update` / `mutate` / `inline` / `asReadonly`) — shadow same-named data keys, as on any store.
-- `scope.asReadonlyStore()` returns a read-only **snapshot view** of the merge (reactive reads, no writes); it does not share sub-store identity.
+- `asReadonlyStore(scope)` returns a read-only **snapshot view** of the merge (reactive reads, no writes); it does not share sub-store identity.
 
 ### `forkStore`
 

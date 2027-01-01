@@ -9,6 +9,7 @@ import {
 import { recordsElsewhere, recordWrite } from './concurrent/active-transaction';
 import { isDerivation, type DerivedSignal } from './derived';
 import { isMutable, type MutableSignal } from './mutable';
+import { mutate } from './store/store-fns';
 
 /**
  * Options for {@link keepPrevious}: the signal options of the held value, plus
@@ -92,7 +93,7 @@ export function keepPrevious<T, P>(
         cnt++;
         try {
           recordWrite(target);
-          src.mutate(updater);
+          mutate(src, updater);
           untracked(persisted);
         } finally {
           cnt--;

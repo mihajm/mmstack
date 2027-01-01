@@ -28,6 +28,7 @@ import { isMutable, mutable, type MutableSignal } from '../mutable';
 import { toWritable } from '../to-writable';
 import { createVivify, isIndexProp, type Vivify } from '../util';
 import {
+  inlineNameOf,
   IS_STORE,
   isStore,
   PROXY_CACHE_TOKEN,
@@ -47,6 +48,7 @@ import {
 import { merge3 } from './fork-store';
 import { markAsLeaf } from './leaf';
 import { isOpaque } from './opaque';
+import { asReadonlyStore } from './store-fns';
 import {
   createFallbackOnChange,
   hasOwnKey,
@@ -416,7 +418,8 @@ export function toStore<T extends AnyRecord>(
       if (!isRecord(v) || !(prop in v)) return;
       return { enumerable: true, configurable: true };
     },
-    get(target: any, prop, receiver) {
+    get(target: any, key, receiver) {
+      const prop = inlineNameOf(key);
       if (typeof prop === 'symbol') {
         if (prop === IS_STORE) return true;
         if (prop === STORE_KIND)
@@ -537,7 +540,7 @@ function scopedStore(
     : kind === 'mutable'
       ? mutableStore(seed, options)
       : kind === 'readonly'
-        ? store(seed, options).asReadonlyStore()
+        ? asReadonlyStore(store(seed, options))
         : store(seed, options);
 
   const syncRoots = (): readonly object[] =>
@@ -587,7 +590,8 @@ function scopedStore(
 
   const scope: any = new Proxy(base, {
     apply: callNode,
-    get(target, prop) {
+    get(target, key) {
+      const prop = inlineNameOf(key);
       if (typeof prop === 'symbol') {
         if (prop === IS_STORE) return true;
         if (prop === STORE_KIND) return kind;

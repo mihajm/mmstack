@@ -46,6 +46,35 @@ export const STORE_KIND = Symbol('@mmstack/primitives::store/STORE_KIND');
 
 export type StoreKind = 'mutable' | 'writable' | 'readonly';
 
+/**
+ * @internal What `asReadonlyStore`, `mutate` and `inline` read off a store node. A symbol is never
+ * a data key, so a store needs no name of its own for them.
+ */
+export const STORE_READONLY: unique symbol = Symbol(
+  '@mmstack/primitives::store/STORE_READONLY',
+);
+
+/** @internal See {@link STORE_READONLY}. */
+export const STORE_MUTATE: unique symbol = Symbol(
+  '@mmstack/primitives::store/STORE_MUTATE',
+);
+
+/** @internal See {@link STORE_READONLY}. */
+export const STORE_INLINE: unique symbol = Symbol(
+  '@mmstack/primitives::store/STORE_INLINE',
+);
+
+const INLINE_NAMES: ReadonlyMap<symbol, string> = new Map<symbol, string>([
+  [STORE_READONLY, 'asReadonlyStore'],
+  [STORE_MUTATE, 'mutate'],
+  [STORE_INLINE, 'inline'],
+]);
+
+/** @internal The inline name a node answers a helper's symbol under, any other key as it is. */
+export function inlineNameOf(key: string | symbol): string | symbol {
+  return typeof key === 'symbol' ? (INLINE_NAMES.get(key) ?? key) : key;
+}
+
 export const SIGNAL_FN_PROP = new Set([
   'set',
   'update',

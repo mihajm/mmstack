@@ -2,6 +2,7 @@ import { linkedSignal } from '@angular/core';
 import { isOpaque } from './opaque';
 import { isRecord } from './predicates';
 import { toStore, type toStoreOptions } from './store';
+import { asReadonlyStore } from './store-fns';
 import type { SignalStore } from './types';
 
 /** Identity selector for keyed array reconciliation: a property name, or a function per item. */
@@ -131,5 +132,5 @@ export function projection<T extends object>(
     },
   });
 
-  return toStore(root, storeOpt).asReadonlyStore() as SignalStore<T>;
+  return asReadonlyStore(toStore(root, storeOpt)) as SignalStore<T>;
 }

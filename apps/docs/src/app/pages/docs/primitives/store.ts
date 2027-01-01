@@ -26,8 +26,10 @@ import { DocSection } from '../../../layout/doc-section';
         <docs-code [code]="storeEx" lang="ts" />
         <p>
           <code>mutableStore</code> is the same, backed by a
-          <code>MutableSignal</code>. Mutability propagates, so every child gets
-          <code>mutate</code> and <code>inline</code> too.
+          <code>MutableSignal</code>. Mutability propagates, so
+          <code>mutate(node, fn)</code> and <code>inline(node, fn)</code> change
+          any child in place too. The methods of the same names on a store node
+          are deprecated.
         </p>
         <docs-code [code]="mutableStoreEx" lang="ts" />
         <p>
@@ -58,10 +60,10 @@ import { DocSection } from '../../../layout/doc-section';
         </p>
         <p>
           The names <code>set</code>, <code>update</code>, <code>mutate</code>,
-          <code>inline</code>, and <code>asReadonly</code> resolve to the
-          signal's own methods, so record keys with those names are not
-          reachable as child stores. Read them off the value
-          (<code>s().set</code>) instead.
+          <code>inline</code>, <code>asReadonly</code>, and
+          <code>asReadonlyStore</code> resolve to the node's own methods, so
+          record keys with those names are not reachable as child stores. Read
+          them off the value (<code>s().set</code>) instead.
         </p>
         <docs-demo title="Edit nested state, no spread">
           @defer (on viewport) {
@@ -280,11 +282,11 @@ state.user.address.zip.set(90210); // two-way write into the source
 state.tags[0]();                  // 'admin'
 state.tags.length();              // 2, reactive`;
 
-  protected readonly mutableStoreEx = `import { mutableStore } from '@mmstack/primitives';
+  protected readonly mutableStoreEx = `import { inline, mutableStore } from '@mmstack/primitives';
 
 const settings = mutableStore({ notifications: { email: true } });
 
-settings.notifications.mutate((n) => {
+inline(settings.notifications, (n) => {
   n.email = false;
 });`;
 

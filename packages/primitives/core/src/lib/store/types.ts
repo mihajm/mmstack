@@ -1,5 +1,6 @@
 import { type Signal, type WritableSignal } from '@angular/core';
 import { type MutableSignal } from '../mutable';
+import { type STORE_READONLY } from './internals';
 import { type LEAF } from './leaf';
 import { type OPAQUE, type UnwrapOpaque } from './opaque';
 
@@ -36,6 +37,30 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
  */
 export type Simplify<T> = { [K in keyof T]: T[K] } & {};
 
+/** @internal How a store that can be written gives its readonly view. */
+type ReadonlyView<T> = {
+  readonly [STORE_READONLY]: () => SignalStore<T>;
+  /**
+   * @deprecated Use `asReadonlyStore(store)`. A later version removes this one, so that a data key
+   * may have its name.
+   */
+  readonly asReadonlyStore: () => SignalStore<T>;
+};
+
+/** @internal A `MutableSignal` whose own two methods are on their way out of the store. */
+type InPlaceSignal<T> = WritableSignal<T> & {
+  /**
+   * @deprecated Use `mutate(store, updater)`. A later version removes this one, so that a data key
+   * may have its name.
+   */
+  mutate: MutableSignal<T>['mutate'];
+  /**
+   * @deprecated Use `inline(store, updater)`. A later version removes this one, so that a data key
+   * may have its name.
+   */
+  inline: MutableSignal<T>['inline'];
+};
+
 export type SignalArrayStore<T extends any[]> = Signal<T> & {
   readonly [index: number]: SignalStore<T[number]>;
   readonly length: Signal<number>;
@@ -43,14 +68,12 @@ export type SignalArrayStore<T extends any[]> = Signal<T> & {
 };
 
 export type WritableArrayStore<T extends any[]> = WritableSignal<T> & {
-  readonly asReadonlyStore: () => SignalArrayStore<T>;
   readonly [index: number]: WritableSignalStore<T[number]>;
   readonly length: Signal<number>;
   [Symbol.iterator](): Iterator<WritableSignalStore<T[number]>>;
 };
 
-export type MutableArrayStore<T extends any[]> = MutableSignal<T> & {
-  readonly asReadonlyStore: () => SignalArrayStore<T>;
+export type MutableArrayStore<T extends any[]> = InPlaceSignal<T> & {
   readonly [index: number]: MutableSignalStore<T[number]>;
   readonly length: Signal<number>;
   [Symbol.iterator](): Iterator<MutableSignalStore<T[number]>>;
@@ -86,9 +109,9 @@ export type SignalStore<T> = Signal<UnwrapOpaque<T>> &
         ? SignalArrayStore<NonNullable<T>>
         : SignalStoreObject<T>);
 
-export type WritableSignalStore<T> = WritableSignal<UnwrapOpaque<T>> & {
-  readonly asReadonlyStore: () => SignalStore<T>;
-} & (IsAny<T> extends true
+export type WritableSignalStore<T> = WritableSignal<UnwrapOpaque<T>> &
+  ReadonlyView<T> &
+  (IsAny<T> extends true
     ? WritableSignalStoreObject<T>
     : NonNullable<T> extends BaseType
       ? { readonly [LEAF]: () => boolean }
@@ -96,9 +119,9 @@ export type WritableSignalStore<T> = WritableSignal<UnwrapOpaque<T>> & {
         ? WritableArrayStore<NonNullable<T>>
         : WritableSignalStoreObject<T>);
 
-export type MutableSignalStore<T> = MutableSignal<UnwrapOpaque<T>> & {
-  readonly asReadonlyStore: () => SignalStore<T>;
-} & (IsAny<T> extends true
+export type MutableSignalStore<T> = InPlaceSignal<UnwrapOpaque<T>> &
+  ReadonlyView<T> &
+  (IsAny<T> extends true
     ? MutableSignalStoreObject<T>
     : NonNullable<T> extends BaseType
       ? { readonly [LEAF]: () => boolean }

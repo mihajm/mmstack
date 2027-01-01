@@ -9,6 +9,7 @@ import {
 } from '@angular/core';
 import { recordsElsewhere, recordWrite } from './concurrent/active-transaction';
 import { isMutable, type MutableSignal } from './mutable';
+import { mutate } from './store/store-fns';
 import { toWritable } from './to-writable';
 import {
   createVivify,
@@ -24,7 +25,7 @@ function createMutableArrayUpdater<T extends any[]>(
   vivifyFn: VivifyFn<T>,
 ) {
   return (next: T[number]) =>
-    source.mutate((cur) => {
+    mutate(source, (cur) => {
       const vivified = vivifyFn(cur, index);
       if (vivified === null || vivified === undefined) return vivified;
       vivified[index] = next;
@@ -52,7 +53,7 @@ function createMutableObjectUpdater<T extends object, TKey extends keyof T>(
   vivifyFn: VivifyFn<T>,
 ) {
   return (next: T[TKey]) =>
-    source.mutate((cur) => {
+    mutate(source, (cur) => {
       const vivified = vivifyFn(cur, key);
       if (vivified === null || vivified === undefined) return vivified;
       vivified[key] = next;
@@ -85,7 +86,7 @@ function createUpdaterFromSample<T, U>(
       const idx = key;
       return isMutable(source)
         ? (next: U) =>
-            (source as MutableSignal<any[]>).mutate((cur) => {
+            mutate(source as MutableSignal<any[]>, (cur) => {
               cur[idx] = next;
               return cur;
             })
@@ -99,7 +100,7 @@ function createUpdaterFromSample<T, U>(
 
     return isMutable(source)
       ? (next: U) =>
-          (source as MutableSignal<any>).mutate((cur) => {
+          mutate(source as MutableSignal<any>, (cur) => {
             cur[key] = next;
             return cur;
           })

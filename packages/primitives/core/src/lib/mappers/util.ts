@@ -4,6 +4,7 @@ import {
   isWritableSignal as assertion,
 } from '@angular/core';
 import { isMutable } from '../mutable';
+import { mutate } from '../store/store-fns';
 
 export function isWritableSignal<T>(
   value: Signal<T>,
@@ -27,7 +28,7 @@ export function createSetter<T>(
 
   if (isMutable(source))
     return (value, index) => {
-      source.mutate((arr) => {
+      mutate(source, (arr) => {
         arr[index] = value;
         return arr;
       });

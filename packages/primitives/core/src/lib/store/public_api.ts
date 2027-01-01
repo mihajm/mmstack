@@ -141,6 +141,8 @@ export {
   type toStoreOptions,
 } from './store';
 
+export { asReadonlyStore, inline, mutate } from './store-fns';
+
 export type {
   MutableSignalStore,
   SignalStore,

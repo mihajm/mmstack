@@ -1,5 +1,6 @@
 import { type WritableSignal } from '@angular/core';
 import { isMutable, type MutableSignal } from '../mutable';
+import { inline, mutate } from '../store/store-fns';
 
 /** @internal The write a face forwards. */
 export type FaceWrite = 'set' | 'update' | 'mutate' | 'inline';
@@ -55,8 +56,8 @@ export function writeFace<T>(
     (face as unknown as Record<symbol, unknown>)[key] = node[key];
   if (isMutable(sig))
     Object.assign(face, {
-      mutate: through<(value: T) => T>('mutate', (fn) => sig.mutate(fn)),
-      inline: through<(value: T) => void>('inline', (fn) => sig.inline(fn)),
+      mutate: through<(value: T) => T>('mutate', (fn) => mutate(sig, fn)),
+      inline: through<(value: T) => void>('inline', (fn) => inline(sig, fn)),
     });
   return face as unknown as WritableSignal<T>;
 }

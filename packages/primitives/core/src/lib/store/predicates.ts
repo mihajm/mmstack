@@ -7,6 +7,7 @@ import {
 import { type MutableSignal } from '../mutable';
 import { type Vivify, type VivifyFn } from '../util';
 import { isOpaque } from './opaque';
+import { mutate } from './store-fns';
 
 export function isWritableSignal<T>(
   value: Signal<T>,
@@ -108,7 +109,7 @@ export function createFallbackOnChange(
   };
 
   return isMutableSource
-    ? (newValue: any) => (target as MutableSignal<any>).mutate(write(newValue))
+    ? (newValue: any) => mutate(target as MutableSignal<any>, write(newValue))
     : (newValue: any) => target.update(write(newValue));
 }
 

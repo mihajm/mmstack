@@ -37,6 +37,11 @@ export const STORE_SYNC_ROOTS: unique symbol = Symbol(
   '@mmstack/primitives::store/STORE_SYNC_ROOTS',
 );
 
+/** @internal How `opSync` puts a store under the hold it was given. */
+export const HOLD_JOIN: unique symbol = Symbol(
+  '@mmstack/primitives::store/HOLD_JOIN',
+);
+
 /**
  * @internal Brand carrying a store's writability ('mutable' | 'writable' | 'readonly'), stamped
  * on every store proxy. Read by `extendStore` instead of re-deriving via `isWritableSignal`,

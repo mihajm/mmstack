@@ -150,8 +150,9 @@ const poisoned = (v: string) => v.includes('!');
 type Options = {
   /** exact = slice ownership + claims; zone = everything during a running body belongs to it */
   readonly attribution: 'exact' | 'zone';
-  /** owned = per-generation compare-and-restore + merge3 root; blind = first-touch pre, restored always */
-  readonly restore: 'owned' | 'blind';
+  /** owned = per-generation compare-and-restore + merge3 root, later entries told what was undone;
+   *  no-lift = the same, and they are not told; blind = first-touch pre, restored always */
+  readonly restore: 'owned' | 'no-lift' | 'blind';
   /** history = per-node guess history (live tier); snapshot = each guess restores what it covered;
    *  entry = a guess is a revert-always ledger entry written live, no history */
   readonly guessRule: 'history' | 'snapshot' | 'entry';
@@ -235,8 +236,11 @@ type LEntry = {
   readonly target: Target;
   readonly pre: Cell | Tree;
   mine: Cell | Tree | undefined;
+  /** transaction.model `back` and `left`: `pre` and `mine` without the writes undone since */
+  back: Cell | Tree;
+  left: Cell | Tree | undefined;
   open: boolean;
-  readonly prev: LEntry | undefined;
+  prev: LEntry | undefined;
 };
 
 /** Guess history, transcribed from optimistic.model.spec.ts `GuessEntry` / `GuessState`. */
@@ -423,6 +427,8 @@ class World {
   };
   /** oracle: every ledger entry ever recorded */
   readonly allEntries: LEntry[] = [];
+  /** the entries an abort took back: they are out of every later one's way */
+  readonly undone = new Set<LEntry>();
   /** hold-seed's registry: the entries a reader can still consult, pruned at hold boundaries */
   registry: LEntry[] = [];
   /** hold-seed `prune`: entries at or below the lowest stretch start of any held scope are dead */
@@ -642,6 +648,8 @@ class World {
       target,
       pre: this.truthGet(target),
       mine: undefined,
+      back: this.truthGet(target),
+      left: undefined,
       open: true,
       prev: cur,
     };
@@ -654,14 +662,46 @@ class World {
   finalize(e: LEntry): void {
     if (!e.open) return;
     e.open = false;
-    e.mine = this.truthGet(e.target);
+    e.mine = e.left = this.truthGet(e.target);
   }
-  /** One atomic compare-and-restore. */
+  /** One atomic compare-and-restore, and the later entries told (transaction.model `lift`). */
   undo(e: LEntry): void {
+    this.restoreEntry(e);
+    this.undone.add(e);
+    if (this.opt.restore !== 'owned') return;
+    const later = this.allEntries.filter(
+      (l) => l.target === e.target && l.seq > e.seq && !this.undone.has(l),
+    );
+    const above = later.find((l) => l.prev === e);
+    if (above) above.prev = e.prev;
+    const without = (
+      was: LEntry['left'],
+      v: LEntry['left'],
+      to: LEntry['left'],
+    ) =>
+      e.target === ROOT
+        ? (merge3(was, v, to) as Tree)
+        : this.same(e.target, was as Cell, v as Cell)
+          ? to
+          : v;
+    let was = e.left;
+    let to: LEntry['left'] = e.back;
+    for (const l of later) {
+      if (was === to) return; // written over: nothing of it is left above
+      const back = without(was, l.back, to) as Cell | Tree;
+      was = l.back;
+      to = l.back = back;
+      if (l.open) return;
+      const left = without(was, l.left, to);
+      was = l.left;
+      to = l.left = left;
+    }
+  }
+  restoreEntry(e: LEntry): void {
     const cur = this.truthGet(e.target);
     const owned = this.owner.get(e.target) === e;
     if (e.target === ROOT && this.opt.restore !== 'blind') {
-      const next = merge3(e.mine, cur, e.pre) as Tree;
+      const next = merge3(e.left, cur, e.back) as Tree;
       if (next !== cur) this.truthSet(ROOT, next);
     } else if (
       this.opt.restore === 'blind' ||
@@ -669,7 +709,7 @@ class World {
         e.target !== ROOT &&
         this.same(e.target, cur as Cell, e.mine as Cell))
     ) {
-      this.truthSet(e.target, e.pre);
+      this.truthSet(e.target, this.opt.restore === 'blind' ? e.pre : e.back);
     }
     if (owned) {
       if (e.prev) this.owner.set(e.target, e.prev);
@@ -1642,7 +1682,7 @@ class World {
       const w = this.truthWrites.find(
         (x) => x.key === k && (isSig ? x.s === a.s : x.v === a.v),
       );
-      if (w && !this.alive(w)) this.bump('T3-resurrections');
+      if (w && !this.alive(w)) this.bad.add('T3-undone-comes-back');
       else this.bad.add('T3-ideal');
     }
     // T4: live tier visibility, phantoms, no guess in an undo log
@@ -2172,7 +2212,6 @@ describe('composition model: theorems over generated traces (1500 uniform + 1500
     reaches(s, {
       'T3-effective-aborts': 3000,
       'T3-yields': 1000,
-      'T3-resurrections': 0,
       'L-equal-value': 0,
     });
   });
@@ -2235,6 +2274,11 @@ describe('composition model, killed alternatives: each breaks the theorem it wou
     expect(Object.keys(theorem(alt({ restore: 'blind' }), 'T3'))).toContain(
       'T3-undid-other',
     );
+  });
+  it('later writers are not told what was undone: an aborted write comes back (T3)', () => {
+    expect(Object.keys(theorem(alt({ restore: 'no-lift' }), 'T3'))).toEqual([
+      'T3-undone-comes-back',
+    ]);
   });
   it('blind snapshot guesses (each guess restores what it covered): resurrect a settled guess (T4)', () => {
     const t4 = theorem(alt({ guessRule: 'snapshot' }), 'T4');
@@ -2629,18 +2673,20 @@ describe('composition pins: T4 both tiers, the two-order case under undo and can
     }
   });
 
-  it('a guess as a revert-always ledger entry (no history) resurrects the older guess when the older body settles first', () => {
-    const w = W({ guessRule: 'entry' });
-    w.openBody('A');
-    w.openBody('B');
-    w.enter('A', () => w.guessLive('g0', '1'));
-    w.enter('B', () => w.guessLive('g0', '2'));
-    expect(w.txn('B').log[0].pre).toMatchObject({ v: '1', kind: 'guess' }); // B recorded A guess as its pre
-    w.bodyReturn('A'); // A's entry is not the owner: it yields
-    w.bodyReturn('B'); // B restores its pre: A's settled guess
-    expect(shown(w, 'g0')).toBe('1');
-    w.check();
-    expect([...w.bad]).toEqual(expect.arrayContaining(['T4-phantom']));
+  it('a guess as a revert-always ledger entry (no history) resurrects the older guess when the older body settles first, unless the newer entry is told', () => {
+    for (const restore of ['no-lift', 'owned'] as const) {
+      const w = W({ guessRule: 'entry', restore });
+      w.openBody('A');
+      w.openBody('B');
+      w.enter('A', () => w.guessLive('g0', '1'));
+      w.enter('B', () => w.guessLive('g0', '2'));
+      expect(w.txn('B').log[0].pre).toMatchObject({ v: '1', kind: 'guess' }); // B recorded A guess as its pre
+      w.bodyReturn('A'); // A's entry is not the owner: it yields
+      w.bodyReturn('B'); // B restores its pre: A's settled guess, or what stood under it
+      expect(shown(w, 'g0')).toBe(restore === 'no-lift' ? '1' : 'init:g0');
+      w.check();
+      expect(w.bad.has('T4-phantom')).toBe(restore === 'no-lift');
+    }
   });
 });
 

@@ -240,6 +240,56 @@ import { DocSection } from '../../../layout/doc-section';
         </p>
       </docs-section>
 
+      <docs-section title="Transactions on a synced store" id="hold">
+        <p>
+          A <a mmLink="/docs/primitives/transitions">transaction</a> that writes
+          a synced store sends each write as it is made, and an abort sends the
+          undo, so peers can see a change that is then taken back. Give the sync
+          a <code>transactionHold()</code> and the transaction is sent when it
+          ends well, as one envelope. An abort sends nothing.
+        </p>
+        <docs-code [code]="hold" lang="ts" />
+        <p>
+          Until it ends, the transaction's writes are shown here only. What
+          peers write meanwhile still comes in. A peer's edit of a value the
+          transaction has written stays hidden until the end, and then the merge
+          policy decides between the two.
+        </p>
+        <ul>
+          <li>
+            It adds about 15 KB (gzipped), so it is an option. Leave it out when
+            no transaction writes a synced store. Dev mode warns when one does,
+            and <code>hold: false</code> silences that.
+          </li>
+          <li>
+            Give every sync of one store the same hold,
+            <code>tabSync</code> beside <code>meshSync</code> for example. One
+            without it sends what the others keep back.
+          </li>
+          <li>
+            Your other edits are sent at once, unless they lie in something only
+            the transaction has put there, such as a field of a row it added.
+            Those wait for the end and fall with an abort.
+          </li>
+          <li>
+            <code>onLost</code> tells you of an edit that could not be kept: a
+            peer removed the place it was made in, or it fell with an abort.
+          </li>
+          <li>
+            What is kept back lives in memory. Closing the page before the
+            transaction ends loses it.
+          </li>
+        </ul>
+        <p>
+          <code>isHolding(store)</code> is <code>true</code> while something is
+          kept back, and <code>isSettled(store)</code> is <code>false</code> in
+          the rare case that the store still shows a write that has to be taken
+          back. Both are reactive, so a template can use them, and an app that
+          wants to line edits up while a transaction is open can build its own
+          queue on them.
+        </p>
+      </docs-section>
+
       <docs-section title="Undo in a synced store" id="undo">
         <p>
           <code>storeHistory(store, &#123; track: sync, policies &#125;)</code>
@@ -269,6 +319,19 @@ const prefs = tabSync(store({ theme: 'dark', sidebar: true }), { id: 'prefs' });
 
 // another tab toggling the sidebar and this tab changing the theme both survive
 prefs.theme.set('light');`;
+
+  protected readonly hold = `import { createTransaction, isHolding, opSync, transactionHold } from '@mmstack/primitives';
+
+const sync = opSync(todos, {
+  writer: userId,
+  hold: transactionHold({ onLost: (lost) => tell(lost) }),
+});
+
+const txn = createTransaction();
+txn.enter(() => todos.items[0].title.set('Draft'));
+
+isHolding(todos); // true: shown here, sent to nobody
+txn.clear();      // goes out as one envelope, txn.restore() takes it back`;
 
   protected readonly policies = `import { keyedArray, mergeThree, preserve } from '@mmstack/primitives';
 

@@ -38,6 +38,7 @@ import {
   type ResourceLike,
   type SyncedFork,
   type WritableSignalStore,
+  type TransactionHold,
 } from '@mmstack/primitives/core';
 import {
   meshSession,
@@ -185,6 +186,15 @@ export type MeshSyncOptions = {
    */
   readonly emit?: DiffOpsOptions;
   /**
+   * With `transactionHold()`, what a transaction writes on the store is kept back until the
+   * transaction ends, and nobody else sees a write that is aborted (forwarded to `opSync`). Absent: it is
+   * sent as it is made, with a warning in dev mode; `false`: the same with no warning. Every sync of a
+   * store wants the same. `acked` and `whenAcked()` wait for what is kept back; `isHolding(store)` tells
+   * it from what is on its way. What a transaction wrote before the boot had ended (`origin` is still
+   * null) is not kept back: it goes out as a plain edit, and an abort sends the undo.
+   */
+  readonly hold?: TransactionHold | false;
+  /**
    * Emit-side validation, symmetric with the relay's (tripwire honesty). A rule answers and does not
    * write the document (see `OpPolicy`).
    */
@@ -331,7 +341,8 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * loaded (what is pending is not known before), while a write waits for the room or for storage,
    * while a conflict is held (until it is discarded or written again), while the store shows a
    * change that is not sent, as a call that threw could not take it back (`isSettled(store)` reads
-   * `false` then), and for good once a write can no longer land: a write after an eject, or a write
+   * `false` then), while a transaction keeps a write back (see `hold`; after an abort it reads as if
+   * the write had not been made), and for good once a write can no longer land: a write after an eject, or a write
    * the emit-side policy rejected. After an eject it is `true` exactly when nothing was outstanding at the ejection
    * and nothing was written since. A close freezes it: it keeps the value it had at the close,
    * and a write after the close does not change it. After a storage failure or `clearOutbox()` it
@@ -353,6 +364,10 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * `refused: <reason>`; a later call does not wait for it. The barrier to await before publishing
    * something that must contain every edit; `synced()` is a connection indicator, not a save
    * barrier.
+   *
+   * What a transaction keeps back (see `hold`) is waited for too: until the transaction has ended and
+   * what it sent is acknowledged; an abort leaves nothing to wait for. So code inside a transaction
+   * must not await this before the transaction ends: it would wait for itself.
    */
   whenAcked(): Promise<void>;
   readonly peers: Signal<readonly MeshPeer[]>;
@@ -416,7 +431,8 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
   readonly generation: Signal<GenerationState | undefined>;
   /**
    * The member pressed (`true`) or released Compact: the client declares itself ready for a
-   * consensus cut whenever nothing it wrote is outstanding, re-declaring on every change. A
+   * consensus cut whenever nothing it sent is outstanding, re-declaring on every change. What a
+   * transaction keeps back does not count: it is stamped at the end, in the generation of then. A
    * reconnect or a new generation releases it.
    */
   declareReady(pressed: boolean): void;
@@ -484,7 +500,7 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * then. The promise settles as that `whenAcked()` does, after the close: resolved when
    * everything was acknowledged, rejected with its reason otherwise; when the close itself throws
    * (see `close()`), it rejects with that error, and the handle is closed all the same. Nothing
-   * times out: while offline it waits, so call `close()` when you have waited long enough, and the
+   * times out: while offline, or while a transaction keeps a write back (see `hold`), it waits, so call `close()` when you have waited long enough, and the
    * promise rejects with `'closed'`. Destroying the injector closes at once, as `close()` does.
    * When a write made before the call cannot be taken up because `emit.added` or a merge function
    * throws, the call itself throws and nothing is closed: call it again.
@@ -755,6 +771,9 @@ export function meshSync<T extends object>(
   // every journal this handle opened: the one it ran over, and each fresh one of a clear after it
   const ownInstances = new Set<string>();
 
+  // kept back by a transaction, or on its way out since that ended
+  const isKept = (): boolean => !!opt.hold && (sync.holding() || sync.behind());
+
   const acked = computed(() => {
     const s = state();
     if (s.lost !== undefined || s.wiped) return false;
@@ -762,7 +781,11 @@ export function meshSync<T extends object>(
     // what a call that raised left on the document is not sent at all
     if (s.answer !== null)
       return (
-        s.answer && (s.ended !== null || (!sync.behind() && sync.settled()))
+        s.answer &&
+        (s.ended === null
+          ? !sync.behind() && sync.settled() && !isKept()
+          : // after an eject a transaction can still write; a close froze the answer
+            s.ended.status === 'closed' || !isKept())
       );
     if (s.ended) return s.closedClean === true;
     if (s.phase !== 'open') return false;
@@ -979,6 +1002,7 @@ export function meshSync<T extends object>(
       policyVersion,
       injector,
       emit: opt.emit,
+      hold: opt.hold,
       emissionFloor: (path) => floorAt(journal.state(), path),
       onReject: (_env, reason) => {
         put({ droppedInvalid: now().droppedInvalid + 1 });
@@ -1022,6 +1046,7 @@ export function meshSync<T extends object>(
       ctx: opt.ctx,
       policyVersion,
       schemaVersion: opt.schemaVersion,
+      holds: !!opt.hold,
       // the recorded raw ops re-stamped against the current registers, as one new envelope
       reauthor: (intent) => sync.emitOps(intent.raws, { bump: intent.bump }),
       reconnect: opt.reconnect,
@@ -1224,7 +1249,7 @@ export function meshSync<T extends object>(
         if (!s) return;
         sync.flush();
         // asked by the engine itself, that flush does nothing
-        if (sync.behind()) untaken();
+        if (sync.behind() || isKept()) untaken();
       }, untaken),
       refresh,
       () => {

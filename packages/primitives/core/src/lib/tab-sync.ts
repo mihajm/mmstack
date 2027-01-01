@@ -20,6 +20,7 @@ import {
   type OpSyncCheckpoint,
   type OpSyncOptions,
 } from './store/op-sync';
+import type { TransactionHold } from './store/transaction-hold';
 
 // Join messages carry the op-protocol version alongside the envelopes' own: hydration ingests
 // register STATE, so an unversioned join lane would let mismatched peers pair silently and then
@@ -184,6 +185,7 @@ function storeTabSync(
     policies: opt.policies,
     injector,
     emit: opt.emit,
+    hold: opt.hold,
   });
   const { sync } = replica;
   const helloTimeoutMs = opt.helloTimeoutMs ?? 250;
@@ -590,6 +592,13 @@ export type StoreTabSyncOptions = SyncSignalOptions & {
   jitterMs?: number;
   /** How local writes are diffed into ops (forwarded to `opSync`; see `DiffOpsOptions`). Absent: as before. */
   emit?: DiffOpsOptions;
+  /**
+   * With `transactionHold()`, what a transaction writes on the store is kept back until the
+   * transaction ends, and nobody else sees a write that is aborted (forwarded to `opSync`). Absent: it is
+   * sent as it is made, with a warning in dev mode; `false`: the same with no warning. Every sync of a
+   * store wants the same.
+   */
+  hold?: TransactionHold | false;
 };
 
 /**

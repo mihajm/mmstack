@@ -64,9 +64,11 @@ type Entry = {
   readonly target: Sig;
   readonly seq: number;
   readonly pre: string;
+  /** `pre`, without the writes undone since */
+  back: string;
   mine: string | undefined;
   open: boolean;
-  readonly prev: Entry | undefined;
+  prev: Entry | undefined;
 };
 type Txn = {
   readonly id: Id;
@@ -139,6 +141,7 @@ class Model {
           target: n,
           seq: ++this.seqs,
           pre: this.vals.get(n) as string,
+          back: this.vals.get(n) as string,
           mine: undefined,
           open: true,
           prev: own,
@@ -158,11 +161,16 @@ class Model {
   private undo(e: Entry): void {
     const owned = this.owners.get(e.target) === e;
     if (owned && this.vals.get(e.target) === e.mine)
-      this.vals.set(e.target, e.pre);
+      this.vals.set(e.target, e.back);
     if (owned) {
       if (e.prev) this.owners.set(e.target, e.prev);
       else this.owners.delete(e.target);
+      return;
     }
+    const above = this.entries.find((l) => l.prev === e);
+    if (!above) return;
+    above.prev = e.prev;
+    if (above.back === e.mine) above.back = e.back;
   }
 
   // ─── bodies (composition.model lifecycle; a returned body settles at the next render) ──

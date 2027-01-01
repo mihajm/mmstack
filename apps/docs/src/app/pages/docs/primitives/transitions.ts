@@ -383,9 +383,10 @@ import { DocSection } from '../../../layout/doc-section';
           are still current: if a later transaction wrote the same signal in the
           meantime, the later value stays. For a store, the paths only the
           aborted transaction touched go back and the rest keep what is there
-          now. The limit is a value someone else calculated from the aborted one
-          and stored. Say A writes <code>x</code> and B stores
-          <code>twiceX</code> as twice that; when A aborts,
+          now. If the later transaction aborts as well, the signal goes back to
+          what it was before both. The limit is a value someone else calculated
+          from the aborted one and stored. Say A writes <code>x</code> and B
+          stores <code>twiceX</code> as twice that; when A aborts,
           <code>x</code> reverts and the stored <code>twiceX</code> stays as it
           is. A <code>computed(() =&gt; 2 * x())</code> has no such problem, it
           just recomputes from the reverted <code>x</code>.

@@ -5,9 +5,11 @@ import {
   every,
   EXTRA,
   faultsOf,
+  ITEM_KINDS,
   KINDS,
   MORE,
   NOT_THERE,
+  RENAMES,
   RULES,
   type Rules,
   SMALL,
@@ -23,7 +25,7 @@ vi.setConfig({ testTimeout: 3_600_000 });
 const LOST = 'a saved write is lost and named';
 
 describe('every history of four acts out of fifteen, ended both ways, keeps the promises', () => {
-  const [, keyed, unkeyed, again, elsewhere, leaf] = SMALL;
+  const [, keyed, unkeyed, again, elsewhere, leaf, renamed] = SMALL;
   const run = (k: (typeof SMALL)[number], over: Partial<Rules> = {}): Tally => {
     const t = every(k, { ...RULES, ...over });
     expect(faultsOf(t)).toEqual({});
@@ -48,6 +50,9 @@ describe('every history of four acts out of fifteen, ended both ways, keeps the 
   it('over a row put back under its key', () => {
     expect(counts(run(again))).toEqual([88_128, 10, 96, 92]);
   });
+  it('over rows given another key', () => {
+    expect(run(renamed).histories).toBe(359_680);
+  });
   it('over rows put elsewhere', () => {
     expect(counts(run(elsewhere))).toEqual([81_250, 284, 3098, 0]);
   });
@@ -57,7 +62,14 @@ describe('every history of four acts out of fifteen, ended both ways, keeps the 
 });
 
 describe('random histories keep the promises', () => {
-  const kinds = [...KINDS, ...MORE, ...DEEPER, ...EXTRA];
+  const kinds = [
+    ...KINDS,
+    ...MORE,
+    ...DEEPER,
+    ...EXTRA,
+    ...RENAMES,
+    ...ITEM_KINDS,
+  ];
   const sweeps = (n: number, rules: Rules, seed: number) => {
     for (const k of kinds)
       for (const how of ['end', 'mixed', 'abort'] as const)

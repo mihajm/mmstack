@@ -15,9 +15,11 @@
 //      transaction's and a plain one alike, is captured at the node written, with its conditions
 //      as they are at that moment. A peer's write that an intent hides from the author was not
 //      seen: nothing from the first hidden write of that register on is cited. What an older
-//      intent at a place hides is hidden under a later one there too. A move hides nothing, and a
-//      row put in under a key does not hide that a peer has taken out the row it stands over. What was pending when the first
-//      intent is made is one plain write
+//      intent at a place hides is hidden under a later one there too. A move hides a peer's move of
+//      its row: a change of the list that, read as rule 9 reads one, moves that row. A change that
+//      leaves the row among those that keep their order is not hidden by it. A row put in under a
+//      key does not hide that a peer has taken out the row it stands over. What was pending when
+//      the first intent is made is one plain write
 //   2  the projection is the base with the intents on it: each open transaction's intents, in the
 //      order they were made (rule 7 has one exception, a plain write that waits), applied to the
 //      base at their targets. A row put in, or moved, goes after the nearest of the rows before
@@ -28,7 +30,10 @@
 //      waits
 //   4  a plain write owns the change it makes. It is applied to the base as that change and
 //      published at once, under its author's conditions. It carries nothing of an intent, and
-//      leaves out nothing the base holds that its author did not take out
+//      leaves out nothing the base holds that its author did not take out. Where it puts a row in a
+//      list, or moves one, each row held there is put anew after the rows it is seen after then, but
+//      for those that were put or moved there later; so what is appended last stays last. The same
+//      when a transaction is published, for what others hold
 //   5  a plain write whose target the base has stands over an intent at that target and below it:
 //      the intent is gone there. A row put in or taken out under a key is at that key's target,
 //      so it stands over an older intent that put the row in, took it out, or edits it. A move is
@@ -54,21 +59,36 @@
 //      this document. When nothing it waits for does, it is owed: it is published before anything
 //      else that is owed (rule 6), `behind` is true until then, and a later abort takes nothing
 //      of it.
-//      KEYS. A key written on a row that intents of others are in takes the old row out and puts
-//      the row in as it is shown, under the new key. A plain write rides with those transactions,
-//      and a saved one waits for them; at the abort of one it falls, and is named. With no such
-//      intent in the row it is a write of a field. A later write in a row whose key an open
-//      transaction wrote is at the row the base has.
+//      KEYS. A write that gives a row of a list another key, by its key field or through the list,
+//      or a value of a record another name (rule 9), is a RENAME, and while it is held it takes
+//      hold of that list, or record. It needs every other transaction that holds something at or in
+//      there; a plain one that needs none is a write on the base like any other. Until it is
+//      published or dropped every write at or in there, by anyone but the transaction it is of,
+//      needs it: that write waits for what the rename waits for, and for the one it is of. A plain
+//      write there rides, whatever its target. So what needs it falls with it, at an abort of any
+//      of those, and is named.
+//      It is one change, in its place in the order: the key field written, or the value under its
+//      new name. So a later write finds the row by its new key, the old key is free for another
+//      row, a key that is there twice is told by content (rule 10), and what a peer writes in the
+//      row under its old key shows in it. Nothing written after it in there ends an older change
+//      there, takes the place of one, or is taken into one.
+//      Where two transactions need each other so, OWED says who goes first. A row that one puts in
+//      under a key the other's rename has yet to free has no place, and is named, with what is in
+//      it; a rename that has none takes what needs it with it; and a row put in before the other
+//      one gave its key to a second row stands beside that one. Where a value was written over under
+//      the name it was given, only the old name goes when the rename is published: the older value is
+//      not sent over the newer one. Renamed once more before that, the renames are named
 //      SEEN. An intent the author of the write did not see, one that was detached then, is left
 //      alone: it waits, and shows again over that write once the base has its target. An intent
 //      that the removal of another transaction hides was seen: the same author made both. One in
 //      what another transaction has put there and taken out again is detached
 //   6  a good end publishes the intents that survive as one envelope: each applied to the base as
-//      it is then, each under its own conditions. Inside one register they go as one write under
-//      the earliest view of them. A rider that an intent of the transaction lies in goes in that
+//      it is then, each under its own conditions. Inside one register they go as one write: what it
+//      cites is what the earliest view of them had seen, its epoch is the highest that any of them
+//      had observed, and it is bumped when one of them is. A rider that an intent of the transaction lies in goes in that
 //      envelope, before the intent, under its own conditions, and so does a rider that one lies
-//      in; the other riders go after it. An intent in a keyed row that is gone is published all
-//      the same: the row is put back as the base had it last under that key, at its last place, with
+//      in; the other riders go after it. An intent, or a rider, in a keyed row that is gone is
+//      published all the same, whatever else is held: the row is put back as the base had it last under that key, at its last place, with
 //      the edit on it, and the fold decides. Where that row has no place for the edit, its author's
 //      value is taken from the first step on the way that is gone. A delete of a field is an edit
 //      like any other. That is
@@ -95,7 +115,8 @@
 //      published; a rider that is ended so itself is named. Inside one transaction a later write
 //      ends the older intents at and below its target when it is made, a detached one too, and a
 //      detached removal above it: a transaction has seen everything it wrote. They are superseded:
-//      gone, not sent and not named. A move stays when its transaction then takes the moved row
+//      gone, not sent and not named. A row put in stays where a value is written over it that has
+//      no other place, as an item with no key: both are sent as one. A move stays when its transaction then takes the moved row
 //      out, for other rows may stand after it. A detached plain write that waits for that
 //      transaction is not its own: it waits on, and is applied after that write
 //   8  an abort removes the transaction's intents and its riders, and emits nothing. A rider that
@@ -106,8 +127,17 @@
 //      row carried along unchanged is no part of the change. So a plain leaf written where a
 //      record or an array was is two things: what was in there is taken out, and the leaf is put
 //      in. It stands over every intent in there (rules 5 and 7), and a later write in there ends
-//      it as it ends a removal. A record put where a leaf was is put in
-//   10 identity. A row is its key where the array has a key field and the key is there once.
+//      it as it ends a removal. A record put where a leaf was is put in.
+//      A write that takes a keyed row out of a list, or a field out of a record, and with it writes
+//      under another key, or name, of the same list, or record, a value that an intent of others
+//      had put into what goes out, at the same place in it, is read as that row, or value, under a
+//      new key: a rename (KEYS). Of several that go out it is the most alike, the earlier
+//      on a tie. A value put into another container is the app's own copy. A transaction that
+//      writes a list with a row under another key and nothing of an intent of others in it takes a
+//      row out and puts one in: no rename, and a plain row put in under the old key stands over it
+//   10 identity. A row is its key where the array has a key field and the key is there once. Its
+//      address holds what the replica calls it, too, and that is asked first: so it is met under a
+//      key it was given since, and beside another row that a peer has put in under its key.
 //      Any other row, one whose key an intent has made stand there twice too, is followed by its
 //      content: equal at its place, equal elsewhere, then the changed rows between two known ones.
 //      Where as many stand there as before they are paired in order; the base asks for a shared
@@ -117,11 +147,13 @@
 //      equal at its index is the same row again; at another index it is not. An address is never
 //      an index
 //   11 the rest. A scope inside a transaction gives its intents the scope's bump and frontier as
-//      their conditions. A snapshot is of the base. A hydrate sets the base, and the intents are
+//      their conditions. A frontier keeps with what was applied what was hidden when it was taken:
+//      per register, the first write of a peer that an intent hid then. A scope under it cites by
+//      that, whatever has ended since. A snapshot is of the base. A hydrate sets the base, and the intents are
 //      applied anew; of a write of a third replica that the snapshot lacks nothing is kept, and it
 //      is taken when it comes again. A destroy drops the open transactions as an abort does, then
 //      publishes what is owed; what is lost by that is named, a rider with it. `holding` is true exactly while an open transaction has a held write in this
-//      document. `behind` is true from a good end until its intents are published, and while a freed
+//      document, or a plain write waits for its end. `behind` is true from a good end until its intents are published, and while a freed
 //      plain write is owed; it is false for a plain write that waits for its own take-up. So while
 //      anything is held back, one of the two says so
 //   12 with no intent on the document the replica does what it does today
@@ -140,6 +172,10 @@
 //           is detached when they do not agree. Then it can be set aside and told again though no
 //           peer touched it, and the write that brought it back counts as hidden (P3: a write its
 //           author saw is left uncited)
+//   put     an item with no key that its own transaction writes over STANDS where it was put in; or
+//           GOES, and the value with it (P9: what was written does not read back)
+//   beside  a held row stands beside a row that goes out AS SEEN by who put that there; or AS MADE,
+//           and what was appended last shows before an older row that is held (P9)
 //   gone    a saved intent in a keyed row that is gone is PUBLISHED; or DROPPED and named (P6: it
 //           is not left to the fold)
 //   inside  a saved transaction with an intent in what another open one added is OWED; or that
@@ -166,7 +202,8 @@
 //   emptied a rider goes OUT once nothing it waits for holds anything; or it WAITS for their ends
 //           (P12: it is held back, and neither `holding` nor `behind` says so)
 // The other switches (`deep`, `needs`, `clears`, `inRider`, `back`, `met`, `alone`, `moves`,
-// `gap`, `rekey`, `last`, `list`, `ends`, `moot`) hold one sentence of the rules each. Their other sides lose a write, name
+// `gap`, `carried`, `renamer`, `behindRename`, `riderRow`, `frontier`, `moveHides`, `last`,
+// `list`, `ends`, `moot`) hold one sentence of the rules each. Their other sides lose a write, name
 // one that is not lost, or show another document than the one written; each has a pinned history.
 //
 // The promises, each a check with its number in the name of what it reports:
@@ -218,6 +255,11 @@
 // that no name tells of:
 //   - a plain write at or in what only an intent provides is undone when that transaction aborts.
 //     It is named, and not kept
+//   - while a transaction holds a rename in a list, an ordinary edit in any row of that list waits
+//     for it, and is dropped and named when that is aborted. The same in a record
+//   - a row that a transaction gives a new key while a peer edits it shows that edit, and is there
+//     twice in the end: under the new key, and with the peer's edit under the old one. Whoever gave
+//     the key had not seen the edit, and the fold tells rows by their key
 //   - a saved write that waits for another transaction is lost when the page closes with no
 //     destroy. An app that wants more than these two keeps a queue of its own, and it can, for
 //     `holding` and `behind` tell it when
@@ -227,7 +269,8 @@
 //     a plain row put in at the end shows, and goes out, before a row that is held there; and a
 //     row put after one that its own transaction then takes out goes to the front, also where a
 //     peer has put another row there since; a row put after one that is moved again since loses
-//     its place too
+//     its place too, and one put after a row that another transaction holds elsewhere goes where the
+//     base has that row
 //   - two transactions at one new place, each written in by the other: what the first to end
 //     lacks is named
 //   - a row one transaction took out is put back by a later saved write of another one in it, and
@@ -247,7 +290,8 @@
 //   - an array inside a row: it has no key and is compared like any other array, but no history
 //     here makes one; an array as the root
 //   - a write into a row that an array inside an older intent's value lacks is only counted
-//   - a key field written on a row with no intent of others in it, beside the pinned histories
+//   - keys written at random on both sides are judged by the weaker law of `World.weakly` alone:
+//     which of two rows under one key the fold keeps, and in what order, is not judged there
 //   - a fold of the app's own, a policy on a leaf, a key that is a function and not a field
 //   - the order of a record's keys; the order of rows after an abort is counted, not promised
 //   - a page that closes with no destroy while a saved transaction is owed: what is owed is gone
@@ -656,9 +700,9 @@ export const plain = (n: Node): Val => {
   return v;
 };
 
-/** A row as an address names it. */
+/** A row as an address names it: one with a key by its name, and where no row has that, by its key. */
 export type RowAt =
-  | { readonly key: Val }
+  | { readonly key: Val; readonly name?: number }
   | { readonly name: number }
   | { readonly index: number };
 export type Step = string | RowAt;
@@ -666,7 +710,8 @@ export type At = readonly Step[];
 
 export const find = (list: Rows, at: RowAt): number => {
   if ('index' in at) return at.index < list.rows.length ? at.index : -1;
-  if ('name' in at) return list.rows.findIndex((r) => r.name === at.name);
+  const named = list.rows.findIndex((r) => r.name === at.name);
+  if (named >= 0 || !('key' in at)) return named;
   const hits = list.rows.flatMap((r, i) =>
     r.key !== undefined && same(r.key, at.key) ? [i] : [],
   );
@@ -726,7 +771,15 @@ export type Where = {
   readonly alone: 'front' | 'end';
 };
 export type Edit =
-  | { readonly k: 'set'; readonly at: At; readonly v: Node }
+  | {
+      readonly k: 'set';
+      readonly at: At;
+      readonly v: Node;
+      /** A write of the key field of a row: the row gets another key. */
+      readonly rekeys?: boolean;
+    }
+  /** A value of a record gets another name. */
+  | { readonly k: 'rename'; readonly at: At; readonly to: string }
   | { readonly k: 'delete' | 'remove'; readonly at: At }
   | {
       readonly k: 'insert';
@@ -734,6 +787,8 @@ export type Edit =
       readonly name: number;
       readonly v: Node;
       readonly to: Where;
+      /** A rename published before it has given another row its key: it takes no place of that one. */
+      readonly beside?: boolean;
     }
   | {
       readonly k: 'move';
@@ -744,10 +799,19 @@ export type Edit =
 
 export const target = (e: Edit): At => {
   if (e.k === 'insert') return [...e.at, { name: e.name }];
+  if (e.k === 'rename') return [...e.at.slice(0, -1), e.to];
   return e.k === 'move' ? [...e.at, e.row] : e.at;
 };
 export const takesOut = (e: Edit): boolean =>
   e.k === 'delete' || e.k === 'remove';
+/** The list, or the record, a rename is in: it takes hold of all of it. */
+export const renamedIn = (e: Edit): At | undefined => {
+  if (e.k === 'rename') return e.at.slice(0, -1);
+  return e.k === 'set' && e.rekeys ? e.at.slice(0, -2) : undefined;
+};
+/** The registers a change writes. */
+export const registers = (e: Edit): string[][] =>
+  e.k === 'rename' ? [register(e.at), register(target(e))] : [register(e.at)];
 export const overwrites = (e: Edit): boolean => e.k === 'set' || takesOut(e);
 
 export const DETACHED = Symbol('detached');
@@ -801,7 +865,7 @@ export const applied = (tree: Node, e: Edit): Node | typeof DETACHED => {
       const key = keyIn(list.field, plain(e.v));
       const row = { name: e.name, key, v: e.v };
       const met = key === undefined ? -1 : find(list, { key });
-      if (met < 0) return putRow(list, row, e.to);
+      if (met < 0 || e.beside) return putRow(list, row, e.to);
       return new Rows(
         list.rows.map((r, i) => (i === met ? row : r)),
         list.field,
@@ -817,11 +881,24 @@ export const applied = (tree: Node, e: Edit): Node | typeof DETACHED => {
     });
   if (!e.at.length) return e.k === 'set' ? e.v : tree;
   const last = e.at[e.at.length - 1];
+  if (e.k === 'set' && e.rekeys)
+    return within(tree, e.at.slice(0, -2), (list) => {
+      const i =
+        list instanceof Rows ? find(list, e.at[e.at.length - 2] as RowAt) : -1;
+      if (i < 0) return DETACHED;
+      const { rows, field } = list as Rows;
+      const v = applied(rows[i].v, { k: 'set', at: [last], v: e.v });
+      if (v === DETACHED) return v;
+      const row = { ...rows[i], key: keyIn(field, plain(v)), v };
+      return new Rows(rows.with(i, row), field);
+    });
   return within(tree, e.at.slice(0, -1), (n) => {
     if (typeof last === 'string') {
       if (!isNodeRec(n)) return DETACHED;
       if (e.k === 'set') return { ...n, [last]: e.v };
-      const { [last]: _gone, ...others } = n;
+      if (e.k === 'rename' && !Object.hasOwn(n, last)) return DETACHED;
+      const { [last]: gone, ...others } = n;
+      if (e.k === 'rename') return { ...others, [e.to]: gone };
       return others;
     }
     if (!(n instanceof Rows)) return DETACHED;
@@ -858,6 +935,33 @@ export const alikeness = (a: Val, b: Val): number =>
     ? Object.keys(a).filter((k) => Object.hasOwn(b, k) && same(a[k], b[k]))
         .length
     : 0;
+
+/**
+ * Whether a value written holds, at the same place in it, one that was shown elsewhere and is of an
+ * intent: `clean` is what is there without the intents, `had` what the written place held before.
+ */
+export const carries = (
+  was: Slot,
+  clean: Slot,
+  now: Slot,
+  had: Slot,
+): boolean => {
+  if (was === ABSENT || now === ABSENT || same(was, clean)) return false;
+  const at = (v: Slot, k: string): Slot => (isRec(v) ? slot(v, k) : ABSENT);
+  if (isRec(was) && isRec(now) && Object.keys(was).length)
+    return Object.keys(was).some((k) =>
+      carries(slot(was, k), at(clean, k), slot(now, k), at(had, k)),
+    );
+  if (isArr(was) && isArr(now) && was.length) {
+    const has = (list: Slot, v: Val) =>
+      isArr(list) && list.some((x) => same(x, v));
+    return was.some((v) => !has(clean, v) && has(now, v) && !has(had, v));
+  }
+  return same(was, now) && !same(now, had);
+};
+
+/** A row, or a field, that goes out: as it was shown, and as it is without the work of others. */
+export type Out<K> = { readonly k: K; readonly was: Val; readonly clean: Slot };
 
 /** Old rows times new ones in a gap: past this they are paired in order. */
 export const GAP = 1024;
@@ -1046,8 +1150,18 @@ export type Rules = {
   readonly moves: 'one' | 'all';
   /** Rule 10: changed rows where their number changed are told by what they share, or are new. */
   readonly gap: 'likeness' | 'place';
-  /** Rule 5: a key written on a row an intent is in makes the row anew, or is a field like others. */
-  readonly rekey: 'as-row' | 'as-field';
+  /** Rule 9: a row, or a field, put in under another name by its container, or two writes. */
+  readonly carried: 'as-key' | 'copy';
+  /** Rule 5: a rename needs the transactions that hold something in its container, or none. */
+  readonly renamer: 'needs' | 'alone';
+  /** Rule 5: a write in the container of a held rename needs that rename, or not. */
+  readonly behindRename: 'needs' | 'alone';
+  /** Rule 6: a rider in a row that is gone is brought back as an intent is, or dropped. */
+  readonly riderRow: 'brought-back' | 'dropped';
+  /** Rules 1 and 11: what was hidden is part of a frontier, or is asked when the scope writes. */
+  readonly frontier: 'frozen' | 'at-write';
+  /** Rule 1: a move hides a peer's move of the same row, or hides nothing. */
+  readonly moveHides: 'moves' | 'nothing';
   /** Rule 6: a row is put back as the base had it last, or as the edit's author had it. */
   readonly last: 'as-last' | 'as-made';
   /** Rules 5 and 7: a list that goes takes the rows put in it and the moves with it, or not. */
@@ -1071,6 +1185,16 @@ export type Rules = {
   readonly undone: 'named' | 'unsaid';
   /** Rule 8: an abort sends nothing, or sends what it takes back. */
   readonly abort: 'silent' | 'sends';
+  /**
+   * Rule 7: an item that has no key and is written over by its own transaction stands where it was
+   * put in, or goes.
+   */
+  readonly put: 'stands' | 'goes';
+  /**
+   * Rule 4: what is held in a list stands beside a row that goes out as the author of that sees it,
+   * or as its own author put it.
+   */
+  readonly beside: 'as-seen' | 'as-made';
   /** Rule 9: a whole value written is read as a change, or is the change. */
   readonly whole: 'read' | 'as-written';
   /** Rule 10: a row is named by its key or its name, or every row by its index. */
@@ -1117,7 +1241,12 @@ export const RULES: Rules = {
   alone: 'front',
   moves: 'one',
   gap: 'likeness',
-  rekey: 'as-row',
+  carried: 'as-key',
+  renamer: 'needs',
+  behindRename: 'needs',
+  riderRow: 'brought-back',
+  frontier: 'frozen',
+  moveHides: 'moves',
   last: 'as-last',
   list: 'takes-all',
   ends: 'puts',
@@ -1133,6 +1262,8 @@ export const RULES: Rules = {
   destroy: 'publishes',
   scopes: 'kept',
   active: 'with-intents',
+  put: 'stands',
+  beside: 'as-seen',
 };
 
 // ── the replica ─────────────────────────────────────────────────────────────
@@ -1143,6 +1274,11 @@ export type Cond = {
   readonly seen: ReadonlyMap<string, number>;
   readonly epoch: number;
   readonly bump: boolean;
+  /** Of a frontier: per register what was observed before the first peer's write an intent hid. */
+  readonly hid?: readonly {
+    readonly path: readonly string[];
+    readonly cond: Cond;
+  }[];
 };
 export type Change = {
   readonly id: number;
@@ -1161,7 +1297,7 @@ export type Change = {
   };
   /** The held changes that were detached when it was made: its author did not see them. */
   readonly blind: ReadonlySet<number>;
-  /** Other transactions whose work its value was made of: it waits for them, and falls with them. */
+  /** Of an intent: the other transactions it needs by a rename. It falls with each of them. */
   readonly needs?: readonly number[];
   /** The act it belongs to, for the record. */
   readonly made: number;
@@ -1175,6 +1311,8 @@ export type Lost = {
   readonly at: readonly string[];
   /** The keyed row it is in was gone, or it was in what a transaction still open had added. */
   readonly was?: 'in a gone row' | 'in an open one';
+  /** `gone`: it had no place. `undone`: a later write ended it. `dropped`: it fell with an abort. */
+  readonly why: 'gone' | 'undone' | 'dropped';
 };
 export type Kind = 'today' | 'plain' | 'saved' | 'rider' | 'aborted';
 /** An envelope with what the checks want to know of it. */
@@ -1217,6 +1355,8 @@ export class Replica {
   /** A plain write not taken up yet, with no intent on the document. */
   pending: Rec | undefined;
   private pendingMade: number[] = [];
+  /** The rows that left while something was held: one that comes back is the same row (rule 10). */
+  private away: { path: string; i: number; was: Val; name: number }[] = [];
   held: Change[] = [];
   owed: number[] = [];
   readonly open = new Set<number>();
@@ -1234,7 +1374,6 @@ export class Replica {
   /** For the plant that leaves `behind` stuck: the good ends so far. */
   private unread = 0;
   /** Rows the base no longer has, by where they were: one that comes back is the same row. */
-  private away: { path: string; i: number; was: Val; name: number }[] = [];
   private view: Node;
 
   constructor(
@@ -1303,7 +1442,10 @@ export class Replica {
     if (!wrote) return;
     this.flush();
     if (txn !== null) this.open.add(txn);
-    const { edits, needs } = this.rekeyed(this.capture(this.view, wrote), txn);
+    const { edits, needs } = this.renaming(
+      this.capture(this.view, wrote, txn),
+      txn,
+    );
     if (txn !== null) this.hold(txn, made, edits, scope, needs);
     else this.own(made, edits, scope, wrote, needs);
     this.release();
@@ -1331,8 +1473,6 @@ export class Replica {
   private publishFree(): void {
     const free = this.held.filter((c) => this.isFree(c));
     if (!free.length) return;
-    // one that has no place is named, and so no value takes it in
-    this.standOver(this.fitting(this.base, free), undefined);
     const left = this.held.filter((c) => this.isFree(c));
     this.held = this.held.filter((c) => !left.includes(c));
     this.publish(left, 'rider');
@@ -1364,7 +1504,7 @@ export class Replica {
     for (const { made, txn: of, edit } of fell)
       // what the other one had put in is gone with it
       if (!takesOut(edit) || holds(this.base, edit.at))
-        this.fallen.push({ made, txn: of, at: [placed(edit)] });
+        this.fallen.push({ made, txn: of, at: places(edit), why: 'dropped' });
     if (this.rules.abort === 'sends') this.publish(gone, 'aborted');
     this.release();
     this.redraw();
@@ -1378,8 +1518,9 @@ export class Replica {
       for (const made of new Set(out.map((c) => c.made)))
         this.dropped.push({
           made,
+          why: 'dropped',
           txn: null,
-          at: out.filter((c) => c.made === made).map((c) => placed(c.edit)),
+          at: out.filter((c) => c.made === made).flatMap((c) => places(c.edit)),
         });
   }
 
@@ -1402,7 +1543,12 @@ export class Replica {
   /** A frontier, for a scope opened later. */
   capturing(): Cond {
     this.tick();
-    return this.now({});
+    const hid = this.held
+      .filter((h) => h.hides)
+      .flatMap((h) =>
+        registers(h.edit).map((path) => ({ path, cond: h.hides as Cond })),
+      );
+    return { ...this.now({}), hid };
   }
 
   hydrate(from: Replica): void {
@@ -1435,7 +1581,11 @@ export class Replica {
 
   // ── a write, read as changes (rules 1, 9 and 10) ──
 
-  private capture(seen: Node, { doc, path }: Wrote): Edit[] {
+  private capture(
+    seen: Node,
+    { doc, path }: Wrote,
+    txn: number | null,
+  ): Edit[] {
     const out: Edit[] = [];
     const at: Step[] = [];
     let s: Node = seen;
@@ -1451,7 +1601,7 @@ export class Replica {
         n = n[step];
       } else {
         if (!(s instanceof Rows) || !isArr(n)) break;
-        at.push(this.rowAt(s, step));
+        at.push(this.rowAt(s, step, at));
         s = s.rows[step].v;
         n = n[step];
       }
@@ -1468,56 +1618,93 @@ export class Replica {
       const v = this.named(s, n, register(at).join('.'));
       return at.length ? [{ k: 'set', at, v }] : this.fields(s, n);
     }
-    this.read(s, n, at, out);
+    const own = this.held.filter((c) => txn !== null && c.txn === txn);
+    // its own work alone: where that is in what another one has put there, with the way to it
+    const clean = own.reduce<Node>((tree, { edit }) => {
+      const next = applied(tree, edit);
+      if (next !== DETACHED) return next;
+      const made = this.inContainer(tree, edit);
+      const put = made ? applied(tree, made) : DETACHED;
+      return put === DETACHED ? tree : put;
+    }, this.base);
+    this.read(s, n, at, out, clean);
     return out;
   }
 
   /**
-   * Rule 5: a key written on a row that intents of others are in takes the old row out and puts the
-   * row in as it is shown, under the new key. It needs those transactions.
+   * Rule 5, KEYS: the edits with each write of a key field told as a rename, and the transactions
+   * they need: a rename those that hold something in its container, any other write there those
+   * that a rename held before it needs, and the one that is of.
    */
-  private rekeyed(
+  private renaming(
     edits: readonly Edit[],
     txn: number | null,
   ): { readonly edits: readonly Edit[]; readonly needs: readonly number[] } {
-    const as = { edits, needs: [] };
-    if (this.rules.rekey === 'as-field') return as;
-    const e = edits.find((x) => {
-      const list = node(this.view, x.at.slice(0, -2));
-      return list instanceof Rows && list.field === x.at[x.at.length - 1];
+    const { renamer, behindRename } = this.rules;
+    const needs = new Set<number>();
+    const add = (c: Change) =>
+      [...this.behindOf(c), ...(c.needs ?? [])]
+        .filter((t) => t !== txn)
+        .forEach((t) => needs.add(t));
+    const out = edits.map((e): Edit => {
+      const list = node(this.view, e.at.slice(0, -2));
+      if (e.k !== 'set' || !(list instanceof Rows)) return e;
+      if (list.field !== e.at[e.at.length - 1]) return e;
+      const was = node(this.view, e.at);
+      if (was === undefined || typeof was === 'symbol') return e;
+      return same(plain(was), plain(e.v)) ? e : { ...e, rekeys: true };
     });
-    if (e?.k !== 'set') return as;
-    const [at, row] = [e.at.slice(0, -2), e.at.slice(0, -1)];
-    const list = node(this.view, at) as Rows;
-    const key = plain(e.v);
-    if (list.rows.some((r) => same(r.key, key))) return as;
-    const [p, unseen] = [this.spot(row), this.unseen()];
-    const needs = this.held
-      .filter((c) => !unseen.includes(c) && starts(this.placeOf(c), p))
-      .filter((c) => c.edit.k !== 'move')
-      .flatMap((c) => this.behindOf(c))
-      .filter((t) => t !== txn);
-    if (!needs.length) return as;
-    const mine = (x: Edit) => same(x.at.slice(0, row.length), row);
-    let tree = this.view;
-    for (const x of edits.filter(mine)) tree = applied(tree, x) as Node;
-    const n = find(list, row[row.length - 1] as RowAt);
-    const to: Where = {
-      order: list.rows.map((_, i) => this.rowAt(list, i)),
-      n,
-      last: false,
-      alone: this.rules.alone,
-    };
-    const v = node(tree, row) as Node;
-    const name = ++this.clock.names;
-    return {
-      edits: [
-        ...edits.filter((x) => !mine(x)),
-        { k: 'remove', at: row },
-        { k: 'insert', at, name, v, to },
-      ],
-      needs: [...new Set(needs)],
-    };
+    for (const e of out) {
+      const holder = renamedIn(e);
+      if (holder && renamer === 'needs') {
+        const p = this.spot(holder);
+        this.held.filter((c) => starts(this.placeOf(c), p)).forEach(add);
+      }
+      if (behindRename === 'needs') this.renamesAt(e).forEach(add);
+    }
+    return { edits: out, needs: [...needs] };
+  }
+
+  /** The held renames in whose container a change is. */
+  private renamesAt(e: Edit): Change[] {
+    const p = this.spot(target(e));
+    return this.held.filter((c) => {
+      const holder = renamedIn(c.edit);
+      return holder !== undefined && starts(p, this.spot(holder));
+    });
+  }
+  /**
+   * What a change leaves as it is: all that was written in its container before the last rename
+   * there, or before itself where it is one.
+   */
+  private keeps(e: Edit): ReadonlySet<Change> {
+    const own = renamedIn(e);
+    const last = this.renamesAt(e).map((c) => this.held.indexOf(c));
+    const holders = [
+      ...(own ? [{ holder: own, n: this.held.length }] : []),
+      ...last.map((n) => ({ holder: renamedIn(this.held[n].edit) as At, n })),
+    ];
+    return new Set(
+      holders.flatMap(({ holder, n }) => {
+        const p = this.spot(holder);
+        return this.held.filter((c, i) => i <= n && starts(this.placeOf(c), p));
+      }),
+    );
+  }
+
+  /**
+   * Rule 9: which of the rows, or fields, that go out each one written is, with a value that others
+   * put into it at the same place. Of several it is the most alike, the earlier on a tie.
+   */
+  private carried<K>(
+    gone: readonly Out<K>[],
+    now: Val,
+    had: Slot,
+  ): K | undefined {
+    if (this.rules.carried === 'copy') return undefined;
+    return gone
+      .filter((g) => carries(g.was, g.clean, now, had))
+      .sort((a, b) => alikeness(b.was, now) - alikeness(a.was, now))[0]?.k;
   }
 
   /** For the rule set that takes a value as written: each key of the root that differs. */
@@ -1536,12 +1723,36 @@ export class Replica {
       );
   }
 
-  private read(s: Node, n: Val, at: At, out: Edit[]): void {
+  private read(s: Node, n: Val, at: At, out: Edit[], clean: Node): void {
+    const without = (to: At): Slot => {
+      const v = node(clean, to);
+      return v === undefined || v === ABSENT ? ABSENT : plain(v as Node);
+    };
     if (isNodeRec(s) && isRec(n)) {
-      for (const k of Object.keys(s))
-        if (!Object.hasOwn(n, k)) out.push({ k: 'delete', at: [...at, k] });
+      let gone = Object.keys(s)
+        .filter((k) => !Object.hasOwn(n, k))
+        .map((k): Out<string> => ({
+          k,
+          was: plain(s[k]),
+          clean: without([...at, k]),
+        }));
+      const from = new Map<string, string>();
+      for (const k of gone.length ? Object.keys(n) : []) {
+        const had = Object.hasOwn(s, k) ? plain(s[k]) : ABSENT;
+        const one = this.carried(gone, n[k], had);
+        if (one === undefined) continue;
+        from.set(k, one);
+        gone = gone.filter((g) => g.k !== one);
+      }
+      for (const { k } of gone) out.push({ k: 'delete', at: [...at, k] });
+      for (const [to, k] of from) {
+        out.push({ k: 'rename', at: [...at, k], to });
+        this.read(s[k], n[to], [...at, to], out, clean);
+      }
       for (const k of Object.keys(n))
-        if (Object.hasOwn(s, k)) this.read(s[k], n[k], [...at, k], out);
+        if (from.has(k)) continue;
+        else if (Object.hasOwn(s, k))
+          this.read(s[k], n[k], [...at, k], out, clean);
         else {
           const to = [...at, k];
           out.push({ k: 'set', at: to, v: this.fresh(n[k], to) });
@@ -1552,15 +1763,21 @@ export class Replica {
       const from = s.rows.map((r) => plain(r.v));
       const by = this.rules.gap;
       const is = followed(from, n, s.field, undefined, by);
+      const renamed = this.renamedRows(s, n, is, (j) =>
+        without([...at, this.rowAt(s, j, at)]),
+      );
       from.forEach((_, j) => {
         if (!is.includes(j))
-          out.push({ k: 'remove', at: [...at, this.rowAt(s, j)] });
+          out.push({ k: 'remove', at: [...at, this.rowAt(s, j, at)] });
       });
       const still = rising(is.filter((j) => j >= 0));
       const stays = (i: number) => is[i] >= 0 && still.has(is[i]);
       const order = is.map((j): RowAt =>
-        j < 0 ? { name: ++this.clock.names } : this.rowAt(s, j),
+        j < 0 ? { name: ++this.clock.names } : this.rowAt(s, j, at),
       );
+      const inside = (i: number) =>
+        this.read(s.rows[is[i]].v, n[i], [...at, order[i]], out, clean);
+      renamed.forEach(inside);
       const lastKept = n.findLastIndex((_, i) => stays(i));
       n.forEach((v, i) => {
         if (stays(i)) return;
@@ -1572,18 +1789,57 @@ export class Replica {
           out.push({ k: 'insert', at, name, v: this.fresh(v, at), to });
         } else out.push({ k: 'move', at, row, to });
       });
-      n.forEach((v, i) => {
-        if (is[i] >= 0) this.read(s.rows[is[i]].v, v, [...at, order[i]], out);
+      n.forEach((_, i) => {
+        if (is[i] >= 0 && !renamed.has(i)) inside(i);
       });
       return;
     }
     if (!same(plain(s), n)) out.push({ k: 'set', at, v: this.fresh(n, at) });
   }
+  /** Tells in `is` the rows of a list that are one that goes out, under another key. */
+  private renamedRows(
+    s: Rows,
+    n: readonly Val[],
+    is: number[],
+    clean: (j: number) => Slot,
+  ): ReadonlySet<number> {
+    const renamed = new Set<number>();
+    let gone = s.rows.flatMap((r, k): Out<number>[] =>
+      r.key === undefined || is.includes(k)
+        ? []
+        : [{ k, was: plain(r.v), clean: clean(k) }],
+    );
+    for (const [i, v] of gone.length ? n.entries() : []) {
+      const one = this.carried(
+        gone,
+        v,
+        is[i] < 0 ? ABSENT : plain(s.rows[is[i]].v),
+      );
+      if (one === undefined) continue;
+      is[i] = one;
+      renamed.add(i);
+      gone = gone.filter((g) => g.k !== one);
+    }
+    return renamed;
+  }
 
-  private rowAt(list: Rows, i: number): RowAt {
+  /** The address of a row of a list that is shown at a place, or that the base has. */
+  private rowAt(list: Rows, i: number, at?: At): RowAt {
     if (this.rules.address === 'index') return { index: i };
     const { key, name } = list.rows[i];
-    if (key !== undefined && find(list, { key }) >= 0) return { key };
+    const once =
+      key !== undefined &&
+      list.rows.filter((r) => same(r.key, key)).length === 1;
+    // one put in since a rename in the list may have a key that a row of the base has, or will have
+    const base = once && at && node(this.base, at);
+    const since =
+      base instanceof Rows &&
+      !base.rows.some((r) => r.name === name) &&
+      this.held.some((h) => {
+        const holder = renamedIn(h.edit);
+        return holder && same(this.spot(holder), this.spot(at as At));
+      });
+    if (once && !since) return { key, name };
     return this.rules.rows === 'slot' ? { index: i } : { name };
   }
 
@@ -1595,7 +1851,8 @@ export class Replica {
       const own = seen.get(this.origin);
       const then = new Map(frontier.seen);
       if (own !== undefined) then.set(this.origin, own);
-      return { at: frontier.at, seen: then, epoch: 0, bump: !!bump };
+      const { at, hid } = frontier;
+      return { at, seen: then, epoch: 0, bump: !!bump, hid };
     }
     const bumped = !!bump && this.rules.scopes === 'kept';
     return { at: ++this.clock.time, seen, epoch: 0, bump: bumped };
@@ -1603,17 +1860,31 @@ export class Replica {
 
   /** What the author of a change saw of its register: nothing from the first hidden write on. */
   private conditions(e: Edit, scope: Scope): Cond {
-    const path = register(e.at);
-    let c = this.now(scope);
-    if (this.rules.hidden === 'uncited')
-      for (const h of this.held)
-        if (h.hides && meets(register(h.edit.at), path) && h.hides.at < c.at)
-          c = { ...c, at: h.hides.at, seen: h.hides.seen };
-    const epochs = this.regs
-      .live(path)
+    const paths = registers(e);
+    const c = paths.reduce((x, p) => this.limited(x, p), this.now(scope));
+    const epochs = paths
+      .flatMap((p) => this.regs.live(p))
       .filter((s) => s.s <= (c.seen.get(s.o) ?? -1))
       .map((s) => s.epoch);
     return { ...c, epoch: Math.max(0, ...epochs) };
+  }
+
+  /** A view of a register, up to the first write in it that an intent hid from that view. */
+  private limited({ hid, ...c }: Cond, path: readonly string[]): Cond {
+    if (this.rules.hidden === 'cited') return c;
+    const now = this.held.flatMap((h) =>
+      h.hides
+        ? registers(h.edit).map((p) => ({ path: p, cond: h.hides as Cond }))
+        : [],
+    );
+    const own = c.seen.get(this.origin);
+    for (const h of hid && this.rules.frontier === 'frozen' ? hid : now)
+      if (meets(h.path, path) && h.cond.at < c.at) {
+        const seen = new Map(h.cond.seen);
+        if (hid && own !== undefined) seen.set(this.origin, own);
+        c = { ...c, at: h.cond.at, seen };
+      }
+    return c;
   }
 
   private joined(list: readonly Cond[]): Cond {
@@ -1697,8 +1968,21 @@ export class Replica {
     const list = e.k === 'insert' ? e.at : e.at.slice(0, -1);
     const at = target(c.edit);
     if (!same(at.slice(0, list.length), list)) return false;
+    const step = at[list.length];
+    // where a record was in place of the list, the step is a field
+    const row = typeof step === 'string' ? undefined : step;
+    const rows = node(this.view, list);
+    // a row that has another key by now is not at this one
+    const now =
+      row && 'name' in row && rows instanceof Rows
+        ? rows.rows.find((r) => r.name === row.name)
+        : undefined;
+    if (now && !same(now.key, key)) return false;
+    // nor is it at a row beside it that is there under the same key
+    if (now && e.k === 'insert' && e.name !== now.name)
+      if ((rows as Rows).rows.some((r) => r.name === e.name)) return false;
     return (
-      same(at[list.length], { key }) ||
+      (row !== undefined && 'key' in row && same(row.key, key)) ||
       (c.edit.k === 'insert' &&
         c.edit.at.length === list.length &&
         same(this.keyOf(c.edit), key))
@@ -1708,7 +1992,7 @@ export class Replica {
   /** The keyed row a change is in, as a row to put in; none where its transaction took it out. */
   private rowOf(e: Edit, txn: number | null): Change['row'] {
     const i = e.at.findIndex((s) => typeof s !== 'string');
-    if (e.k !== 'set' && e.k !== 'delete') return undefined;
+    if (e.k !== 'set' && e.k !== 'delete' && e.k !== 'rename') return undefined;
     if (i < 0 || !('key' in (e.at[i] as RowAt))) return undefined;
     const at = e.at.slice(0, i);
     const list = node(this.base, at);
@@ -1719,17 +2003,16 @@ export class Replica {
     if (this.rules.back === 'gone' && txn !== null)
       if (!holds(this.over(this.base, mine), e.at.slice(0, i + 1)))
         return undefined;
-    const { key } = e.at[i] as { key: Val };
-    return this.asRow(list, n, at, key, list.rows[n].v);
+    return this.asRow(list, n, at, list.rows[n].v);
   }
   private asRow(
     list: Rows,
     n: number,
     at: At,
-    key: Val,
     made: Node,
   ): NonNullable<Change['row']> {
     const { name, v } = list.rows[n];
+    const key = list.rows[n].key as Val;
     const order = list.rows.map((_, j) => this.rowAt(list, j));
     const to = { order, n, last: false, alone: this.rules.alone };
     return { k: 'insert', key, at, name, v, to, made };
@@ -1737,13 +2020,15 @@ export class Replica {
   /** The row a change is in, as the base has it now; where it is gone, as it had it last. */
   private lastRow(c: Change): Change {
     if (!c.row || this.rules.last === 'as-made') return c;
-    const { at, key, made } = c.row;
+    const { at, made } = c.row;
     const list = node(this.base, at);
-    const n = list instanceof Rows ? find(list, { key }) : -1;
+    const n = list instanceof Rows ? find(list, c.row) : -1;
     if (n < 0) return c;
-    return { ...c, row: this.asRow(list as Rows, n, at, key, made) };
+    return { ...c, row: this.asRow(list as Rows, n, at, made) };
   }
 
+  /** Whether the last write of a transaction moved a row that it had moved before. */
+  movedAgain = false;
   private hold(
     txn: number,
     made: number,
@@ -1751,6 +2036,7 @@ export class Replica {
     scope: Scope,
     needs: readonly number[],
   ): void {
+    this.movedAgain = false;
     const who = needs.length ? { txn, needs } : { txn };
     const conds = edits.map((e) => this.conditions(e, scope));
     const blind = this.blind();
@@ -1778,29 +2064,38 @@ export class Replica {
       starts(p, this.placeOf(c)) &&
       p.length > this.placeOf(c).length;
     edits.forEach((edit, i) => {
+      const keeps = this.keeps(edit);
+      const goes = (c: Change) => own(c) && !waits(c) && !keeps.has(c);
       if (!overwrites(edit)) {
         const at = this.spot(target(edit));
-        if (edit.k === 'move')
-          this.held = this.held.filter(
-            (c) => !own(c) || waits(c) || !this.movesAt(c, at),
-          );
-        this.held = this.held.filter(
-          (c) => !ends(c) || !(this.inRow(c, edit) || above(c, edit, at)),
+        const over = hiddenBy(
+          (c) =>
+            this.inRow(c, edit) || (edit.k === 'move' && this.movesAt(c, at)),
         );
-        const over = hiddenBy((c) => this.inRow(c, edit));
+        if (edit.k === 'move') {
+          const had = this.held.length;
+          this.held = this.held.filter((c) => !goes(c) || !this.movesAt(c, at));
+          this.movedAgain ||= this.held.length < had;
+        }
+        this.held = this.held.filter(
+          (c) =>
+            !ends(c) ||
+            keeps.has(c) ||
+            !(this.inRow(c, edit) || above(c, edit, at)),
+        );
         this.held.push(this.change(who, made, edit, conds[i], blind, over));
-        onTop((c) => this.inRow(c, edit));
+        onTop((c) => !keeps.has(c) && this.inRow(c, edit));
         return;
       }
       const p = this.spot(edit.at);
       const hides = hiddenBy((c) => meets(this.placeOf(c), p));
-      const added = this.held.some(
-        (c) => own(c) && c.edit.k === 'insert' && this.isAt(c, p),
-      );
+      const puts = (c: Change) =>
+        own(c) && c.edit.k === 'insert' && this.isAt(c, p);
+      const added = this.held.some(puts);
+      const had = this.held;
       this.held = this.held.filter(
         (c) =>
-          !own(c) ||
-          waits(c) ||
+          !goes(c) ||
           (!above(c, edit, p) &&
             ((!starts(this.placeOf(c), p) &&
               !(ends(c) && this.inRow(c, edit))) ||
@@ -1809,9 +2104,20 @@ export class Replica {
                 (!(overwrites(c.edit) || added) ||
                   (c.edit.k === 'remove' && edit.k !== 'remove'))))),
       );
-      if (added && !holds(this.over(this.base), edit.at)) return;
+      if (added && !holds(this.over(this.base), edit.at)) {
+        if (edit.k !== 'set' || this.rules.put === 'goes') return;
+        // the item stands where it was put in, with the new value
+        const left = new Set(this.held);
+        const at = this.spot(target(edit));
+        this.held = had.filter(
+          (c) => left.has(c) || puts(c) || (goes(c) && this.movesAt(c, at)),
+        );
+      }
       this.held.push(this.change(who, made, edit, conds[i], blind, hides));
-      onTop((c) => this.inRow(c, edit) || starts(this.placeOf(c), p));
+      onTop(
+        (c) =>
+          !keeps.has(c) && (this.inRow(c, edit) || starts(this.placeOf(c), p)),
+      );
     });
   }
 
@@ -2021,7 +2327,7 @@ export class Replica {
     });
     this.held = this.held.filter((c) => !gone.includes(c));
     for (const { made, txn, edit } of gone) {
-      const name = { made, txn, at: [placed(edit)] };
+      const name: Lost = { made, txn, at: places(edit), why: 'undone' };
       if (txn === null) this.lost.push(name);
       else (this.open.has(txn) ? this.ended : this.unmade).push(name);
     }
@@ -2070,6 +2376,7 @@ export class Replica {
     if (!put) return c;
     if (c.txn !== null && put.ended)
       (this.open.has(c.txn) ? this.ended : this.unmade).push({
+        why: 'undone',
         made: c.made,
         txn: c.txn,
         at: [whereOf([...at, ...inner.at.slice(0, put.n)], c.edit)],
@@ -2158,7 +2465,7 @@ export class Replica {
   private giver(e: Edit, c?: Change): Change | undefined {
     const before = c ? this.held.slice(0, this.held.indexOf(c)) : this.held;
     const put = (list: readonly Change[]) => this.over(this.base, list);
-    const goal = target(e);
+    const goal = e.k === 'rename' ? e.at : target(e);
     const inside = e.k === 'insert' || !holds(put(before), goal);
     const at = inside ? goal.slice(0, -1) : goal;
     const has = (tree: Node): boolean => {
@@ -2261,9 +2568,9 @@ export class Replica {
     const by: Change[] = [];
     const put = new Set<string>();
     for (const c of mine) {
-      let next = applied(tree, c.edit);
-      if (next === DETACHED) next = this.broughtBack(tree, c, put);
+      const next = this.putOn(tree, c, put);
       if (next === DETACHED) {
+        if (renamedIn(c.edit)) this.fallWith(c, mine);
         if (this.isMoot(tree, c.edit) && !this.isGiven(c)) continue;
         // it moved a row that it took out itself since
         const out = (h: Change) =>
@@ -2272,8 +2579,9 @@ export class Replica {
         this.lost.push({
           made: c.made,
           txn: c.txn,
-          at: [placed(c.edit)],
+          at: places(c.edit),
           was: this.whyLost(tree, c),
+          why: 'gone',
         });
         continue;
       }
@@ -2308,10 +2616,53 @@ export class Replica {
     this.redraw();
   }
 
+  /** A change made on a document, a keyed row that is gone put back for it. */
+  private putOn(
+    tree: Node,
+    c: Change,
+    put: Set<string>,
+  ): Node | typeof DETACHED {
+    if (this.takesNoRow(tree, c, put)) return DETACHED;
+    let next = applied(tree, c.edit);
+    const drops = c.txn === null && this.rules.riderRow === 'dropped';
+    if (next === DETACHED && !drops) next = this.broughtBack(tree, c, put);
+    const holder = renamedIn(c.edit);
+    if (next === DETACHED && holder) put.add(`@${this.spot(holder).join('/')}`);
+    return next;
+  }
+
+  /**
+   * Of two transactions that need each other by a rename one goes first. A row it puts in under a
+   * key that only the other one's rename has freed has no place yet, nor has what is in that row;
+   * and where a rename has none, nothing written in its container after it has.
+   */
+  private takesNoRow(tree: Node, c: Change, put: Set<string>): boolean {
+    const { edit } = c;
+    const names = edit.at.flatMap((s) =>
+      typeof s !== 'string' && 'name' in s ? [s.name] : [],
+    );
+    if (names.some((n) => put.has(`#${n}`))) return true;
+    const p = this.spot(target(edit));
+    if (p.some((_, i) => put.has(`@${p.slice(0, i).join('/')}`))) return true;
+    if (edit.k !== 'insert') return false;
+    const [list, key] = [node(tree, edit.at), this.keyOf(edit)];
+    if (key === undefined || !(list instanceof Rows)) return false;
+    const before = this.held.slice(0, this.held.indexOf(c));
+    const freed = this.renamesAt(edit).some(
+      (h) =>
+        before.includes(h) &&
+        !(h.txn === null ? h.made === c.made : h.txn === c.txn),
+    );
+    if (!freed || !list.rows.some((r) => same(r.key, key))) return false;
+    put.add(`#${edit.name}`);
+    return true;
+  }
+
   /** Those that have a place in a document, each made after the ones before it. */
   private fitting(tree: Node, list: readonly Change[]): Change[] {
+    const put = new Set<string>();
     return list.filter((c) => {
-      const next = applied(tree, c.edit);
+      const next = this.putOn(tree, c, put);
       if (next !== DETACHED) tree = next;
       return next !== DETACHED;
     });
@@ -2326,13 +2677,16 @@ export class Replica {
     txn: number | undefined,
   ): ReadonlySet<number> {
     const taken = new Set<number>();
+    for (const c of list)
+      if (c.edit.k === 'insert' || (c.edit.k === 'set' && c.edit.rekeys))
+        this.held = this.held.map((h) => this.besideOf(h, c));
     if (this.rules.later === 'ends-older')
       for (const c of list) {
         const p =
           overwrites(c.edit) &&
           (this.rules.met === 'by-keys'
             ? place(this.view, c.edit.at)
-            : this.spot(c.edit.at));
+            : this.placeOf(c));
         this.held = this.held.filter(
           (h) =>
             h.txn === txn ||
@@ -2347,6 +2701,39 @@ export class Replica {
                 !starts(this.placeOf(h), p) ||
                 (!overwrites(h.edit) && !this.goesWith(h, c.edit, p)))),
         );
+      }
+    // a value that got another name and is written over there since: only the old name goes. One
+    // that got a third name before that has no place any more, nor has what was renamed after it
+    for (const c of list)
+      for (const h of this.held) {
+        if (h.edit.k !== 'rename' || h.id >= c.id || h.txn === txn) continue;
+        if (!overwrites(c.edit) || c.blind.has(h.id)) continue;
+        const p = this.placeOf(h);
+        if (!same(this.spot(c.edit.at), p)) continue;
+        const again = this.held.some(
+          ({ id, edit }) =>
+            id > h.id &&
+            id < c.id &&
+            edit.k === 'rename' &&
+            same(this.spot(edit.at), p),
+        );
+        const { at } = h.edit;
+        if (again) {
+          this.fallWith(h, [
+            ...list,
+            ...this.held.filter((x) => x.txn === txn),
+          ]);
+          this.held = this.held.filter((x) => x !== h);
+          this.lost.push({
+            made: h.made,
+            txn: h.txn,
+            at: places(h.edit),
+            why: 'gone',
+          });
+        } else
+          this.held = this.held.map((x) =>
+            x === h ? { ...h, edit: { k: 'delete', at } } : x,
+          );
       }
     for (const c of list)
       this.endRemovals(c, c.edit, this.spot(c.edit.at), txn);
@@ -2371,6 +2758,31 @@ export class Replica {
     return taken;
   }
 
+  /** What others wrote in the container of a rename that is lost falls with it, and is named. */
+  private fallWith(c: Change, mine: readonly Change[]): void {
+    const fell = this.held.filter(
+      (h) =>
+        !mine.includes(h) && h.id > c.id && this.renamesAt(h.edit).includes(c),
+    );
+    this.held = this.held.filter((h) => !fell.includes(h));
+    for (const { made, txn, edit } of fell)
+      this.lost.push({ made, txn, at: places(edit), why: 'gone' });
+  }
+
+  /** A row put in before another one was given its key, which goes out first: both rows stand. */
+  private besideOf(h: Change, c: Change): Change {
+    const { edit } = h;
+    if (h.id >= c.id || h.txn === c.txn || edit.k !== 'insert') return h;
+    if (this.inRow(h, c.edit) || c.blind.has(h.id)) return h;
+    const [at, v] =
+      c.edit.k === 'insert'
+        ? [c.edit.at, this.keyOf(c.edit)]
+        : [renamedIn(c.edit) as At, plain((c.edit as { v: Node }).v)];
+    if (v === undefined || !same(this.keyOf(edit), v)) return h;
+    if (!same(this.spot(edit.at), this.spot(at))) return h;
+    return { ...h, edit: { ...edit, beside: true } };
+  }
+
   /** The riders an intent of a transaction lies in, and those that one lies in, by their acts. */
   private neededRiders(txn: number): ReadonlySet<number> {
     const out = new Set<number>();
@@ -2382,6 +2794,13 @@ export class Replica {
       this.held.filter((h) => h.made === by.made).forEach(ask);
     };
     this.held.filter((c) => c.txn === txn).forEach(ask);
+    // what is held in the container of a rename goes in the order it was written
+    for (const h of this.held)
+      if (
+        h.rides?.every((t) => t === txn) &&
+        (renamedIn(h.edit) || this.renamesAt(h.edit).length)
+      )
+        out.add(h.made);
     return out;
   }
 
@@ -2458,14 +2877,63 @@ export class Replica {
   }
 
   /** Sends changes as one envelope: each on the base, each under its own conditions. */
+  /** What is held in a list stands where the author sees it beside what goes out there now. */
+  private anchor(changes: readonly Change[], kind: Kind): void {
+    const lists = changes.flatMap(({ edit: e }) =>
+      e.k === 'insert' || e.k === 'move' ? [e.at] : [],
+    );
+    if (!lists.length || !this.held.length) return;
+    let shown = this.view;
+    if (kind === 'plain')
+      for (const c of changes) {
+        const next = applied(shown, c.edit);
+        if (next !== DETACHED) shown = next;
+      }
+    for (const at of lists) {
+      const list = node(shown, at);
+      if (!(list instanceof Rows)) continue;
+      const p = this.spot(at);
+      const order = list.rows.map((_, j) => this.rowAt(list, j));
+      const isHere = (c: Change) =>
+        (c.edit.k === 'insert' || c.edit.k === 'move') &&
+        same(this.spot(c.edit.at), p);
+      const rowOf = (e: Edit): number =>
+        e.k === 'insert'
+          ? find(list, { name: e.name })
+          : e.k === 'move'
+            ? find(list, e.row)
+            : -1;
+      const here = new Set(this.held.filter(isHere).map((c) => rowOf(c.edit)));
+      // those that are put, or moved, there after it are not there yet
+      const later = new Set(here);
+      this.held = this.held.map((c) => {
+        const e = c.edit;
+        if (!isHere(c) || (e.k !== 'insert' && e.k !== 'move')) return c;
+        const i = rowOf(e);
+        if (i < 0) return c;
+        later.delete(i);
+        const last = e.to.last && order.every((_, j) => j <= i || here.has(j));
+        const before = order.filter((_, j) => j < i && !later.has(j));
+        const to = { ...e.to, order: before, n: before.length, last };
+        return { ...c, edit: { ...e, to } };
+      });
+    }
+  }
   private publish(changes: readonly Change[], kind: Kind, given?: Node): void {
+    if (this.rules.beside === 'as-seen') this.anchor(changes, kind);
     let next = given ?? this.base;
+    const put = new Set<string>();
     if (!given)
       for (const c of changes) {
-        const n = applied(next, c.edit);
+        const n = this.putOn(next, c, put);
         if (n !== DETACHED) next = n;
         else if (!this.isMoot(next, c.edit))
-          this.lost.push({ made: c.made, txn: c.txn, at: [placed(c.edit)] });
+          this.lost.push({
+            made: c.made,
+            txn: c.txn,
+            at: places(c.edit),
+            why: 'gone',
+          });
       }
     const ops = opsOf(this.settled(), plain(next));
     const from = this.base;
@@ -2474,7 +2942,9 @@ export class Replica {
     this.send(ops, kind, changes, plain(from), plain(next), (path) => {
       if (this.rules.conditions === 'end' && kind === 'saved')
         return this.now({});
-      const at = changes.filter((c) => meets(register(c.edit.at), path));
+      const at = changes.filter((c) =>
+        registers(c.edit).some((p) => meets(p, path)),
+      );
       const one = this.joined((at.length ? at : changes).map((c) => c.cond));
       const sent = this.regs.applied.get(this.origin);
       if (this.rules.ownSent === 'as-made' || sent === undefined) return one;
@@ -2493,7 +2963,8 @@ export class Replica {
     if (!ops.length) return;
     this.base = this.named(this.base, next, '');
     const cond = scope && this.now(scope);
-    this.send(ops, 'today', [], from, next, () => cond, made);
+    const seen = (path: readonly string[]) => cond && this.limited(cond, path);
+    this.send(ops, 'today', [], from, next, seen, made);
     this.redraw();
   }
 
@@ -2539,13 +3010,26 @@ export class Replica {
     this.base = this.named(from, this.regs.document(), '');
     this.held = this.held.map((c) => {
       const { edit } = c;
-      if (c.hides || edit.k === 'move') return c;
+      if (c.hides) return c;
       let { at } = edit;
+      if (edit.k === 'move') {
+        const { moveHides } = this.rules;
+        const [a, b] = [node(from, at), node(this.base, at)];
+        if (moveHides === 'nothing' || !(a instanceof Rows)) return c;
+        if (!(b instanceof Rows)) return c;
+        const list = (n: Rows) => n.rows.map((r) => plain(r.v));
+        const is = followed(list(a), list(b), a.field);
+        const j = find(a, edit.row);
+        const still = rising(is.filter((x) => x >= 0));
+        const moves = j >= 0 && is.includes(j) && !still.has(j);
+        return moves ? { ...c, hides: before } : c;
+      }
       if (edit.k === 'insert') {
         const key = keyIn(this.keys[register(at).join('.')], plain(edit.v));
         if (key === undefined) return c;
-        at = [...at, { key }];
+        at = [...at, { key, name: edit.name }];
       }
+      if (edit.k === 'rename') at = target(edit);
       const was = node(from, at);
       const is = node(this.base, at);
       if (is === undefined) return c;
@@ -2626,8 +3110,15 @@ export type Write =
       readonly id: Val;
       readonly f: string;
       readonly v: Val;
+      /** The mark of the row where the list gets one under a key that is new to it. */
+      readonly m?: string;
     }
-  | { readonly w: 'push' | 'first'; readonly id: Val; readonly v: Val }
+  | {
+      readonly w: 'push' | 'first';
+      readonly id: Val;
+      readonly v: Val;
+      readonly m?: string;
+    }
   | { readonly w: 'cut' | 'top' | 'bottom'; readonly id: Val }
   /** One whole set that edits a row and takes another out. */
   | {
@@ -2636,6 +3127,8 @@ export type Write =
       readonly v: Val;
       readonly cut: Val;
     }
+  /** A field of a record put under another name, by a write of the record. */
+  | { readonly w: 'rename'; readonly p: string; readonly to: string }
   /** A row taken out of the array and put elsewhere, as it is shown. */
   | { readonly w: 'archive'; readonly id: Val }
   /** A row put after another. */
@@ -2645,6 +3138,29 @@ export type Write =
       readonly v: Val;
       readonly row: Val;
     }
+  /**
+   * A list of plain values, or of lists: an item written through the store, or one put in, taken out
+   * or moved by a write of the list. `i` and `to` count round the list, `end` is after the last.
+   */
+  | {
+      readonly w: 'item';
+      readonly p: string;
+      readonly i: number | 'end';
+      readonly v: Val;
+    }
+  | {
+      readonly w: 'item-in';
+      readonly p: string;
+      readonly i: number | 'end';
+      readonly v: Val;
+    }
+  | { readonly w: 'item-out'; readonly p: string; readonly i: number }
+  | {
+      readonly w: 'item-to';
+      readonly p: string;
+      readonly i: number;
+      readonly to: number;
+    }
   /** Whatever a pinned history needs: written at `path`, the whole document by default. */
   | {
       readonly w: 'do';
@@ -2652,10 +3168,47 @@ export type Write =
       readonly path?: Wrote['path'];
     };
 
+const writtenItem = (
+  w: Extract<Write, { w: `item${string}` }>,
+  doc: Rec,
+): Wrote | undefined => {
+  const path = w.p.split('.').map((s) => (/^\d+$/.test(s) ? Number(s) : s));
+  const list = path.reduce<unknown>((v, k) => (v as any)?.[k], doc);
+  if (!isArr(list)) return undefined;
+  const to = (next: Val, at: readonly (string | number)[] = path): Wrote => {
+    const put = (v: Val, n: number): Val => {
+      if (n === at.length) return next;
+      const k = at[n];
+      if (isArr(v)) return v.with(k as number, put(v[k as number], n + 1));
+      return { ...(v as Rec), [k]: put((v as Rec)[k], n + 1) };
+    };
+    return { doc: put(doc, 0) as Rec, path: at };
+  };
+  if (w.w === 'item-in') {
+    const i = w.i === 'end' ? list.length : w.i % (list.length + 1);
+    return to(list.toSpliced(i, 0, w.v));
+  }
+  if (!list.length) return undefined;
+  const i = (w.i === 'end' ? list.length - 1 : w.i) % list.length;
+  if (w.w === 'item') return to(w.v, [...path, i]);
+  const others = list.toSpliced(i, 1);
+  if (w.w === 'item-out') return to(others);
+  const n = w.to % list.length;
+  return n === i ? undefined : to(others.toSpliced(n, 0, list[i]));
+};
+
+/** `mark` tells the row where a history is played again without some of its acts. */
 export const written =
-  (w: Write) =>
+  (w: Write, mark?: string) =>
   (doc: Rec): Wrote | undefined => {
     if (w.w === 'do') return { doc: w.to(doc), path: w.path ?? [] };
+    if (
+      w.w === 'item' ||
+      w.w === 'item-in' ||
+      w.w === 'item-out' ||
+      w.w === 'item-to'
+    )
+      return writtenItem(w, doc);
     if (w.w === 'set' || w.w === 'delete') {
       const path = w.p.split('.');
       const above = path
@@ -2666,6 +3219,19 @@ export const written =
       if (w.w === 'delete' && !Object.hasOwn(above, last)) return undefined;
       return { doc: graft(doc, path, w.w === 'set' ? w.v : ABSENT), path };
     }
+    if (w.w === 'rename') {
+      const path = w.p.split('.');
+      const holder = path
+        .slice(0, -1)
+        .reduce<Slot>((v, k) => (isRec(v) ? slot(v, k) : ABSENT), doc);
+      const { [path[path.length - 1]]: v, ...rest } = isRec(holder)
+        ? holder
+        : {};
+      if (v === undefined) return undefined;
+      const at = path.slice(0, -1);
+      const next = { ...rest, [w.to]: v };
+      return { doc: at.length ? graft(doc, at, next) : next, path: at };
+    }
     const rows = slot(doc, 'rows');
     if (!isArr(rows)) return undefined;
     const to = (list: readonly Val[], path: Wrote['path'] = ['rows']) => ({
@@ -2674,15 +3240,20 @@ export const written =
     });
     // a row with an id the screen already shows is not put in a second time
     if (w.w === 'push' || w.w === 'first')
-      if (rowIds(doc).includes(String(w.id))) return undefined;
-    if (w.w === 'push') return to([...rows, { id: w.id, t: w.v }]);
-    if (w.w === 'first') return to([{ id: w.id, t: w.v }, ...rows]);
+      if (rows.some((r) => isRec(r) && `${r['id']}` === `${w.id}`))
+        return undefined;
+    if (w.w === 'push' || w.w === 'first') {
+      const put = { id: w.id, t: w.v, ...(w.m && { m: w.m }) };
+      return to(w.w === 'push' ? [...rows, put] : [put, ...rows]);
+    }
     if (w.w === 'after') {
       const i = rowIds(doc).indexOf(String(w.row)) + 1;
       if (!i || rowIds(doc).includes(String(w.id))) return undefined;
       return to([...rows.slice(0, i), { id: w.id, t: w.v }, ...rows.slice(i)]);
     }
-    const i = rows.findIndex((r) => isRec(r) && same(r['id'], w.id));
+    const i = rows.findIndex((r) =>
+      mark === undefined ? isRec(r) && same(r['id'], w.id) : markOf(r) === mark,
+    );
     if (i < 0) return undefined;
     const row = rows[i] as Rec;
     const others = rows.filter((_, j) => j !== i);
@@ -2692,7 +3263,12 @@ export const written =
       case 'cell':
         return to(edited(w.f, w.v), ['rows', i, w.f]);
       case 'cell-whole':
-        return to(edited(w.f, w.v));
+        const { m } = w;
+        if (!m || rows.some((r) => isRec(r) && same(r['id'], w.v)))
+          return to(edited(w.f, w.v));
+        return to(
+          rows.map((r, j) => (j === i ? { ...row, [w.f]: w.v, m } : r)),
+        );
       case 'in-row': {
         const path = w.p.split('.');
         const inner = written(
@@ -2737,13 +3313,24 @@ export const written =
     }
   };
 
+/**
+ * What the record tells a row by, whatever the replica knows of it: a mark `m` that no write
+ * changes, where the history gives its rows one, and otherwise the `id`.
+ */
+export const markOf = (r: Val): string | undefined =>
+  !isRec(r)
+    ? undefined
+    : 'm' in r
+      ? `${r['m']}`
+      : 'id' in r
+        ? `${r['id']}`
+        : undefined;
+
 export const gather = (v: Slot, at: string, out: Map<string, Leaf>): void => {
   const under = (k: string) => (at ? `${at}/${k}` : k);
   if (isArr(v)) {
     out.set(under('[]'), true);
-    v.forEach((r, i) =>
-      gather(r, under(isRec(r) && 'id' in r ? String(r['id']) : `#${i}`), out),
-    );
+    v.forEach((r, i) => gather(r, under(markOf(r) ?? `#${i}`), out));
   } else if (isRec(v)) {
     out.set(under('{}'), true);
     for (const k of Object.keys(v)) gather(v[k], under(k), out);
@@ -2751,7 +3338,7 @@ export const gather = (v: Slot, at: string, out: Map<string, Leaf>): void => {
 };
 export const whole = new WeakMap<object, ReadonlyMap<string, Leaf>>();
 /**
- * Every leaf by its place, a row by its `id` whatever the replica knows of it. A record and a list
+ * Every leaf by its place, a row by its mark. A record and a list
  * have a mark of their own, so an empty one is not none.
  */
 export const leaves = (v: Slot, at = ''): ReadonlyMap<string, Leaf> => {
@@ -2787,6 +3374,9 @@ export const rooted = (at: string): string =>
   isMark(at) && at.length > 2 ? at.slice(0, -3) : at;
 export const is = (doc: ReadonlyMap<string, Leaf>, at: string): Diff['to'] =>
   doc.has(at) ? (doc.get(at) as Leaf) : ABSENT;
+/** Whether anything is at a place, of whatever kind. */
+export const stood = (doc: Val, at: string): boolean =>
+  [at, `${at}/{}`, `${at}/[]`].some((x) => leaves(doc).has(x));
 /** Whether one change touches the place of another. */
 export const touches = (a: string, b: string): boolean =>
   under(rooted(a), rooted(b)) || under(rooted(b), rooted(a));
@@ -2800,9 +3390,7 @@ export const undoes = (d: Diff, c: Diff): boolean =>
     : writesOver(d, c.at);
 export const rowIds = (doc: Val): string[] => {
   const rows = isRec(doc) ? slot(doc, 'rows') : ABSENT;
-  return isArr(rows)
-    ? rows.map((r) => String(isRec(r) ? r['id'] : JSON.stringify(r)))
-    : [];
+  return isArr(rows) ? rows.map((r) => markOf(r) ?? JSON.stringify(r)) : [];
 };
 /** Whether the rows two documents both have stand in one order. */
 export const sameOrder = (a: Rec, b: Rec): boolean => {
@@ -2836,6 +3424,11 @@ export const shifted = (from: Rec, to: Rec): ReadonlySet<string> => {
   const still = rising(now.map((x) => was.indexOf(x)));
   return new Set(now.filter((x) => !still.has(was.indexOf(x))));
 };
+/** The rows that one document has moved, and that another one shows in an order of its own. */
+export const displaced = (from: Rec, to: Rec, on: Rec): ReadonlySet<string> => {
+  const other = flipped(to, on).flat();
+  return new Set([...shifted(from, to)].filter((x) => other.includes(x)));
+};
 export const stand = (doc: Rec, [x, y]: Flip): boolean => {
   const ids = rowIds(doc);
   const [i, j] = [ids.indexOf(x), ids.indexOf(y)];
@@ -2855,6 +3448,8 @@ export type Act =
       /** Made in a scope opened with the frontier the replica marked last. */
       readonly scoped?: boolean;
       readonly now?: boolean;
+      /** The row it is about, where that is not told by its `id`. */
+      readonly mark?: string;
     }
   | { readonly t: 'end' | 'abort'; readonly at: Who; readonly txn: number }
   | { readonly t: 'tick' | 'mark' | 'destroy'; readonly at: Who }
@@ -2891,8 +3486,10 @@ export type Made = {
   readonly flips: readonly Flip[];
   /** The rows it moved. */
   readonly shifted: ReadonlySet<string>;
-  /** It wrote the key of a row that held writes of these were in. */
-  readonly rekeyed: readonly number[];
+  /** The transactions it needs by a rename, its own or one held before it. */
+  readonly needs: readonly number[];
+  /** The lists and records in which it gives a row another key, or a value another name. */
+  readonly renames: readonly string[];
   /** The writes of others its replica held when it was made. */
   readonly near: ReadonlySet<number>;
   /** The base when it was made, and the document before it and after. */
@@ -2925,6 +3522,14 @@ export const whereOf = (at: At, e: Edit): string => {
   return out.join('/');
 };
 export const placed = (e: Edit): string => whereOf(target(e), e);
+/** What a change is named by: a rename by its row, or value, under both keys or names. */
+export const places = (e: Edit): string[] => {
+  if (e.k === 'rename') return [whereOf(e.at, e), placed(e)];
+  if (e.k !== 'set' || !e.rekeys) return [placed(e)];
+  const row = e.at.slice(0, -1);
+  const to = [...row.slice(0, -1), { key: plain(e.v) }];
+  return [whereOf(row, e), whereOf(to, e)];
+};
 /** Whether a name of what did not hold covers a place. */
 export const speaksOf = (l: Lost, at: string): boolean =>
   l.at.some((p) => under(rooted(at), p));
@@ -2959,6 +3564,10 @@ export type Arrived = {
   readonly moved: readonly Diff[];
   /** Rows the base had kept stand in another order since. */
   readonly turned: boolean;
+  /** The rows that did not keep their order. */
+  readonly shifted: ReadonlySet<string>;
+  /** Of those the ones that the screen showed in another order than the base. */
+  readonly displaced: ReadonlySet<string>;
   /** The document it was shown in first. */
   readonly on: ReadonlyMap<string, Leaf>;
   /** The held writes that stood where it wrote when it arrived. */
@@ -2986,12 +3595,20 @@ export const onIt = (
   const [i, j] = p.flip.map((x) => rowIds(doc).indexOf(x));
   return i >= 0 && i < j;
 };
+/** Of what came, by its dot: what is hidden, what a write has to cite, what came beside an intent. */
+export type Sight = {
+  readonly hid: ReadonlySet<string>;
+  readonly owes: ReadonlySet<string>;
+  readonly beside: ReadonlySet<string>;
+};
 export type State = 'open' | 'ended' | 'aborted';
 
 export type Setup = {
   readonly keyed: boolean;
   readonly peers?: 2 | 3;
   readonly start?: Rec;
+  /** Lists of plain values, whose items the record kept here cannot tell apart. */
+  readonly bare?: boolean;
 };
 export const START: Rec = {
   x: 'x0',
@@ -3053,6 +3670,7 @@ export const OWN_OVER =
   'a write that lost its place with an aborted transaction is under a later one of its own';
 export const TAKEN_LATER =
   'a saved write is sent, and a later saved removal of all it is in takes it out unseen';
+export const NOT_READ_BACK = 'P9 what a transaction writes does not read back';
 export const NOT_WRITTEN =
   'P9 after a write the document is not what was written';
 export const MOVES = 'P10 publishing what was saved changes the document';
@@ -3063,6 +3681,7 @@ export const UNREAD =
   'P12 a write is held back, and neither `holding` nor `behind` says so';
 export const STUCK = 'P12 `holding` or `behind` is true with nothing held back';
 export const BUMPED = 'a bump stands over every write that did not see it';
+export const ROW_GONE = 'P2 a plain write in a row that is gone is dropped';
 export const LATE =
   'P6 what is owed is not published by the next call that reads the document whole';
 export const NEEDLESS =
@@ -3072,6 +3691,9 @@ export const FOREIGN =
 export const PUT_BACK =
   'P6 a row is put back otherwise than the base had it last, but for the edit';
 
+export const ONE_KEY =
+  'two replicas write at one key at once, and the fold tells rows by their key';
+export const SILENT = 'a write is neither sent, nor named, nor written over';
 export type Eve = NonNullable<ReturnType<World['eve']>>;
 
 export class World {
@@ -3090,7 +3712,7 @@ export class World {
   private readonly passed = new Map<string, number>();
   private readonly marks = new Map<
     string,
-    { cond: Cond; had: ReadonlySet<string> }
+    { cond: Cond; had: ReadonlySet<string>; sight: Sight }
   >();
   private readonly checked = new Map<string, number>();
   /** Per transaction the document it was published into; with nothing to send, those it may have met. */
@@ -3225,6 +3847,7 @@ export class World {
         this.marks.set(act.at, {
           cond,
           had: new Set(this.arrived.get(act.at)?.map((a) => a.dot)),
+          sight: this.sight(r),
         });
         break;
       }
@@ -3298,6 +3921,8 @@ export class World {
               ...a,
               moved,
               turned,
+              shifted: shifted(base, r.settled()),
+              displaced: displaced(base, r.settled(), r.shown()),
               on: leaves(r.shown()),
               hid: this.hiding(r, a.changes, moved, []),
             });
@@ -3360,8 +3985,11 @@ export class World {
     const held = this.waiting(r);
     const hidden = r
       .detached()
-      .map((c) => (c.row ? placed(c.row) : placed(c.edit)));
-    const [lost, ended] = [r.lost.length, new Set([...r.ended, ...r.unmade])];
+      .map((c) => this.byMark(c.made, placed(c.row ?? c.edit)));
+    const [lost, ended] = [
+      r.lost.length,
+      new Set(this.marked([...r.ended, ...r.unmade])),
+    ];
     const [base, sent] = [r.settled(), r.sent.length];
     const open = [...this.txns].some(
       ([t, s]) =>
@@ -3385,14 +4013,14 @@ export class World {
     this.sentOf(r);
     this.names(r);
     this.intoOf([r, eve]);
-    const names = () => [...r.ended, ...r.unmade];
+    const names = () => this.marked([...r.ended, ...r.unmade]);
     const at = (p: string, d: Diff) => touches(p, d.at);
     // a removal that a write hidden till now has ended gives back all it had taken out
     const over = names()
       .filter((l) => !ended.has(l))
       .flatMap((l) => l.at)
       .filter((p) => hidden.some((h) => under(h, p)));
-    const gone = r.lost.slice(lost).flatMap((l) => l.at);
+    const gone = this.marked(r.lost.slice(lost)).flatMap((l) => l.at);
     const moved = differ(was, now);
     const met = this.arrived.get(r.origin) ?? [];
     for (const d of moved) {
@@ -3416,6 +4044,12 @@ export class World {
           [...m.shifted].some(
             (x) =>
               o.shifted.has(x) &&
+              // behind a row that another one holds elsewhere it goes where the base has that row
+              !rowIds(o.doc)
+                .slice(0, rowIds(o.doc).indexOf(x))
+                .some((y) =>
+                  held.some((h) => h.txn !== o.txn && h.shifted.has(y)),
+                ) &&
               flipped(was, now).some(
                 (f) =>
                   f.includes(x) &&
@@ -3462,11 +4096,38 @@ export class World {
   private readable(r: Replica): void {
     if (r.held.length && !r.holding() && !r.behind()) this.faults.add(UNREAD);
     const open = r.held.some(
-      (c) => c.txn !== null && this.txns.get(c.txn) === 'open',
+      (c) =>
+        (c.txn !== null && this.txns.get(c.txn) === 'open') ||
+        c.rides?.some((t) => this.txns.get(t) === 'open'),
     );
     if (r.holding() !== open) this.faults.add(open ? UNREAD : STUCK);
     if (!r.held.length && !r.owed.length)
       if (r.holding() || r.behind()) this.faults.add(STUCK);
+  }
+
+  private readonly inMarks = new WeakMap<Lost, Lost>();
+  /** The names a replica gives are by keys; the record tells the rows by their marks. */
+  marked(list: readonly Lost[]): Lost[] {
+    return list.map((l) => {
+      const known = this.inMarks.get(l);
+      if (known) return known;
+      const to = { ...l, at: l.at.map((p) => this.byMark(l.made, p)) };
+      this.inMarks.set(l, to);
+      return to;
+    });
+  }
+  private byMark(made: number, at: string): string {
+    const { before, doc, base } = this.made[made];
+    const key = /^rows\/([^/]+)/.exec(at)?.[1];
+    if (key === undefined) return at;
+    for (const d of [before, doc, base]) {
+      const rows = slot(d, 'rows');
+      if (!isArr(rows)) continue;
+      const row = rows.find((r) => isRec(r) && `${r['id']}` === key);
+      const mark = row !== undefined && markOf(row);
+      if (mark) return `rows/${mark}${at.slice(5 + key.length)}`;
+    }
+    return at;
   }
 
   /** P11: what is named did not hold, at the places named; and what may be lost at all (P6). */
@@ -3477,7 +4138,7 @@ export class World {
     if (r.ended.some((l) => l.txn !== null && this.txns.get(l.txn) !== 'open'))
       this.faults.add(UNTRUE);
     const settled = leaves(r.settled());
-    for (const l of r.lost.slice(lost)) {
+    for (const l of this.marked(r.lost.slice(lost))) {
       const m = this.made[l.made];
       const not = m.changes.filter(
         (c) => speaksOf(l, c.at) && is(settled, c.at) !== c.to,
@@ -3496,7 +4157,21 @@ export class World {
       );
       if (!not.length && !moves)
         if (l.at.includes('rows') && !this.setup.keyed) this.count(NOT_TOLD);
-        else if (since) this.count(OVER_NAMED);
+        else if (
+          since ||
+          m.changes.every(
+            (c) =>
+              !speaksOf(l, c.at) ||
+              m.idle.has(c.at) ||
+              // what it put back is there, for what it had replaced is lost with it
+              this.made.some(
+                (o) =>
+                  o.n < m.n &&
+                  o.changes.some((d) => d.at === c.at && d.to === c.to),
+              ),
+          )
+        )
+          this.count(OVER_NAMED);
         // the other one had something there, and a peer took it away as it was published
         else if (
           m.changes.some(
@@ -3517,8 +4192,19 @@ export class World {
           this.count(MET);
         else this.faults.add(UNTRUE);
       for (const c of not) this.mayBeLost(m, c);
+      // a plain write that waited brings its row back, whatever else there is
+      if (l.txn === null)
+        for (const c of not) {
+          const row = `${inRow(c.at)}/{}`;
+          if (c.at === row || row === `${c.at}/{}` || settled.has(row))
+            continue;
+          // into its list: where a peer has taken that away there is no place for a row
+          if (!settled.has(`${row.slice(0, row.indexOf('/'))}/[]`)) continue;
+          if (leaves(m.base).has(row) && this.setup.keyed)
+            if (!m.changes.some((d) => d.at === row)) this.faults.add(ROW_GONE);
+        }
     }
-    for (const l of r.unmade.slice(unmade))
+    for (const l of this.marked(r.unmade.slice(unmade)))
       if (!l.at.every((p) => this.wasEnded(this.made[l.made], p)))
         this.faults.add(UNTRUE);
     for (const l of r.dropped.slice(dropped)) {
@@ -3666,15 +4352,15 @@ export class World {
     // what is taken out is the place itself
     const put = c.to === ABSENT ? atOrIn : holder;
     const by = [...this.txns].filter(([t]) => t !== m.txn && put(t, c));
-    /** What the write that gave the row its key was made of. */
+    /** What it, and what it is in, needs by a rename. */
     const madeOf = [
-      ...m.rekeyed,
+      ...m.needs,
       ...[m.txn, ...by.map(([t]) => t)].flatMap((t) =>
         this.made.flatMap((o) =>
           t !== null &&
           o.txn === t &&
           o.changes.some((x) => under(c.at, rooted(x.at)))
-            ? o.rekeyed
+            ? o.needs
             : [],
         ),
       ),
@@ -3684,7 +4370,31 @@ export class World {
       madeOf.some((t) => this.txns.get(t) === 'aborted')
     )
       return this.count(WITH_IT);
-    if (m.txn !== null && madeOf.includes(m.txn)) return this.count(EACH_OTHER);
+    /** It is of, or waits for, two that need each other: one is published before the other. */
+    const of = [
+      ...(m.txn === null ? [] : [m.txn]),
+      ...m.needs,
+      ...by.map(([t]) => t),
+    ];
+    const isIn = (o: Made, u: number) =>
+      this.made.some(
+        (p) =>
+          p.txn === u &&
+          p.n < o.n &&
+          p.changes.some(
+            (d) =>
+              d.to !== ABSENT &&
+              isMark(d.at) &&
+              o.changes.some((x) => under(x.at, rooted(d.at))),
+          ),
+      );
+    const need = (t: number, u: number) =>
+      this.made.some((o) => o.txn === t && (o.needs.includes(u) || isIn(o, u)));
+    const mutual = of.some((t) =>
+      of.some((u) => u !== t && need(t, u) && need(u, t)),
+    );
+    if (mutual || (m.txn !== null && madeOf.includes(m.txn)))
+      return this.count(EACH_OTHER);
     const gives = (d: Diff) => m.txn !== null && atOrIn(m.txn, d);
     /** It moved a row that the other one had put in. */
     const movedOne = (o: Made) => {
@@ -3786,6 +4496,8 @@ export class World {
         changes,
         moved,
         turned,
+        shifted: shifted(base, now),
+        displaced: displaced(base, now, this.doc(at)),
         on,
         epoch: op.epoch,
         hid: this.hiding(this.at(at), changes, moved, flips),
@@ -3822,12 +4534,13 @@ export class World {
     const n = this.made.length;
     const eve = act.now ? this.eve(r) : undefined;
     if (!act.now) r.tick();
+    const sent = r.sent.length;
     r.write(
       act.txn ?? null,
       n,
       (before) => {
         if (eve) this.published(r, eve, before);
-        const wrote = written(act.w)(before);
+        const wrote = written(act.w, act.mark)(before);
         if (wrote) this.record(r, act, before, wrote);
         return wrote;
       },
@@ -3837,7 +4550,8 @@ export class World {
       },
     );
     const m = this.made[n];
-    if (!m && eve) this.idle.add(this.acts.length - 1);
+    if (!m && (eve || r.sent.length > sent))
+      this.idle.add(this.acts.length - 1);
     if (!m) return;
     if (act.txn !== undefined) this.txns.set(act.txn, 'open');
     const c = r.held.find((h) => h.made === n && h.rides);
@@ -3848,38 +4562,108 @@ export class World {
       m.waited = true;
       if ((m.rode?.length ?? 0) > 1) this.count(TWICE);
     }
+    const orders = this.named.get(ORDER);
     this.asWritten(r, m);
+    // what was put after a row stands otherwise once that row is moved again, or taken out
+    const isTurned = r.movedAgain || this.named.get(ORDER) !== orders;
+    const read = (doc: Rec) => canonical(doc, isTurned);
+    if (m.txn !== null && !m.blind.length && read(m.doc) !== read(r.shown()))
+      this.faults.add(NOT_READ_BACK);
   }
 
-  /** Transactions of others with a held write in the row whose key an act writes. */
-  private rekeyedIn(
+  /** The lists and records an act gives a row, or a value, of another key or name, and its needs. */
+  private keysOf(
+    r: Replica,
     { w, txn }: Act & { t: 'write' },
-    waiting: readonly Made[],
-    shown: ReadonlyMap<string, Leaf>,
-  ): readonly number[] {
-    if (!this.setup.keyed || w.w !== 'cell' || w.f !== 'id') return [];
-    const row = `rows/${w.id}`;
-    if (shown.has(`rows/${w.v}/{}`)) return [];
-    return waiting
-      .filter((m) => m.changes.some((c) => under(c.at, row)))
-      .flatMap((m) => (m.txn === null ? (m.rode ?? []) : [m.txn]))
-      .filter((t) => t !== txn);
+    [before, doc, settled]: readonly [Rec, Rec, Rec],
+    made: Pick<Made, 'changes' | 'flips'>,
+  ): Pick<Made, 'needs' | 'renames'> {
+    const { changes } = made;
+    const [was, now, base] = [leaves(before), leaves(doc), leaves(settled)];
+    const held = this.made.filter(
+      (m) => m.at === r.origin && r.held.some((h) => h.made === m.n),
+    );
+    const others = held.filter((m) => m.txn === null || m.txn !== txn);
+    const needs = new Set<number>();
+    const add = (m: Made): void =>
+      [...(m.txn === null ? (m.rode ?? []) : [m.txn]), ...m.needs]
+        .filter((t) => t !== txn && this.txns.get(t) !== 'aborted')
+        .forEach((t) => needs.add(t));
+    /** Whether a write is at or in a container, or put it there. */
+    const writes = (m: Pick<Made, 'changes' | 'flips'>, holder: string) =>
+      !holder ||
+      m.changes.some((c) => touches(c.at, holder)) ||
+      (holder === 'rows' && m.flips.length > 0);
+    const renames = new Set<string>();
+    const ids = (d: ReadonlyMap<string, Leaf>) =>
+      new Map(
+        [...d].flatMap(([p, v]) => {
+          const row = /^rows\/([^/]+)\/id$/.exec(p)?.[1];
+          return row === undefined ? [] : [[row, v] as const];
+        }),
+      );
+    /** What others put at a place, and is not in the base. */
+    const theirs = (at: string, v: Diff['to']) =>
+      is(base, at) !== v &&
+      others.some((m) => m.changes.some((e) => e.at === at && e.to === v));
+    if (this.setup.keyed) {
+      const had = ids(was);
+      const by = w.w === 'cell' && w.f === 'id';
+      if (by && `${String(w.id)}` !== `${String(w.v)}`) renames.add('rows');
+      for (const [row, to] of ids(now)) {
+        const from = had.get(row);
+        if (from === undefined || from === to) continue;
+        const there = [...had].some(([x, k]) => x !== row && k === to);
+        const carried = [...now].some(
+          ([p, v]) =>
+            under(p, `rows/${row}`) && was.get(p) === v && theirs(p, v),
+        );
+        if (there || carried) renames.add('rows');
+      }
+    }
+    // the same value, at the same place under another name, and the name it had is gone
+    for (const c of changes)
+      for (const d of changes) {
+        if (typeof c.to !== 'string' || d.to !== ABSENT || d.from !== c.to)
+          continue;
+        const [x, y] = [c.at.split('/'), d.at.split('/')];
+        const off = x.flatMap((k, i) => (k === y[i] ? [] : [i]));
+        if (x.length !== y.length || off.length !== 1) continue;
+        const gone = y.slice(0, off[0] + 1).join('/');
+        if ([...now.keys()].some((k) => under(k, gone))) continue;
+        const holder = y.slice(0, off[0]).join('/');
+        if (holder === 'rows' && !this.setup.keyed) continue;
+        if (theirs(d.at, d.from)) renames.add(holder);
+      }
+    for (const holder of renames)
+      others.filter((m) => writes(m, holder)).forEach(add);
+    for (const m of held)
+      if (m.renames.some((holder) => writes(made, holder))) add(m);
+    return {
+      needs: [...needs],
+      renames: txn === undefined && !needs.size ? [] : [...renames],
+    };
   }
 
   /** The transactions a plain write needs: the base lacks what it is at or in, and they gave it. */
   private needs(m: Made): ReadonlySet<number> {
     const base = leaves(m.base);
     const has = (at: string) => is(base, at) !== ABSENT;
-    const out = new Set<number>(m.rekeyed);
+    const out = new Set<number>(m.needs);
     const mine = new Set(
       m.changes.flatMap((c) => (c.to === ABSENT ? [] : c.at)),
     );
-    const from = (at: string) => {
+    /** A leaf in place of a record is no new place, but for what is put in the record. */
+    const from = (at: string, kind = true) => {
+      const own = rooted(at);
       const put = (o: Made, anew: boolean) =>
         o.n < m.n &&
         m.near.has(o.n) &&
         o.changes.some(
-          (c) => c.at === at && c.to !== ABSENT && (!anew || c.from === ABSENT),
+          (c) =>
+            (kind ? c.at === at : rooted(c.at) === own) &&
+            c.to !== ABSENT &&
+            (!anew || (kind ? c.from === ABSENT : !stood(o.before, own))),
         );
       // the last that put the place there, not one that wrote over what was there
       const by =
@@ -3889,7 +4673,7 @@ export class World {
         out.add(t);
     };
     for (const c of m.changes) {
-      if (c.from !== ABSENT && !has(c.at)) from(c.at);
+      if (c.from !== ABSENT && !has(c.at)) from(c.at, false);
       const way = rooted(c.at).split('/');
       for (let i = 1; i < way.length; i++)
         for (const mark of ['{}', '[]']) {
@@ -3941,17 +4725,9 @@ export class World {
     );
   }
 
-  private record(
-    r: Replica,
-    act: Act & { t: 'write' },
-    before: Rec,
-    wrote: Wrote,
-  ): void {
-    this.sentOf(r);
-    const settled = r.settled();
-    const every = this.arrived.get(act.at) as Arrived[];
-    const list = every.filter((a) => !a.lapsed);
-    const base = leaves(settled);
+  /** What of all that came a replica's screen hides now. */
+  private sight(r: Replica): Sight {
+    const list = (this.arrived.get(r.origin) ?? []).filter((a) => !a.lapsed);
     const waiting = this.waiting(r);
     /** A plain write, or a published one, has stood over it since: it no longer hides anything. */
     const ended = (m: Made, at: string) =>
@@ -3981,11 +4757,23 @@ export class World {
           !m.onScreen.has(a.dot) &&
           m.changes.some((c) => writesOver(c, 'rows/[]') && !ended(m, c.at)),
       );
-    const mark = act.scoped ? this.marks.get(act.at) : undefined;
-    const known = (a: Arrived) => !mark || mark.had.has(a.dot);
     // a write is hidden where the base took it and the screen has never shown it since
     const hidden = (a: Arrived) =>
-      a.hid.some((p) => (p.flip ? overAll(a) : over(a, p) && !putIn(p)));
+      [...a.displaced].some((x) => overMove(a, x)) ||
+      a.hid.some((p) =>
+        p.flip
+          ? overAll(a) || p.flip.some((x) => overMove(a, x))
+          : over(a, p) && !putIn(p),
+      );
+    /** A row that the write moved is where a held move has put it. */
+    const overMove = (a: Arrived, x: string) =>
+      a.shifted.has(x) &&
+      waiting.some(
+        (m) =>
+          m.shifted.has(x) &&
+          !m.onScreen.has(a.dot) &&
+          !ended(m, `rows/${x}/{}`),
+      );
     /** A row put in under a key hides no removal of the row it stands over. */
     const putIn = (p: Part) =>
       p.to === ABSENT &&
@@ -3995,19 +4783,45 @@ export class World {
     const covered = (a: Arrived) =>
       [...a.changes, ...a.moved].some((d) => over(a, d, true)) ||
       (a.turned && overAll(a)) ||
+      waiting.some((m) => [...m.shifted].some((x) => a.shifted.has(x))) ||
       waiting.some(
         (m) =>
           m.beside.has(a.dot) &&
           m.changes.some((c) => touches(c.at, a.path.replaceAll('.', '/'))),
       );
-    const unseen = new Set(
-      list.filter((a) => !known(a) || hidden(a)).map((a) => a.dot),
-    );
-    const first = list.findIndex((a) => !known(a) || covered(a));
+    const first = list.findIndex(covered);
     const sent = (a: Arrived) => a.dot.slice(0, a.dot.indexOf('@'));
     const met = list.find((a) => a.under.some((m) => waiting.includes(m)));
     // an envelope comes whole: what stands before that write in it came with it
     const under = met ? list.findIndex((a) => sent(a) === sent(met)) : -1;
+    const dots = (of: readonly Arrived[]) => new Set(of.map((a) => a.dot));
+    return {
+      hid: dots(list.filter(hidden)),
+      owes: dots(list.slice(0, first < 0 ? list.length : first)),
+      beside: dots(under < 0 ? [] : list.slice(under)),
+    };
+  }
+
+  private record(
+    r: Replica,
+    act: Act & { t: 'write' },
+    before: Rec,
+    wrote: Wrote,
+  ): void {
+    this.sentOf(r);
+    const settled = r.settled();
+    const every = this.arrived.get(act.at) as Arrived[];
+    const list = every.filter((a) => !a.lapsed);
+    const base = leaves(settled);
+    const waiting = this.waiting(r);
+    const now = this.sight(r);
+    // of a frontier: what it could not have seen was hidden when it was taken
+    const mark = act.scoped ? this.marks.get(act.at) : undefined;
+    const at = mark?.sight ?? now;
+    const known = (a: Arrived) => !mark || mark.had.has(a.dot);
+    const unseen = new Set(
+      list.filter((a) => !known(a) || at.hid.has(a.dot)).map((a) => a.dot),
+    );
     const changes = differ(before, wrote.doc);
     // a leaf written with the value it had is a write all the same
     if (!changes.length && wrote.path.length) {
@@ -4017,6 +4831,7 @@ export class World {
       const v = leaves(before).get(at.join('/'));
       if (v !== undefined) changes.push({ at: at.join('/'), from: v, to: v });
     }
+    const flips = flipped(before, wrote.doc);
     this.made.push({
       n: this.made.length,
       act: this.acts.length - 1,
@@ -4025,20 +4840,18 @@ export class World {
       changes,
       saw: new Set(list.map((a) => a.dot).filter((d) => !unseen.has(d))),
       unseen,
-      onScreen: new Set(list.filter((a) => !hidden(a)).map((a) => a.dot)),
-      owes: new Set(
-        list.slice(0, first < 0 ? list.length : first).map((a) => a.dot),
-      ),
-      beside: new Set(under < 0 ? [] : list.slice(under).map((a) => a.dot)),
+      onScreen: new Set(list.flatMap((a) => (now.hid.has(a.dot) ? [] : a.dot))),
+      owes: new Set(list.flatMap((a) => (at.owes.has(a.dot) ? a.dot : []))),
+      beside: new Set([...now.beside, ...at.beside]),
       bump: !!act.bump,
       blind: this.blindTo(r, before),
       idle: new Set(
         changes.filter((c) => is(base, c.at) === c.to).map((c) => c.at),
       ),
       structural: !same(rowIds(before), rowIds(wrote.doc)),
-      flips: flipped(before, wrote.doc),
+      flips,
       shifted: shifted(before, wrote.doc),
-      rekeyed: this.rekeyedIn(act, waiting, leaves(before)),
+      ...this.keysOf(r, act, [before, wrote.doc, settled], { changes, flips }),
       near: new Set(
         waiting
           .filter((m) => m.txn === null || m.txn !== act.txn)
@@ -4133,11 +4946,22 @@ export class World {
   /** A value nobody but open and aborted transactions wrote. */
   private secret(v: Leaf): boolean {
     if (typeof v !== 'string' || this.initial.has(v)) return false;
-    const by = this.made.filter((m) => m.changes.some((d) => d.to === v));
-    return (
-      by.length > 0 &&
-      by.every((m) => m.txn !== null && this.txns.get(m.txn) !== 'ended')
-    );
+    // each value is written once: who wrote it first made it, and any other one has copied it
+    const by = this.made.find((m) => m.changes.some((d) => d.to === v));
+    return !!by && by.txn !== null && this.txns.get(by.txn) !== 'ended';
+  }
+  /** A value the app has put into another container than the one it was shown in. */
+  private isCopy(m: Made, c: Diff): boolean {
+    const [was, now] = [leaves(m.before), leaves(m.doc)];
+    const from = [...was].filter(([, v]) => v === c.to).map(([at]) => at);
+    return !from.some((at) => {
+      const [x, y] = [at.split('/'), c.at.split('/')];
+      const off = x.flatMap((k, i) => (k === y[i] ? [] : [i]));
+      if (x.length !== y.length || off.length !== 1) return false;
+      const gone = x.slice(0, off[0] + 1).join('/');
+      if (gone.startsWith('rows/') && !this.setup.keyed) return false;
+      return ![...now.keys()].some((k) => under(k, gone));
+    });
   }
 
   private sentOf(r: Replica): void {
@@ -4172,8 +4996,8 @@ export class World {
     const authors = [...new Set(by.map((c) => this.made[c.made]))];
     // P1
     const own = this.made
-      .filter((m) => m.txn === null)
-      .flatMap((m) => m.changes);
+      .filter((m) => m.txn === null || this.txns.get(m.txn) === 'ended')
+      .flatMap((m) => m.changes.filter((c) => this.isCopy(m, c)));
     for (const op of env.ops)
       for (const v of [op.next, op.prev] as Slot[])
         for (const [at, x] of leaves(v, op.path.join('/')))
@@ -4195,7 +5019,15 @@ export class World {
           authors.some((m) => m.n < o.n),
       );
       const wrote = authors.flatMap((m) => m.changes);
-      for (const d of differ(from, to))
+      const was = leaves(from);
+      const back = new Set<string>();
+      for (const d of differ(from, to)) {
+        const row = /^rows\/[^/]+(?=\/)/.exec(d.at)?.[0];
+        if (kind === 'rider' && row && !was.has(`${row}/{}`))
+          if (!wrote.some((c) => c.at === `${row}/{}`)) {
+            back.add(row);
+            continue;
+          }
         if (
           !into.some((o) =>
             o.changes.some(
@@ -4216,6 +5048,8 @@ export class World {
               ? CONTAINER
               : 'P3 carries a change its author did not make',
           );
+      }
+      this.putBack(r, by, back, wrote, leaves(to));
       const has = leaves(to);
       if (kind === 'plain')
         for (const m of authors) {
@@ -4312,8 +5146,19 @@ export class World {
       if (id !== undefined && !was.has(`${row}/{}`)) back.add(row);
       else this.faults.add(FOREIGN);
     }
+    this.putBack(r, by, back, wrote, has);
+  }
+
+  /** A row that was gone is there as the base had it last, but for what the authors changed. */
+  private putBack(
+    r: Replica,
+    by: readonly Change[],
+    back: ReadonlySet<string>,
+    wrote: readonly Diff[],
+    has: ReadonlyMap<string, Leaf>,
+  ): void {
     for (const row of back) {
-      const c = by.find((x) => under(placed(x.edit), row));
+      const c = by.find((x) => under(this.byMark(x.made, placed(x.edit)), row));
       if (!c) {
         this.faults.add(FOREIGN);
         continue;
@@ -4382,7 +5227,12 @@ export class World {
       if (this.ownAgain(m, c)) continue;
       if (is(has, at) === to || this.waitedOver(m, at)) continue;
       // a leaf or a removal, ended by a write below it
-      const over = [...r.ended, ...r.unmade, ...r.lost, ...r.fallen];
+      const over = this.marked([
+        ...r.ended,
+        ...r.unmade,
+        ...r.lost,
+        ...r.fallen,
+      ]);
       if (over.some((l) => l.made === m.n && speaksOf(l, at))) continue;
       const own = rooted(at);
       const above = own.slice(0, own.lastIndexOf('/'));
@@ -4490,7 +5340,9 @@ export class World {
     for (const m of this.made) {
       if (m.txn !== null || this.at(m.at).destroyed || this.publishedBy(m))
         continue;
-      const lost = this.at(m.at).lost.filter((l) => l.made === m.n);
+      const lost = this.marked(this.at(m.at).lost).filter(
+        (l) => l.made === m.n,
+      );
       if (lost.length) this.count('a plain write is lost and named');
       if (m.rode?.some((t) => this.txns.get(t) === 'aborted')) {
         this.droppedOne(m);
@@ -4520,7 +5372,9 @@ export class World {
 
   /** A plain write that rode with a transaction that aborted is named, unless it was written over. */
   private droppedOne(m: Made): void {
-    const said = this.at(m.at).dropped.filter((l) => l.made === m.n);
+    const said = this.marked(this.at(m.at).dropped).filter(
+      (l) => l.made === m.n,
+    );
     if (said.length) this.count(DROPPED);
     const over = (at: string) =>
       this.made.filter(
@@ -4601,19 +5455,19 @@ export class World {
         this.faults.add('P6 one transaction in two envelopes');
       const into = this.into.get(txn) ?? [r.settled()];
       const has = into.map((d) => leaves(d));
-      for (const l of r.lost)
+      for (const l of this.marked(r.lost))
         if (l.txn === txn && l.was)
           this.faults.add(l.was === 'in a gone row' ? NOT_LEFT : NOT_KEPT);
       for (const m of mine) {
         for (const c of m.changes) {
           if (has.some((d) => is(d, c.at) === c.to)) continue;
           const said = (l: Lost) => l.made === m.n && speaksOf(l, c.at);
-          if (r.lost.some(said)) {
+          if (this.marked(r.lost).some(said)) {
             if (c.to !== ABSENT && !isMark(c.at))
               this.count('a saved write is lost and named');
             continue;
           }
-          if (r.unmade.some(said) || this.ownAgain(m, c)) continue;
+          if (this.marked(r.unmade).some(said) || this.ownAgain(m, c)) continue;
           // it left the row as it was, and that does not put it back
           const row = `${inRow(c.at)}/{}`;
           if (c.from === c.to && c.at.startsWith('rows/'))
@@ -4672,7 +5526,9 @@ export class World {
     const out = live.filter((m) => this.publishedBy(m));
     for (const m of live) {
       const { lost, unmade } = this.at(m.at);
-      const names = [...lost, ...unmade].filter((l) => l.made === m.n);
+      const names = this.marked([...lost, ...unmade]).filter(
+        (l) => l.made === m.n,
+      );
       const sent = out.includes(m);
       for (const c of m.changes) {
         if (is(end, c.at) === c.to || names.some((l) => speaksOf(l, c.at)))
@@ -4844,6 +5700,82 @@ export class World {
     return is(leaves(bare.document()), c.at) !== c.to;
   }
 
+  /**
+   * What holds where both sides give rows keys at once, and the fold, which tells a row by its key,
+   * may keep either: the replicas agree (P8), nothing of an open or aborted transaction is out (P1),
+   * and each write is sent, named, or written over on its own replica.
+   */
+  weakly(): ReadonlySet<string> {
+    const out = new Set(
+      [...this.faults].filter((f) => /^P[18] /.test(f) || f === NOT_READ_BACK),
+    );
+    if (this.setup.bare) return out;
+    for (const m of this.made) {
+      const r = this.at(m.at);
+      if (m.txn !== null && this.txns.get(m.txn) !== 'ended') continue;
+      if (r.destroyed || [...r.lost, ...r.dropped].some((l) => l.made === m.n))
+        continue;
+      const id = (doc: Rec, at: string) => is(leaves(doc), `${inRow(at)}/id`);
+      // rows change their keys and stand twice: a value is met in any of them, for each act writes
+      // values of its own; a key, or a row, in the one of that key or that mark
+      const has = (doc: Rec, c: Diff): boolean => {
+        const [, mark, ...way] = c.at.split('/');
+        const rows = slot(doc, 'rows');
+        if (!way.length || !isArr(rows) || !c.at.startsWith('rows/'))
+          return is(leaves(doc), c.at) === c.to;
+        const out = c.to === ABSENT;
+        const key = id(out ? m.before : m.doc, c.at);
+        // a row taken out under one key may stand under the one a peer gave it
+        const own = rows.filter((x) => {
+          if (!out && way[0] !== 'id' && !isMark(c.at)) return true;
+          const isKey = isRec(x) && x['id'] === key;
+          return out && key !== ABSENT
+            ? isKey && markOf(x) === mark
+            : isKey || markOf(x) === mark;
+        });
+        return own.length
+          ? own.some((x) => is(leaves(x), way.join('/')) === c.to)
+          : c.to === ABSENT;
+      };
+      const silent = m.changes.some((c) => {
+        const key = id(c.to === ABSENT ? m.before : m.doc, c.at);
+        return (
+          // nothing to send where the base has it, a write and its undoing in one take-up too
+          !m.idle.has(c.at) &&
+          // carried along in a row that gets another key it is no write: a peer's may show there
+          !m.changes.some((d) => d.to === ABSENT && d.from === c.to) &&
+          ![r.settled(), ...r.sent.map((s) => s.to as Rec)].some((doc) =>
+            has(doc, c),
+          ) &&
+          // a row that a peer has written in, unseen, outlives a removal
+          !(
+            c.to === ABSENT &&
+            this.made.some(
+              (o) =>
+                o.at !== m.at &&
+                !m.near.has(o.n) &&
+                o.changes.some((d) => touches(d.at, inRow(c.at))),
+            )
+          ) &&
+          !this.made.some(
+            (o) =>
+              o.at === m.at &&
+              o.n > m.n &&
+              o.changes.some(
+                (d) =>
+                  touches(d.at, c.at) ||
+                  (key !== ABSENT &&
+                    d.to !== ABSENT &&
+                    id(o.doc, d.at) === key),
+              ),
+          )
+        );
+      });
+      if (silent) out.add(SILENT);
+    }
+    return out;
+  }
+
   /** What today's fold of an array is known to lose, by the envelopes sent. */
   foldLoses(m?: Made, c?: Diff): string | undefined {
     if (m && c && !this.foldAlone(m, c)) return undefined;
@@ -4876,6 +5808,31 @@ export class World {
       differ(b.op.prev, b.op.next, 'rows').some((d) =>
         touches(d.at, top(m, c).at),
       );
+    const keys = new Set(
+      this.made.flatMap((o) => {
+        const id = c && is(leaves(o.doc), `${inRow(top(m ?? o, c).at)}/id`);
+        return id === undefined || id === ABSENT ? [] : [id];
+      }),
+    );
+    const byKey = (v: unknown, k: Leaf): readonly Val[] =>
+      isArr(v) ? v.filter((x) => isRec(x) && x['id'] === k) : [];
+    /** Whether both write at a key of the row, and one of them puts a row there, or takes it out. */
+    const atKey = (a: One, b: One) =>
+      [...keys].some((k) => {
+        const rows = [a, b].map(({ op }) =>
+          [op.prev, op.next].map((v) => byKey(v, k)),
+        );
+        return (
+          rows.every(([x, y]) => !same(x, y)) &&
+          rows.some(([x, y]) => !same(x.map(markOf), y.map(markOf)))
+        );
+      });
+    if (
+      this.setup.keyed &&
+      at.some((a) => a.mine && at.some((b) => apart(a, b) && atKey(a, b))) &&
+      !at.some((a) => a.mine && at.some((b) => apart(a, b) && there(b)))
+    )
+      return ONE_KEY;
     if (at.some((a) => a.mine && at.some((b) => apart(a, b) && there(b))))
       return 'beside a write at the same place in a row the fold keeps one of the two';
     if (!this.setup.keyed)
@@ -4907,6 +5864,17 @@ export const played = (
 ): World => new World(rules, setup).run(acts).close(how);
 
 /** The end document with its rows in no order: what a promise about content compares. */
+const canonical = (v: unknown, inNoOrder: boolean): string => {
+  if (isArr(v)) {
+    const items = v.map((x) => canonical(x, inNoOrder));
+    return `[${(inNoOrder ? items.sort() : items).join()}]`;
+  }
+  if (!isRec(v)) return JSON.stringify(v);
+  return `{${Object.keys(v)
+    .sort()
+    .map((k) => `${k}:${canonical(v[k], inNoOrder)}`)
+    .join()}}`;
+};
 export const content = (doc: Rec): string =>
   JSON.stringify([...leaves(doc)].sort(([a], [b]) => (a < b ? -1 : 1)));
 
@@ -4985,7 +5953,15 @@ export const asIfNever = (w: World): string | undefined => {
     const tick: Act = { t: 'tick', at: a.at };
     if (!m) return a.now && !w.idle.has(i) ? [] : [tick];
     if ((m.txn !== null && gone.includes(m.txn)) || rode(m)) return [tick];
-    return atOnce(m) ? [a, tick] : [a];
+    const rows = slot(m.before, 'rows');
+    const { w: wrote } = a;
+    const row =
+      'id' in wrote && isArr(rows)
+        ? rows.find((r) => isRec(r) && same(r['id'], wrote.id))
+        : undefined;
+    const mark = row === undefined ? undefined : markOf(row);
+    const again = { ...a, mark };
+    return atOnce(m) ? [again, tick] : [again];
   });
   const ref = new World(w.rules, w.setup).run(acts).deliver();
   if (ref.made.length !== acts.filter((a) => a.t === 'write').length)
@@ -5003,10 +5979,18 @@ export const asIfNever = (w: World): string | undefined => {
     return 'a list written whole is another one without it';
   if (content(ref.doc('A')) !== content(w.doc('A'))) {
     if (unseenRemoval(w, ref, gone)) return 'a removal nobody saw';
-    const named = w.all.flatMap((r) => r.lost);
+    const named = w.all.flatMap((r) => w.marked(r.lost));
     const unseen = w.unseenPlaces();
+    const stay = leaves(w.doc('A'));
+    // a write in a row that is gone would have brought all of the row back
     const told = (d: Diff) =>
-      named.some((l) => l.at.some((p) => touches(p, d.at)));
+      named.some((l) =>
+        l.at.some(
+          (p) =>
+            touches(p, d.at) ||
+            (!stay.has(`${inRow(d.at)}/{}`) && inRow(p) === inRow(d.at)),
+        ),
+      );
     const off = differ(ref.doc('A'), w.doc('A')).filter((d) => !told(d));
     if (!off.length) return 'a write was lost and named';
     if (off.every((d) => unseen.some((p) => touches(p, d.at))))
@@ -5025,10 +6009,11 @@ export const asIfNever = (w: World): string | undefined => {
       ),
     );
     if (twice) return 'a record put in on both sides is one value';
-    const rows = differ(ref.doc('A'), w.doc('A')).every((d) =>
-      d.at.startsWith('rows/'),
-    );
-    if (rows && (w.foldLoses() ?? ref.foldLoses()))
+    // what is named is told already: today's fold is asked for the rest
+    if (
+      off.every((d) => d.at.startsWith('rows/')) &&
+      (w.foldLoses() ?? ref.foldLoses())
+    )
       return "today's fold of an array";
     const tookOut = w.made.some(
       (m) =>
@@ -5144,7 +6129,13 @@ export type Kinds = {
     | 'edit-and-push'
     | 'push-deep'
     | 'two-edits'
+    /** A row given a key of `ids`, by its field or by the list; a row put in under one. */
+    | 'key'
+    | 'key-by-list'
+    | 'put'
   )[];
+  /** The lists of plain values that `item` and its kin write, and what they put there. */
+  readonly lists?: readonly Put1[];
   readonly paths?: readonly string[];
   /** Transactions of A, and of B. */
   readonly txns?: readonly [number, number];
@@ -5152,6 +6143,14 @@ export type Kinds = {
   readonly more?: readonly ('hydrate' | 'bump' | 'scoped' | 'destroy')[];
   /** Values from a pool of two, so that two writes can write the same. */
   readonly few?: boolean;
+  /** Who writes, where not everyone does. */
+  readonly writers?: readonly Who[];
+  /** The keys rows are found under and given. */
+  readonly ids?: readonly string[];
+  /** Judged by the weaker law alone, `World.weakly`. */
+  readonly weak?: boolean;
+  /** How often `more` has its turn, a quarter of the acts by default. */
+  readonly often?: number;
   /** What a `set` writes, and where; what a `delete` takes out; the same in a row. */
   readonly sets?: readonly Put1[];
   readonly outs?: readonly string[];
@@ -5180,7 +6179,7 @@ export const generate = (k: Kinds, seed: number): Act[] => {
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)];
   const names = (['A', 'B', 'C'] as const).slice(0, k.setup.peers ?? 2);
   const [na, nb] = k.txns ?? [2, 0];
-  const ids = ['1', '2', '3'];
+  const ids = [...(k.ids ?? ['1', '2', '3'])];
   const fresh = (i: number): string => (k.few ? pick(['p', 'q']) : `v${i}`);
   const write = (i: number): Write => {
     const w = pick(k.writes);
@@ -5204,6 +6203,25 @@ export const generate = (k: Kinds, seed: number): Act[] => {
       const id = `n${i}`;
       ids.push(id);
       return { w, id, v };
+    }
+    if (w === 'put')
+      return {
+        w: pick(['push', 'first'] as const),
+        id: pick(ids),
+        v,
+        m: `m${i}`,
+      };
+    if (w === 'key' || w === 'key-by-list') {
+      const id = pick(ids);
+      const to = pick(ids.filter((x) => x !== id));
+      const by = { id, f: 'id', v: to };
+      return w === 'key'
+        ? { w: 'cell', ...by }
+        : { w: 'cell-whole', ...by, m: `m${i}` };
+    }
+    if (w === 'rename') {
+      const p = pick(['a.b', 'a.c', 'x', 'r.k']);
+      return { w, p, to: pick(p === 'x' ? ['y', 'z'] : ['b', 'c', 'n']) };
     }
     if (w === 'push-deep') {
       const id = pick(ids);
@@ -5242,6 +6260,18 @@ export const generate = (k: Kinds, seed: number): Act[] => {
       return { w, id: `n${i}`, v, row };
     }
     if (w === 'do') return { w, to: (d) => d };
+    if (
+      w === 'item' ||
+      w === 'item-in' ||
+      w === 'item-out' ||
+      w === 'item-to'
+    ) {
+      const [p, make] = pick(k.lists ?? []);
+      const i = Math.floor(r() * 5);
+      if (w === 'item-out') return { w, p, i };
+      if (w === 'item-to') return { w, p, i, to: Math.floor(r() * 5) };
+      return { w, p, i: r() < 0.5 ? 'end' : i, v: make(v) };
+    }
     if (w === 'edit-and-cut') return { w, id, v, cut: pick(ids) };
     return { w, id };
   };
@@ -5249,11 +6279,12 @@ export const generate = (k: Kinds, seed: number): Act[] => {
   const n = 3 + Math.floor(r() * 9);
   for (let i = 0; i < n; i++) {
     const x = r();
-    const at = pick(names);
+    const at = pick(k.writers ?? names);
     const other = pick(names.filter((o) => o !== at));
     const mine = at === 'A' ? na : at === 'B' ? nb : 0;
     const txn = (at === 'A' ? 0 : 10) + 1 + Math.floor(r() * mine);
-    const flag = k.more?.length && r() < 0.25 ? pick(k.more) : undefined;
+    const flag =
+      k.more?.length && r() < (k.often ?? 0.25) ? pick(k.more) : undefined;
     if (flag === 'hydrate') acts.push({ t: 'hydrate', at, from: other });
     else if (flag === 'destroy' && r() < 0.3)
       acts.push({ t: 'destroy', at: 'A' });
@@ -5321,11 +6352,21 @@ export const tally = (): Tally => ({
 export const add = (
   out: Tally,
   acts: readonly Act[],
-  k: Pick<Kinds, 'setup' | 'how'>,
+  k: Pick<Kinds, 'setup' | 'how' | 'weak'>,
   rules: Rules,
 ): void => {
   const w = played(acts, k.setup, rules, k.how);
   out.histories++;
+  if (k.weak) {
+    for (const f of w.weakly()) {
+      const bad = (h: readonly Act[]) =>
+        played(h, k.setup, rules, k.how).weakly().has(f);
+      const was = out.faults.get(f);
+      if (was) was.n++;
+      else out.faults.set(f, { n: 1, example: said(shrunk(acts, bad)) });
+    }
+    return;
+  }
   const never = asIfNever(w);
   if (never === 'content') w.faults.add(NEVER);
   if (!w.txns.size && !asToday(w)) w.faults.add(TODAY);
@@ -5460,6 +6501,107 @@ export const MORE: readonly Kinds[] = [
 ];
 
 /** Made for the findings of the last cold read. */
+/** Rows with a mark of their own, so that their keys can be written. */
+export const MARKED: Rec = {
+  x: 'x0',
+  a: { b: 'b0', c: 'c0' },
+  rows: [
+    { id: '1', m: 'r1', t: 't1', u: 'u1' },
+    { id: '2', m: 'r2', t: 't2', u: 'u2' },
+  ],
+};
+/** Keys and names that are written, and frontiers taken at any moment. */
+export const RENAMES: readonly Kinds[] = [
+  {
+    name: 'rows given another key',
+    setup: { keyed: true, start: MARKED },
+    writes: ['key', 'key', 'put', 'put', 'cell', 'cell'],
+    ids: ['1', '2', '5'],
+    writers: ['A'],
+    txns: [2, 0],
+  },
+  {
+    name: 'rows given another key on both sides',
+    setup: { keyed: true, start: MARKED },
+    writes: ['key', 'key-by-list', 'put', 'cell', 'cell', 'cell-whole', 'top'],
+    ids: ['1', '2', '5'],
+    txns: [2, 1],
+    weak: true,
+  },
+  {
+    name: 'fields of a record given another name',
+    setup: { keyed: true },
+    writes: ['rename', 'rename', 'set', 'set', 'delete'],
+    paths: ['x', 'a.b', 'a.c', 'r.k'],
+    outs: ['a.b', 'a.c', 'r'],
+    txns: [2, 0],
+  },
+  {
+    name: 'scopes under a frontier taken at any moment',
+    setup: { keyed: true },
+    writes: ['set', 'set', 'cell', 'top', 'bottom', 'push'],
+    paths: ['x', 'a.b'],
+    more: ['scoped'],
+    often: 0.5,
+    txns: [2, 0],
+  },
+];
+/** Lists of plain values: no row in them has a field to be told by. */
+const ITEMS: readonly Write['w'][] = [
+  'item',
+  'item',
+  'item',
+  'item-in',
+  'item-in',
+  'item-out',
+  'item-to',
+];
+const BARE: Rec = { x: 'x0', tags: ['t1', 't2', 't1'], n: [1, 0, 1] };
+const NESTED: Rec = { x: 'x0', in: [['p', 'q'], ['r'], []] };
+const COUNT = (v: string): Val => Number(v.replace(/\D/g, '')) || 0;
+export const ITEM_KINDS: readonly Kinds[] = [
+  {
+    name: 'a list of strings, and one of numbers',
+    setup: { keyed: false, start: BARE, bare: true },
+    writes: ITEMS,
+    lists: [
+      ['tags', (v) => v],
+      ['n', COUNT],
+    ],
+    weak: true,
+  },
+  {
+    name: 'strings that are there twice',
+    setup: { keyed: false, start: BARE, bare: true },
+    writes: ITEMS,
+    lists: [['tags', (v) => (v === 'p' ? 't1' : 't2')]],
+    few: true,
+    weak: true,
+  },
+  {
+    name: 'a list of strings, both sides hold, and three replicas',
+    setup: { keyed: false, start: BARE, bare: true, peers: 3 },
+    writes: [...ITEMS, 'set'],
+    paths: ['x', 'tags'],
+    lists: [['tags', (v) => v]],
+    txns: [2, 1],
+    more: ['hydrate', 'bump'],
+    weak: true,
+  },
+  {
+    name: 'a list in a list',
+    setup: { keyed: false, start: NESTED, bare: true },
+    writes: ITEMS,
+    lists: [
+      ['in', (v) => [v]],
+      ['in', (v) => v],
+      ['in.0', (v) => v],
+      ['in.1', (v) => v],
+    ],
+    weak: true,
+  },
+];
+
 export const EXTRA: readonly Kinds[] = [
   {
     name: 'three replicas with hydrate',
@@ -5654,6 +6796,12 @@ export const SMALL: readonly {
   readonly size: number;
   readonly acts: readonly ((i: number) => Act)[];
 }[] = (() => {
+  const key = (id: string, v: string) => (): Write => ({
+    w: 'cell',
+    id,
+    f: 'id',
+    v,
+  });
   const by =
     (at: Who, w: (v: string) => Write, txn?: number) =>
     (i: number): Act => ({ t: 'write', at, w: w(`v${i}`), txn });
@@ -5781,6 +6929,31 @@ export const SMALL: readonly {
         by('A', flat),
         by('B', leaf),
         by('B', flat),
+        ...ends,
+      ],
+    },
+    {
+      name: 'rows given another key',
+      setup: {
+        keyed: true,
+        start: { rows: (MARKED['rows'] as readonly Val[]).slice(0, 2) },
+      },
+      size: 4,
+      acts: [
+        ...[1, 2, undefined].flatMap((txn) => [
+          by('A', key('1', '5'), txn),
+          by('A', key('2', '1'), txn),
+          by('A', cell('1'), txn),
+          by('A', cell('5'), txn),
+          (i: number): Act => ({
+            t: 'write',
+            at: 'A',
+            txn,
+            w: { w: 'push', id: '1', v: `v${i}`, m: `m${i}` },
+          }),
+        ]),
+        by('B', cell('1')),
+        by('B', cut),
         ...ends,
       ],
     },

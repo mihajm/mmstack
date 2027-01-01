@@ -82,7 +82,9 @@ type Entry = {
   readonly txn: Id;
   readonly sig: string;
   readonly pre: number;
-  readonly prev: Entry | null;
+  /** What an abort goes back to: `pre`, without the writes undone since. */
+  back: number;
+  prev: Entry | null;
   mine: number;
   open: boolean;
 };
@@ -162,7 +164,6 @@ class World {
   /** the entry that last recorded each signal */
   readonly owner = new Map<string, Entry | null>();
   /** every writer label, in order, per signal */
-  readonly sigWrites = new Map<string, string[]>();
   /** every value a signal ever held */
   readonly sigValues = new Map<string, Set<number>>();
   /** oracle side: who produced each (globally unique) value */
@@ -181,7 +182,6 @@ class World {
     for (const s of sigs) {
       this.value.set(s, this.fresh('init'));
       this.owner.set(s, null);
-      this.sigWrites.set(s, []);
       this.sigValues.set(s, new Set([must(this.value.get(s))]));
     }
   }
@@ -280,6 +280,7 @@ class World {
         txn: c,
         sig,
         pre: must(this.value.get(sig)),
+        back: must(this.value.get(sig)),
         prev,
         mine: 0,
         open: cur !== null,
@@ -291,7 +292,6 @@ class World {
     const value = this.fresh(label);
     this.value.set(sig, value);
     for (const e of touched) e.mine = value;
-    must(this.sigWrites.get(sig)).push(label);
     must(this.sigValues.get(sig)).add(value);
     this.writes.push({ sig, inSliceOf: cur, claimers });
     this.emit({ k: 'write', sig, value });
@@ -443,10 +443,21 @@ class World {
       }
       const owned = this.owner.get(e.sig) === e;
       if (owned && this.value.get(e.sig) === e.mine)
-        this.value.set(e.sig, e.pre);
+        this.value.set(e.sig, e.back);
       if (owned) this.owner.set(e.sig, e.prev);
+      else this.lift(e);
     }
     t.entries.length = 0;
+  }
+
+  /** The entry right above one that is undone goes back to what that one found. */
+  private lift(e: Entry): void {
+    for (const t of this.txns.values())
+      for (const above of t.entries) {
+        if (above.prev !== e) continue;
+        above.prev = e.prev;
+        if (above.back === e.mine) above.back = e.back;
+      }
   }
 
   ownerOf(sig: string): Id | null {
@@ -580,16 +591,6 @@ function runTrace(
   const sliceOf = new Map<number, Id>(); // flight id → body whose slice started it
   const scheduledBy: Id[] = [];
   const sliceSigs = new Map<Id, Set<string>>();
-  // value before the body's first owned write, and where in the signal's write order it happened
-  const firstPre = new Map<Id, Map<string, { pre: number; at: number }>>();
-  const noteFirst = (id: Id, sig: string) => {
-    const m = must(firstPre.get(id));
-    if (!m.has(sig))
-      m.set(sig, {
-        pre: must(w.value.get(sig)),
-        at: must(w.sigWrites.get(sig)).length,
-      });
-  };
   const retains: [Id, number][] = [];
   const nested: { into: Id; token: number }[] = [];
   const firstOutcome = new Map<Id, Outcome>();
@@ -606,7 +607,6 @@ function runTrace(
       w.enter(b.id, () => {
         for (const op of ops) {
           if (op.k === 'write') {
-            if (!wasSettled) noteFirst(b.id, op.sig);
             w.write(op.sig);
             if (!wasSettled) must(sliceSigs.get(b.id)).add(op.sig);
           } else if (op.k === 'flight') {
@@ -617,7 +617,6 @@ function runTrace(
             nested.push(w.nestedStart());
             if (stats) stats.nested++;
             for (const s of op.sigs) {
-              if (!wasSettled) noteFirst(b.id, s);
               w.write(s);
               if (!wasSettled) must(sliceSigs.get(b.id)).add(s);
             }
@@ -648,6 +647,13 @@ function runTrace(
         bad.add('P1-write-exact');
   };
 
+  const isStanding = (value: number): boolean => {
+    const by = w.txns.get(w.origin.get(value) ?? '')?.outcome;
+    if (!by || by.kind === 'completed') return true;
+    return (
+      by.kind === 'aborted' && by.reason === 'destroyed' && !opt.destroyRestores
+    );
+  };
   const checkedEnd = (id: Id, fn: () => void, restoring: boolean) => {
     const t = txn(id);
     const was = t.status;
@@ -664,14 +670,9 @@ function runTrace(
       const ours = log.has(s) && w.origin.get(must(before.get(s))) === id;
       const now = must(w.value.get(s));
       if (ours) {
-        // its write is gone, replaced by a value the signal really held
-        if (w.origin.get(now) === id || !must(w.sigValues.get(s)).has(now))
-          bad.add('P4-restore-exact');
-        // nobody else wrote it since the body's first write: exactly the pre-value
-        const first = must(firstPre.get(id)).get(s);
-        const since = must(w.sigWrites.get(s)).slice(first?.at ?? 0);
-        if (first && since.every((l) => l === id) && now !== first.pre)
-          bad.add('P4-restore-exact');
+        // its write is gone, and the newest one that was not undone is shown
+        const standing = [...must(w.sigValues.get(s))].filter(isStanding);
+        if (now !== standing.at(-1)) bad.add('P4-restore-exact');
       }
       if (!ours && w.value.get(s) !== before.get(s))
         bad.add('P4b-committed-survives');
@@ -703,7 +704,6 @@ function runTrace(
       b.opened = true;
       w.open(b.id);
       sliceSigs.set(b.id, new Set());
-      firstPre.set(b.id, new Map());
     }
     const step = b.script[b.cursor++];
     if (step.k === 'slice') runSlice(b, step.ops);
@@ -1168,17 +1168,18 @@ describe('PINS: async transaction model', () => {
     expect(w2.value.get('s0')).toBe(v0.get('s0'));
   });
 
-  it('INHERITED: an aborted writer that yielded can come back when the writer above it aborts', () => {
+  it('an aborted writer that yielded does not come back when the writer above it aborts', () => {
     const w = world();
+    const before = w.value.get('s0');
     w.open('A');
     w.open('B');
     w.enter('B', () => w.write('s0'));
-    const bs = w.value.get('s0');
     w.enter('A', () => w.write('s0')); // A's undo entry points at B's value
-    w.cancel('B', 'abort'); // yields: A took over
-    w.cancel('A', 'abort'); // restores A's pre, which is B's aborted write
-    expect(w.value.get('s0')).toBe(bs);
-    expect(w.origin.get(must(w.value.get('s0')))).toBe('B');
+    const as = w.value.get('s0');
+    w.cancel('B', 'abort'); // yields: A took over, and now goes back to what B found
+    expect(w.value.get('s0')).toBe(as);
+    w.cancel('A', 'abort');
+    expect(w.value.get('s0')).toBe(before);
   });
 
   it('completion waits for attributed pending and retains, never for a load already in flight', () => {

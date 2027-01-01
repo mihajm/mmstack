@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ONE_KEY,
   content,
   type Act,
   add,
@@ -18,6 +19,7 @@ import {
   type Enough,
   every,
   EXTRA,
+  ITEM_KINDS,
   faultsOf,
   FIELDS,
   FOREIGN,
@@ -34,6 +36,7 @@ import {
   NOT_LEFT,
   NOT_THERE,
   NOT_TOLD,
+  NOT_READ_BACK,
   NOT_WRITTEN,
   nth,
   ORDER,
@@ -43,7 +46,9 @@ import {
   PUT_BACK,
   type Rec,
   RETURNS,
+  RENAMES,
   row,
+  ROW_GONE,
   ROW_BACK,
   rowIds,
   RULES,
@@ -52,6 +57,7 @@ import {
   set,
   type Setup,
   SHOWN_LOST,
+  SILENT,
   SINCE,
   SMALL,
   STUCK,
@@ -617,11 +623,11 @@ describe('directed: identity', () => {
     expect(s(0).end(1).deliver().docs()).toEqual(both({ rows: [{ t: 'T!' }] }));
   });
 
-  it('a key becomes double and single again: the intent waits, and is shown again', () => {
+  it('a key becomes double and single again: the intent stays with its row', () => {
     const s = new Scene(ab, true)
       .a(cell(1, 't', 'T!'), 1)
       .b(all((r) => [...r, row(1, 'z')]));
-    expect(s.docs()[0]).toEqual(rows(row(1, 'a'), row(2, 'b'), row(1, 'z')));
+    expect(s.docs()[0]).toEqual(rows(row(1, 'T!'), row(2, 'b'), row(1, 'z')));
     s.b(all((r) => r.slice(0, 2)));
     expect(s.docs()[0]).toEqual(rows(row(1, 'T!'), row(2, 'b')));
     expect(s.end(1).deliver().docs()).toEqual(
@@ -659,7 +665,7 @@ describe('directed: identity', () => {
     expect(s('place').end(1).deliver().lost()).toBe(1);
   });
 
-  it('a transaction changes the key itself: the row is told by the key the base has', () => {
+  it("a transaction gives a row another key: a write in it rides, and a peer's edit shows in it", () => {
     const s = new Scene(ab, true)
       .a(nth(0, 'id', 5), 1)
       .b(all(([, b]) => [row(1, 'X'), b]));
@@ -667,29 +673,28 @@ describe('directed: identity', () => {
     s.a(nth(0, 't', 'PL')).pass('A', 'B');
     expect(s.docs()).toEqual([
       rows(row(5, 'PL'), row(2, 'b')),
-      rows(row(1, 'PL'), row(2, 'b')),
+      rows(row(1, 'X'), row(2, 'b')),
     ]);
+    // whoever gave the key had not seen the peer's edit: the fold keeps that row beside the other
     expect(s.end(1).deliver().docs()).toEqual(
-      both(rows(row(5, 'PL'), row(2, 'b'))),
+      both(rows(row(5, 'PL'), row(2, 'b'), row(1, 'X'))),
     );
   });
 
   it('a key written on a row an intent of another one is in: one row, once both are saved', () => {
-    const s = (rekey: Rules['rekey']) =>
-      new Scene(ab, true, { ...RULES, rekey })
+    const s = (renamer: Rules['renamer']) =>
+      new Scene(ab, true, { ...RULES, renamer })
         .a(cell(1, 't', 'T2'), 2)
         .a(nth(0, 'id', 5), 1)
         .end(1)
         .deliver();
-    const waits = s('as-row');
+    const waits = s('needs');
     expect(waits.docs()).toEqual([rows(row(5, 'T2'), row(2, 'b')), ab]);
     expect(waits.w.at('A').behind()).toBe(true);
     expect(waits.end(2).deliver().docs()).toEqual(
       both(rows(row(5, 'T2'), row(2, 'b'))),
     );
-    expect(s('as-field').end(2).deliver().docs()).toEqual(
-      both(rows(row(1, 'T2'), row(5, 'a'), row(2, 'b'))),
-    );
+    expect(s('alone').docs()[1]).toEqual(rows(row(5, 'a'), row(2, 'b')));
   });
   it('the same by a plain write: it rides; an abort drops it, and names it', () => {
     const s = () =>
@@ -1162,7 +1167,9 @@ describe('directed: a plain write that is dropped with a transaction is named', 
 
   it('at an abort, and nothing is sent; not at a good end', () => {
     const s = rides().abort(1);
-    expect(s.w.at('A').dropped).toEqual([{ made: 1, txn: null, at: ['r/k'] }]);
+    expect(s.w.at('A').dropped).toEqual([
+      { made: 1, txn: null, why: 'dropped', at: ['r/k'] },
+    ]);
     expect([s.sent(), s.faults()]).toEqual([[], []]);
     expect(s.w.named.get(DROPPED)).toBe(1);
     expect(s.docs()).toEqual(both({ x: 0 }));
@@ -1180,7 +1187,7 @@ describe('directed: a plain write that is dropped with a transaction is named', 
       .a({ w: 'archive', id: 9 })
       .abort(1, 2);
     expect(s.w.at('A').dropped).toEqual([
-      { made: 2, txn: null, at: ['rows/9', 'old/9'] },
+      { made: 2, txn: null, why: 'dropped', at: ['rows/9', 'old/9'] },
     ]);
     expect(s.faults()).toEqual([]);
     expect(s.docs()).toEqual(both({ rows: [a, b] }));
@@ -1188,7 +1195,9 @@ describe('directed: a plain write that is dropped with a transaction is named', 
 
   it('a destroy drops it too, and names it', () => {
     const s = rides().act({ t: 'destroy', at: 'A' });
-    expect(s.w.at('A').dropped).toEqual([{ made: 1, txn: null, at: ['r/k'] }]);
+    expect(s.w.at('A').dropped).toEqual([
+      { made: 1, txn: null, why: 'dropped', at: ['r/k'] },
+    ]);
     expect(s.sent()).toEqual([]);
   });
 
@@ -1314,7 +1323,7 @@ describe('directed: a plain leaf written where a record was takes out what was i
       expect(removal.faults()).toEqual([]);
       expect(removal.docs()).toEqual(both({ a: { b: 'v2', c: 'c0' } }));
       expect(removal.w.at('A').unmade).toEqual([
-        { made: 0, txn: 2, at: ['a'] },
+        { made: 0, txn: 2, why: 'undone', at: ['a'] },
       ]);
       const value = s('value');
       expect(value.faults()).toEqual([
@@ -1535,8 +1544,11 @@ describe('directed: moves, what comes again, and what is owed', () => {
   it('a later move of a row stands over an older one, plain, saved, and of the same transaction', () => {
     for (const keyed of [true, false])
       for (const txn of [undefined, 1, 2]) {
-        const s = (moves: Rules['moves'] = 'one') =>
-          new Scene(four, keyed, { ...RULES, moves })
+        const s = (
+          moves: Rules['moves'] = 'one',
+          beside: Rules['beside'] = 'as-seen',
+        ) =>
+          new Scene(four, keyed, { ...RULES, moves, beside })
             .a(move('top', '3'), 1)
             .a(move('bottom', '3'), txn)
             .act(...(txn === 2 ? [over('end', 2), tick] : []));
@@ -1548,7 +1560,9 @@ describe('directed: moves, what comes again, and what is owed', () => {
           0,
         ]);
         if (txn !== 1)
-          expect(s('all').faults()).toContain(txn ? MOVES : NOT_WRITTEN);
+          expect(s('all', 'as-made').faults()).toContain(
+            txn ? MOVES : NOT_WRITTEN,
+          );
       }
   });
   it('a saved move of a row a peer has taken out is named', () => {
@@ -1747,7 +1761,7 @@ describe('directed: a write below a place where the value of an older intent has
         expect(put.w.at('A').unmade).toEqual([]);
         expect(put.faults()).toEqual([]);
         expect(put.w.at('A').unmade).toEqual(
-          'n' in value ? [{ made: 1, txn: 2, at: ['a/n'] }] : [],
+          'n' in value ? [{ made: 1, txn: 2, why: 'undone', at: ['a/n'] }] : [],
         );
         expect(put.docs()).toEqual(both({ a: { x: 1, n: { k: 2 } } }));
       }
@@ -2545,7 +2559,7 @@ describe('where a rule as written leaves a promise unkept', () => {
         .deliver();
       expect(s.docs()).toEqual([{ a: { n: 5 } }, { a }]);
       expect(s.w.at('A').dropped).toEqual([
-        { made: 3, txn: null, at: ['a/n/k'] },
+        { made: 3, txn: null, why: 'dropped', at: ['a/n/k'] },
       ]);
       expect(s.faults()).toEqual([]);
       expect(s.docs()).toEqual(both({ a: { n: 5 } }));
@@ -2724,13 +2738,13 @@ describe('costs: the rules hold, and the user may still be surprised', () => {
     expect(order(quiet(other))).toBe('321');
   });
 
-  it('the order of rows: a plain push shows before a row that is held, and goes out so', () => {
+  it('the order of rows: a plain push shows after a row that is held, and the same goes out', () => {
     const s = new Scene(three, true).a(push(8, 'T'), 1).a(push(9, 'plain'));
-    expect(order(s)).toBe('12398');
-    expect(order(quiet(s))).toBe('12398');
+    expect(order(s)).toBe('12389');
+    expect(order(quiet(s))).toBe('12389');
     const tops = new Scene(three, true).a(top(3), 1).a(top(2));
-    expect(order(tops)).toBe('321');
-    expect(order(quiet(tops))).toBe('321');
+    expect(order(tops)).toBe('231');
+    expect(order(quiet(tops))).toBe('231');
   });
 
   it('the order of rows: a row put after one that its own transaction took out goes to the front', () => {
@@ -2895,6 +2909,16 @@ const NAMED: readonly (readonly [
     ],
   ],
   [
+    ONE_KEY,
+    1,
+    'end',
+    { keyed: true, start: { rows: [row('1', 'a', { m: 'r1' })] } },
+    [
+      by('A', { w: 'cell', id: '1', f: 'id', v: '5' }),
+      by('B', { w: 'cell', id: '1', f: 't', v: 'b' }),
+    ],
+  ],
+  [
     'known defect: two own writes of one array beside a peer',
     1359,
     'end',
@@ -2921,8 +2945,12 @@ const NAMED: readonly (readonly [
     'end',
     { keyed: true },
     [
-      by('A', { w: 'push', id: 'n0', v: 'v0' }, 2),
-      by('A', { w: 'push', id: 'n2', v: 'v2' }),
+      by('A', { w: 'after', id: '4', v: 'T', row: '1' }, 1),
+      by('A', { w: 'top', id: '4' }, 1),
+      by('B', { w: 'top', id: '3' }),
+      { t: 'tick', at: 'B' },
+      { t: 'take', at: 'A', from: 'B' },
+      by('A', { w: 'cut', id: '4' }, 1),
     ],
   ],
   [
@@ -3955,4 +3983,509 @@ describe('a rule off, or a plant, turns a named check red', () => {
       const on = look.run(RULES, (t) => t.histories >= off.histories, first);
       expect(faultsOf(on)).toEqual({});
     });
+});
+
+describe('directed: keys, frontiers and moves of an outside review', () => {
+  const old = { rows: [row(1, 'old')] };
+  const two = { rows: [row(1, 'old'), row(2, 'two')] };
+  const rename = (id: Val, to: Val): Write =>
+    all((rs) => rs.map((r) => (r['id'] === id ? { ...r, id: to } : r)));
+  const off = (over: Partial<Rules>): Rules => ({ ...RULES, ...over });
+  const next = (s: Scene) => JSON.stringify(s.sent());
+
+  it('a row put in under a key an open rename has freed waits with it, and nothing is sent early', () => {
+    const run = (rules = RULES) =>
+      new Scene(old, true, rules)
+        .a(cell(1, 't', 'SECRET'), 1)
+        .a(cell(1, 'id', 5))
+        .a({ w: 'push', id: 1, v: 'new' })
+        .pass('A', 'B');
+    const gone = run().abort(1).deliver();
+    expect(gone.docs()).toEqual(both(old));
+    expect(gone.sent()).toEqual([]);
+    expect(gone.w.at('A').dropped).toHaveLength(2);
+    const kept = run().end(1).deliver();
+    expect(kept.docs()).toEqual(
+      both({ rows: [row(5, 'SECRET'), row(1, 'new')] }),
+    );
+    expect([gone.faults(), kept.faults()]).toEqual([[], []]);
+    const early = run(off({ behindRename: 'alone' }));
+    expect(next(early.abort(1).deliver())).toContain('new');
+  });
+
+  it('a write at the old name of a renamed value waits with the rename, and falls with it', () => {
+    const run = (rules = RULES) =>
+      new Scene({ a: { b: 'b0' } }, false, rules)
+        .a(set('a.b', 'SECRET'), 1)
+        .a({ w: 'rename', p: 'a.b', to: 'c' })
+        .a(set('a.b', 'new'));
+    const gone = run().abort(1).deliver();
+    expect(gone.docs()).toEqual(both({ a: { b: 'b0' } }));
+    expect(gone.w.at('A').dropped).toHaveLength(2);
+    const kept = run().end(1).deliver();
+    expect(kept.docs()).toEqual(both({ a: { c: 'SECRET', b: 'new' } }));
+    expect([gone.sent(), gone.faults(), kept.faults()]).toEqual([[], [], []]);
+    const early = run(off({ behindRename: 'alone' }))
+      .abort(1)
+      .deliver();
+    expect(early.docs()).not.toEqual(both({ a: { b: 'b0' } }));
+  });
+
+  it('a row given another key by the list is that row: it rides, and is dropped at an abort', () => {
+    const run = (rules = RULES) =>
+      new Scene(two, true, rules).a(cell(1, 't', 'SECRET'), 1).a(rename(1, 5));
+    const gone = run().abort(1).deliver();
+    expect([gone.docs(), gone.sent()]).toEqual([both(two), []]);
+    expect(gone.w.at('A').dropped).toHaveLength(1);
+    const kept = run().end(1).deliver();
+    expect(kept.docs()).toEqual(
+      both({ rows: [row(5, 'SECRET'), row(2, 'two')] }),
+    );
+    expect([gone.faults(), kept.faults()]).toEqual([[], []]);
+    const copy = run(off({ carried: 'copy' }))
+      .abort(1)
+      .deliver();
+    expect(copy.faults()).toContain('P1 an unsaved value is sent');
+  });
+
+  it('a field given another name by its record is that value; in another record it is a copy', () => {
+    const run = (rules = RULES) =>
+      new Scene({ a: { b: 'b0' }, r: {} }, false, rules).a(
+        set('a.b', 'SECRET'),
+        1,
+      );
+    const w: Write = { w: 'rename', p: 'a.b', to: 'c' };
+    const gone = run().a(w).abort(1).deliver();
+    expect([gone.sent(), gone.faults()]).toEqual([[], []]);
+    const copy = run(off({ carried: 'copy' }))
+      .a(w)
+      .abort(1)
+      .deliver();
+    expect(copy.faults()).toContain('P1 an unsaved value is sent');
+    const elsewhere = run().a(set('r.k', 'SECRET')).abort(1).deliver();
+    expect(elsewhere.docs()).toEqual(
+      both({ a: { b: 'b0' }, r: { k: 'SECRET' } }),
+    );
+    expect(elsewhere.faults()).toEqual([]);
+  });
+
+  it('a plain write brings its row back, whatever else the transaction wrote', () => {
+    const both1 = all((rs) =>
+      rs.map((r) =>
+        r['id'] === 1 ? { ...r, t: 'editONE' } : { ...r, n: { k: 1 } },
+      ),
+    );
+    const others: readonly (Write | undefined)[] = [
+      undefined,
+      { w: 'in-row', id: 3, p: 'n.k', v: 2 },
+      cell(3, 't', 'T2'),
+      { w: 'push', id: 4, v: 'four' },
+      set('x', 'x1'),
+    ];
+    const run = (more: Write | undefined, rules = RULES) => {
+      const s = new Scene({ x: 'x0', ...old }, true, rules);
+      s.a({ w: 'push', id: 3, v: 'T' }, 1).a(both1);
+      if (more) s.a(more, 1);
+      return s.b({ w: 'cut', id: 1 }).end(1).deliver();
+    };
+    for (const more of others) {
+      const s = run(more);
+      const rows = s.docs().map((d) => (d['rows'] as readonly Rec[])[0]);
+      expect([rows, s.lost(), s.faults()]).toEqual([
+        [row(1, 'editONE'), row(1, 'editONE')],
+        0,
+        [],
+      ]);
+    }
+    expect(run(undefined, off({ riderRow: 'dropped' })).faults()).toContain(
+      ROW_GONE,
+    );
+  });
+
+  it('a key a transaction writes is free at once: the old row and a new one both stand', () => {
+    for (const txn of [1, undefined]) {
+      const run = (rules = RULES) =>
+        new Scene(old, true, rules)
+          .a(cell(1, 'id', 5), 1)
+          .a({ w: 'push', id: 1, v: 'new' }, txn);
+      const s = run().end(1).deliver();
+      expect(s.docs()).toEqual(both({ rows: [row(5, 'old'), row(1, 'new')] }));
+      expect(s.faults()).toEqual([]);
+      const gone = run().abort(1).deliver();
+      expect([gone.docs(), gone.sent()]).toEqual([both(old), []]);
+    }
+    const alone = new Scene(old, true, off({ behindRename: 'alone' }))
+      .a(cell(1, 'id', 5), 1)
+      .a({ w: 'push', id: 1, v: 'new' })
+      .abort(1)
+      .deliver();
+    expect(alone.docs()).toEqual(both({ rows: [row(1, 'new')] }));
+  });
+
+  it('a row given a key that is there already waits too: after a good end the key is there twice', () => {
+    const start = {
+      rows: [row(1, 'old', { m: 'r1' }), row(2, 'two', { m: 'r2' })],
+    };
+    const run = (rules = RULES) =>
+      new Scene(start, true, rules)
+        .a(cell(1, 't', 'draft'), 1)
+        .a(cell(1, 'id', 2));
+    const gone = run().abort(1).deliver();
+    expect([gone.docs(), gone.sent()]).toEqual([both(start), []]);
+    expect(gone.w.at('A').dropped).toHaveLength(1);
+    const kept = run().end(1).deliver();
+    expect(kept.docs()).toEqual(
+      both({ rows: [row(2, 'draft', { m: 'r1' }), start.rows[1]] }),
+    );
+    expect([gone.faults(), kept.faults()]).toEqual([[], []]);
+    const alone = run(off({ renamer: 'alone', behindRename: 'alone' }));
+    expect(alone.sent()).not.toEqual([]);
+  });
+
+  const marked = (...ids: number[]) => ({
+    rows: ids.map((i) => row(i, `t${i}`, { m: `r${i}` })),
+  });
+  const put = (id: number, m: string): Write => ({
+    w: 'push',
+    id,
+    v: `v-${m}`,
+    m,
+  });
+  const has = (id: number, m: string) => row(id, `v-${m}`, { m });
+
+  it('a rename needs who holds something in its list: a row put in under that key stays', () => {
+    const run = (rules = RULES) =>
+      new Scene(marked(1), true, rules).a(put(5, 'm'), 1).a(cell(1, 'id', 5));
+    const s = run().end(1).deliver();
+    expect(s.docs()).toEqual(
+      both({ rows: [row(5, 't1', { m: 'r1' }), has(5, 'm')] }),
+    );
+    expect(s.faults()).toEqual([]);
+    const alone = run(off({ renamer: 'alone' }))
+      .end(1)
+      .deliver();
+    expect(alone.docs()[0]['rows']).toHaveLength(1);
+    expect(alone.faults()).toContain(
+      'P2 a published value is lost, nobody wrote there',
+    );
+  });
+
+  it('an edit of any row waits with a rename in the list, and falls with it, named', () => {
+    const s = new Scene(two, true)
+      .a(cell(1, 'id', 5), 1)
+      .a(cell(2, 't', 'edit'));
+    expect(s.sent()).toEqual([]);
+    s.abort(1).deliver();
+    expect([s.docs(), s.sent(), s.faults()]).toEqual([both(two), [], []]);
+    expect(s.w.at('A').dropped.map((l) => l.at)).toEqual([['rows/2/t']]);
+  });
+
+  it('two transactions that need each other by a rename: the first to end goes first', () => {
+    // it puts a row in under a key that is not free yet: named, and what is in it
+    const waits = new Scene(marked(1), true)
+      .a(cell(1, 't', 'T1'), 1)
+      .a(cell(1, 'id', 5), 2)
+      .a(put(1, 'm'), 1)
+      .end(1, 2)
+      .deliver();
+    expect(waits.docs()).toEqual(both({ rows: [row(5, 'T1', { m: 'r1' })] }));
+    expect([waits.lost(), waits.faults()]).toEqual([1, []]);
+    // the rename goes first, to a key the other one had put a row under: both stand
+    const stand = new Scene(marked(1), true)
+      .a(put(5, 'm'), 1)
+      .a(cell(1, 'id', 5), 2)
+      .a(put(1, 'n'), 1)
+      .end(2, 1)
+      .deliver();
+    expect(stand.docs()).toEqual(
+      both({
+        rows: [row(5, 't1', { m: 'r1' }), has(5, 'm'), has(1, 'n')],
+      }),
+    );
+    expect([stand.lost(), stand.faults()]).toEqual([0, []]);
+  });
+
+  it('a row renamed on one replica and edited on another is there twice, with a transaction and with none', () => {
+    const run = (txn?: number) => {
+      const s = new Scene(marked(1), true)
+        .a(cell(1, 'id', 5), txn)
+        .b(cell(1, 't', 'B'));
+      if (txn) s.end(txn);
+      return s.deliver();
+    };
+    // the row is there under both keys; one held had the peer's edit in it when it was sent
+    const end = (t: string) =>
+      both({ rows: [row(5, t, { m: 'r1' }), row(1, 'B', { m: 'r1' })] });
+    expect([run().docs(), run(1).docs()]).toEqual([end('t1'), end('B')]);
+  });
+
+  it('every history of three acts over two rows with renames keeps the promises', () => {
+    const t = every(SMALL[6], RULES, undefined, 0, 3);
+    expect([t.histories, faultsOf(t)]).toEqual([15_860, {}]);
+  });
+
+  it('what a rename is made of is needed through a second one', () => {
+    const s = new Scene({ a: { b: 'b0' } })
+      .a(set('a.b', 'SECRET'), 1)
+      .a({ w: 'rename', p: 'a.b', to: 'c' }, 2)
+      .a({ w: 'rename', p: 'a.c', to: 'b' })
+      .abort(1)
+      .end(2)
+      .deliver();
+    expect([s.sent(), s.faults()]).toEqual([[], []]);
+  });
+
+  it('a frontier keeps what was hidden when it was taken, for a transaction and for a plain write', () => {
+    const run = (txn: number | undefined, rules = RULES) => {
+      const s = new Scene({ x: 0 }, false, rules)
+        .a(set('x', 'draft'), 1)
+        .b(set('x', 'never'))
+        .act({ t: 'mark', at: 'A' })
+        .end(1)
+        .act({ t: 'tick', at: 'A' })
+        .act({ t: 'write', at: 'A', txn, scoped: true, w: set('x', 'fork') });
+      if (txn) s.end(txn);
+      return s.deliver();
+    };
+    for (const txn of [2, undefined]) {
+      const s = run(txn);
+      expect([s.live('x'), s.faults()]).toEqual(['AB', []]);
+      expect(run(txn, off({ frontier: 'at-write' })).live('x')).toBe('A');
+    }
+    const late = run(2, off({ frontier: 'at-write' }));
+    expect(late.faults()).toContain('P4 cites a write its author did not see');
+  });
+
+  it("a move hides a peer's move of its row, and no change that leaves the row in its order", () => {
+    const rows = [1, 2, 3, 4].map((i) => row(i, `r${i}`));
+    const run = (
+      order: readonly number[],
+      txn?: number,
+      rules = RULES,
+      w: Write = { w: 'top', id: 1 },
+    ) => {
+      const s = new Scene({ rows }, true, rules)
+        .a({ w: 'bottom', id: 1 }, 1)
+        .b(all((rs) => order.map((i) => rs[i])))
+        .a(w, txn);
+      if (txn) s.end(txn);
+      return s.abort(1).deliver();
+    };
+    for (const txn of [undefined, 2]) {
+      const s = run([1, 2, 0, 3], txn);
+      expect([s.live('rows'), s.faults()]).toEqual(['AB', []]);
+      const cites = run([1, 2, 0, 3], txn, off({ moveHides: 'nothing' }));
+      expect(cites.live('rows')).toBe('A');
+      expect(cites.faults().join()).toContain(
+        'cites a write its author did not see',
+      );
+      const edit = (order: readonly number[]) =>
+        run(order, txn, RULES, cell(2, 't', 'edit')).live('rows');
+      expect([edit([0, 2, 1, 3]), edit([1, 2, 0, 3])]).toEqual(['A', 'AB']);
+    }
+  });
+
+  it('one write for two changes has the earliest view, the highest epoch and any bump', () => {
+    const s = new Scene(two, true)
+      .a(cell(1, 't', 'draft'), 1)
+      .act({ t: 'write', at: 'B', bump: true, w: cell(2, 't', 'bumped') })
+      .pass('B', 'A')
+      .a(cell(2, 't', 'mine'), 1)
+      .end(1)
+      .deliver();
+    expect(s.sent()).toMatchObject([
+      [['set', 'rows', expect.anything(), expect.anything(), 1, '']],
+    ]);
+    expect(s.docs()).toEqual(both({ rows: [row(1, 'draft'), row(2, 'mine')] }));
+    expect(s.faults()).toEqual([]);
+  });
+
+  // with keys given on both sides by the weaker law, `World.weakly`
+  it.each([...RENAMES, ...ITEM_KINDS])('random histories: $name', (k) => {
+    for (const how of ['end', 'mixed', 'abort'] as const)
+      expect(faultsOf(sweep({ ...k, how }, 300))).toEqual({});
+  });
+  it('the weaker law tells a plain write that is dropped and not named', () => {
+    const k = RENAMES.find((r) => r.weak) as Kinds;
+    const t = sweep({ ...k, how: 'abort' }, 300, {
+      ...RULES,
+      undone: 'unsaid',
+    });
+    expect(Object.keys(faultsOf(t))).toEqual([SILENT]);
+  });
+});
+
+describe('histories that random runs found', () => {
+  const by =
+    (at: Who, txn?: number, more: Partial<Act> = {}) =>
+    (w: Write): Act =>
+      ({ t: 'write', at, w, ...(txn && { txn }), ...more }) as Act;
+  const [a, b, one, two] = [by('A'), by('B'), by('A', 1), by('A', 2)];
+  const top = (id: string): Write => ({ w: 'top', id });
+  const list = (v: string): Write =>
+    set('rows', [
+      { id: '1', t: v },
+      { id: '9', t: v },
+    ]);
+  const end = (txn: number): Act => ({ t: 'end', at: 'A', txn });
+  const takes = (at: Who, from: Who): Act => ({ t: 'take', at, from });
+  const cut = (id: string): Write => ({ w: 'cut', id });
+  const push = (id: string, v: string): Write => ({ w: 'push', id, v });
+  const now = { now: true } as const;
+  const found: Readonly<Record<string, readonly [readonly Act[], Setup?]>> = {
+    'two own writes of a list beside a peer, and what is named elsewhere': [
+      [
+        by('A', 2, now)({ w: 'archive', id: '1' }),
+        one({ w: 'archive', id: '3' }),
+        by('B', undefined, now)(cell('1', 'u', 'v3')),
+        end(1),
+        a(cell('2', 'u', 'v6')),
+      ],
+    ],
+    'a record over a leaf over a record that a transaction put there first': [
+      [
+        by('B', undefined, now)({ w: 'delete', p: 'a' }),
+        b(set('a.b', 'v2')),
+        takes('A', 'B'),
+        one(set('a', { b: 'v5' })),
+        two(set('a', 'v7')),
+        by('A', undefined, now)(set('a', { b: 'v8' })),
+      ],
+    ],
+    'an act that writes nothing sends what was pending': [
+      [
+        a(cell('1', 'u', 'v2')),
+        by('A', 1, { ...now, bump: true })(top('1')),
+        by('B', 11, { bump: true })(cell('3', 'u', 'v4')),
+        takes('C', 'A'),
+        by('C', undefined, now)(cut('1')),
+      ],
+      { keyed: true, peers: 3 },
+    ],
+    'a row put behind one that another transaction holds elsewhere': [
+      [
+        by('A', 1, now)(top('3')),
+        by('A', 1, now)(top('2')),
+        two(top('3')),
+        end(2),
+      ],
+    ],
+    'a move is over once its row is taken out, and hides nothing': [
+      [
+        by('B', undefined, now)(top('3')),
+        by('A', undefined, now)({ w: 'bottom', id: '1' }),
+        two(top('3')),
+        b(top('1')),
+        takes('A', 'B'),
+        a(cut('2')),
+        two(top('1')),
+      ],
+    ],
+    'a write in a row of a list that a peer took away': [
+      [
+        b({ w: 'delete', p: 'rows' }),
+        one(list('v2')),
+        by('A', undefined, now)(list('v4')),
+        b(set('rows.k', 'v6')),
+        takes('A', 'B'),
+      ],
+      { keyed: true, start: TWO_ROWS },
+    ],
+    'a write in another row of the key a row is put in under': [
+      [
+        one(cell('1', 'id', '2')),
+        two(cell('2', 'id', '5')),
+        a(cell('5', 't', 'x')),
+        two(cell('5', 'id', '2')),
+        one(push('5', 'v5')),
+        a(cell('2', 'id', '5')),
+      ],
+    ],
+    'a rename with no place takes what needs it with it': [
+      [
+        one(cell('1', 'id', '5')),
+        two(push('1', 'v1')),
+        one(cell('1', 'id', '5')),
+        two(push('1', 'v3')),
+      ],
+    ],
+    'a list written where a record was, and a row put in': [
+      [
+        by('A', 3)(set('rows', { k: 'v1' })),
+        by('A', 3)(set('rows', { k: 'v2' })),
+        two(set('rows', [])),
+        a(push('9', 'v4')),
+      ],
+    ],
+  };
+  it.each(Object.entries(found))('%s', (_, [acts, setup = { keyed: true }]) => {
+    for (const how of ['end', 'mixed', 'abort'] as const) {
+      const t = tally();
+      add(t, acts, { setup, how }, RULES);
+      expect(faultsOf(t)).toEqual({});
+    }
+  });
+  it('an older value is not sent over a newer one under the name it was given', () => {
+    const w = played(
+      [
+        two(set('a.c', 'old')),
+        one({ w: 'rename', p: 'a.c', to: 'b' }),
+        two(set('a.b', 'new')),
+      ],
+      { keyed: true },
+    );
+    expect(w.doc('B')['a']).toEqual({ b: 'new' });
+  });
+});
+
+describe('directed: lists of plain values', () => {
+  const setup = {
+    keyed: false,
+    bare: true,
+    start: { tags: ['a', 'z'], in: [['p']] },
+  };
+  const item = (p: string, i: number | 'end', v: Val, txn?: number): Act => ({
+    t: 'write',
+    at: 'A',
+    w: { w: 'item', p, i, v },
+    txn,
+  });
+  const put = (p: string, i: number | 'end', v: Val, txn?: number): Act => ({
+    t: 'write',
+    at: 'A',
+    w: { w: 'item-in', p, i, v },
+    txn,
+  });
+  const ends = (acts: readonly Act[], rules: Partial<Rules> = {}) => {
+    const w = played(acts, setup, { ...RULES, ...rules });
+    return { docs: [w.doc('A'), w.doc('B')], faults: [...w.faults] };
+  };
+
+  it('an item put in and written again by one transaction is there with its last value', () => {
+    const acts = [
+      put('tags', 1, 'b', 1),
+      item('tags', 1, 'c', 1),
+      put('in.0', 'end', 'q', 1),
+      item('in.0', 'end', 'r', 1),
+    ];
+    const end = { tags: ['a', 'c', 'z'], in: [['p', 'r']] };
+    expect(ends(acts).docs).toEqual([end, end]);
+    const gone = ends(acts, { put: 'goes' });
+    expect(gone.docs[0]).toEqual({ tags: ['a', 'z'], in: [['p']] });
+    expect(gone.faults).toContain(NOT_READ_BACK);
+  });
+  it('what is appended last stays last', () => {
+    const acts = [
+      put('tags', 'end', 'held', 1),
+      put('tags', 'end', 'later'),
+      put('tags', 'end', 'last', 2),
+    ];
+    const tags = (rules?: Partial<Rules>) =>
+      ends(acts, rules).docs.map((doc) => (doc as Rec)['tags']);
+    const end = ['a', 'z', 'held', 'later', 'last'];
+    expect(tags()).toEqual([end, end]);
+    expect(tags({ beside: 'as-made' })[0]).toEqual([
+      ...['a', 'z', 'later', 'held', 'last'],
+    ]);
+  });
 });

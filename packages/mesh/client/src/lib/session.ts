@@ -285,6 +285,8 @@ export type MeshSessionOptions<T extends object> = {
   readonly ctx?: Omit<PrincipalCtx, 'writer'>;
   readonly policyVersion: number;
   readonly schemaVersion?: number;
+  /** `sync` was given a hold: what a transaction keeps back is waited for as a write is. */
+  readonly holds?: boolean;
   /**
    * Write a conflict's raw ops again (a new write citing the current state), on the shell's store;
    * with `bump`, as an authority override. It must emit synchronously through `sync`, and hand it
@@ -340,6 +342,7 @@ export type MeshSession = {
    * and from the call of `clear()`. After an ending it reads true exactly when {@link MeshSession.whenAcked} resolves.
    * It speaks of writes. What the document shows beside them and is not sent (`sync.settled` is false)
    * is asked of the engine; the waiters wait for that too, and an ending over it counts as outstanding.
+   * So it is with what a transaction keeps back, also after an eject.
    */
   acked(): boolean;
   /**
@@ -695,6 +698,13 @@ export function meshSession<T extends object>(
     !settledDurably() ||
     heldConflicts(durable()).length > 0;
 
+  // what the document shows for a transaction and nobody was sent: kept back, or on its way out.
+  // Once the engine is let go it is no write of this session
+  const kept = (): boolean =>
+    !!opt.holds && ownAtRelease === null && (sync.holding() || sync.behind());
+  // the document shows more than what is written
+  const isAhead = (): boolean => !sync.settled() || kept();
+
   // a write taken after the ending and not told is as unsaved as one that was
   const endFailure = (): Error | undefined =>
     ackFailure ??
@@ -741,7 +751,7 @@ export function meshSession<T extends object>(
     const why = reason ?? state;
     ending = { reason: why, always };
     // read before the hook: the shell closes the journal there. A clear begun counts as outstanding
-    if (always || clearing !== null || outstanding() || !sync.settled())
+    if (always || clearing !== null || outstanding() || isAhead())
       ackFailure = new Error(why);
     settling?.destroy();
     inEnding = true;
@@ -1084,20 +1094,21 @@ export function meshSession<T extends object>(
   // next is told, so one answer holds for all of them
   const waiterAnswer = (): ((w: Waiter) => void) | null => {
     if (ending) {
-      const failure = endFailure();
+      const failure =
+        endFailure() ?? (kept() ? new Error(ending.reason) : undefined);
       return failure ? (w) => w.reject(failure) : (w) => w.resolve();
     }
     const [held] = offered();
     if (held) return (w) => w.reject(new Error(`conflict: ${held.cause}`));
-    return outstanding() || !sync.settled() ? null : (w) => w.resolve();
+    return outstanding() || isAhead() ? null : (w) => w.resolve();
   };
 
   // no record tells the session that the document shows no more than what is sent: while a waiter
   // waits for that, the engine is watched
   const awaitSettled = (): void => {
-    if (ending || settling || !waiters.length || sync.settled()) return;
+    if (ending || settling || !waiters.length || !isAhead()) return;
     const watch = createWatch(
-      () => void sync.settled(),
+      () => void isAhead(),
       () =>
         queueMicrotask(() => {
           watch.destroy();

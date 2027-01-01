@@ -35,9 +35,13 @@ import {
   type OpLogDriver,
   type StoreOp,
 } from './op-log';
+import { adviseOnHold, isKeptByAnother } from './hold-advice';
+import { HOLD_JOIN } from './internals';
 import { declareSync } from './is-settled';
 import { isOpaque } from './opaque';
 import { isRecord, structEq } from './predicates';
+import type { TransactionHold } from './transaction-hold';
+import type { Hidden, Seat, ViewAt } from './txn-hold-document';
 import type { WritableSignalStore } from './types';
 
 /**
@@ -520,6 +524,34 @@ function groupBy(
 }
 
 /**
+ * An item on which the app's identity raises has no key, as one it returns `undefined` for. Raised
+ * out of a merge, it would keep the envelope that brought the item from ever being taken.
+ */
+const neverRaising = (
+  identity: (item: unknown) => unknown,
+): ((item: unknown) => unknown) => {
+  let isWarned = false;
+  return (item) => {
+    try {
+      return identity(item);
+    } catch (error) {
+      if (isDevMode() && !isWarned) {
+        isWarned = true;
+        console.warn(
+          '[@mmstack/primitives] the identity given to `keyedArray` raised on an item. That item is treated as one with no key: it is told by its value. Return `undefined` for an item that has none.',
+          error,
+        );
+      }
+      return undefined;
+    }
+  };
+};
+// what tells the rows apart, by the merge function made for it
+const identities = new WeakMap<MergeFn, (item: unknown) => unknown>();
+const identityOf = (merge: MergeFn | undefined) =>
+  merge && identities.get(merge);
+
+/**
  * Identity-aware array merge: reconciles two concurrent versions of an array item-wise by a
  * user-provided identity, instead of keeping one side whole. Items are matched by key; per-item
  * fields merge via `merge3` against the ancestor item (so by value); items added on either side
@@ -546,14 +578,15 @@ export function keyedArray(
   opt?: { item?: MergeFn },
 ): MergeFn {
   const mergeItem: MergeFn = opt?.item ?? mergeThree;
-  return (ancestor, mine, theirs, ctx) => {
+  const keyOf = neverRaising(identity);
+  const merge: MergeFn = (ancestor, mine, theirs, ctx) => {
     if (!Array.isArray(mine) || !Array.isArray(theirs)) {
       return mine; // type conflict → total-order winner, like lww
     }
     const anc = Array.isArray(ancestor) ? ancestor : [];
-    const ga = groupBy(anc, identity);
-    const gm = groupBy(mine, identity);
-    const gt = groupBy(theirs, identity);
+    const ga = groupBy(anc, keyOf);
+    const gm = groupBy(mine, keyOf);
+    const gt = groupBy(theirs, keyOf);
     // per occurrence: the ancestor occurrence it is (-1: added); a mine addition's theirs partner
     const mineToAnc = new Map<number, number>();
     const theirsToAnc = new Map<number, number>();
@@ -617,6 +650,8 @@ export function keyedArray(
     }
     return out;
   };
+  identities.set(merge, keyOf);
+  return merge;
 }
 
 type CompiledPolicy = {
@@ -1008,6 +1043,8 @@ export type ConvergingApply = {
       frontier?: DotFrontier;
       /** With a frontier, siblings this origin registered after `seq` count as observed too. */
       since?: { readonly origin: string; readonly seq: number };
+      /** What the author of the op at a path had seen, instead of the above. */
+      seenAt?: (path: readonly Key[]) => OpConditions | undefined;
     },
   ): SyncOp[];
   /** Capture the current observation frontier, for later scoped emission; O(1). */
@@ -1073,6 +1110,14 @@ export type ConvergingApply = {
   reset(): void;
 };
 
+/** What one op is stamped under, `epoch` the highest its author had seen there. */
+type OpConditions = {
+  readonly bump: boolean;
+  readonly epoch: number;
+  readonly frontier?: DotFrontier;
+  readonly since?: { readonly origin: string; readonly seq: number };
+};
+
 type PathReg = {
   readonly path: readonly Key[];
   readonly siblings: Map<string, SyncSibling>;
@@ -1115,6 +1160,7 @@ export function createConvergingApply(opt?: {
   const {
     reversible: _reversible,
     forget: _forget,
+    epochAt: _epochAt,
     ...apply
   } = createReversibleApply(opt);
   return apply;
@@ -1130,6 +1176,8 @@ type ReversibleApply = ConvergingApply & {
   reversible<R>(write: () => R): { readonly value: R; undo(): void };
   /** Drops what was observed of these origins: the state that held it is about to be replaced. */
   forget(origins: Iterable<string>): void;
+  /** The highest epoch a write of `origin` at a path has seen, of others up to arrival `seq`. */
+  epochAt(path: readonly Key[], origin: string, seq: number): number;
 };
 
 function createReversibleApply(
@@ -1629,22 +1677,29 @@ function createReversibleApply(
 
     stamp: (ops, o) => {
       const out: SyncOp[] = [];
-      const bump = o?.bump ? 1 : 0;
-      const frontier = o?.frontier;
-      const since = o?.since;
+      const all: OpConditions = {
+        bump: !!o?.bump,
+        epoch: 0,
+        frontier: o?.frontier,
+        since: o?.since,
+      };
       const authoredKeys = new Set(ops.map((op) => keyOf(op.path)));
       const clearedKeys = new Set<string>();
       const epochFor = (
         path: readonly Key[],
         key: string,
         live: readonly SyncSibling[],
+        bump: boolean,
+        seen: number,
       ): number => {
         let e = holder ? heldFloor(path) : (floors.get(key) ?? 0);
+        if (seen > e) e = seen;
         for (const s of live) if (s.epoch > e) e = s.epoch;
         // a checkpoint or a persisted floor may hold what no envelope may carry
-        return Math.min(Math.ceil(e), Number.MAX_SAFE_INTEGER) + bump;
+        return Math.min(Math.ceil(e), Number.MAX_SAFE_INTEGER) + Number(bump);
       };
       for (const op of ops) {
+        const { bump, epoch, frontier, since } = o?.seenAt?.(op.path) ?? all;
         const key = keyOf(op.path);
         const reg = registers.get(key);
         const live = reg ? liveObserved(reg, frontier, since) : [];
@@ -1659,7 +1714,7 @@ function createReversibleApply(
         out.push({
           ...authored,
           cites: live.map((s) => ({ origin: s.origin, hlc: s.hlc })),
-          epoch: epochFor(op.path, key, live),
+          epoch: epochFor(op.path, key, live, bump, epoch),
         } as SyncOp);
         if (op.kind === 'clear') continue;
         for (const d of descendantsOf(key)) {
@@ -1674,7 +1729,7 @@ function createReversibleApply(
             kind: 'clear',
             path: d.path,
             cites: dlive.map((s) => ({ origin: s.origin, hlc: s.hlc })),
-            epoch: epochFor(d.path, dkey, dlive),
+            epoch: epochFor(d.path, dkey, dlive, bump, 0),
           });
         }
       }
@@ -1844,6 +1899,12 @@ function createReversibleApply(
         replaced = undefined;
       }
     },
+    epochAt: (path, own, seq) => {
+      const reg = registers.get(keyOf(path));
+      if (!reg) return 0;
+      const seen = liveObserved(reg, { seq }, { origin: own, seq: -1 });
+      return seen.reduce((e, s) => Math.max(e, s.epoch), 0);
+    },
     forget: (origins) => {
       for (const o of origins) {
         const map = applied;
@@ -1995,6 +2056,15 @@ export type OpSyncOptions = {
    */
   readonly onReject?: (env: OpEnvelope, reason: string) => void;
   /**
+   * With `transactionHold()`, what a transaction writes on the store is kept back until it ends, and
+   * no peer sees a write that is aborted: see {@link transactionHold} for what it costs.
+   *
+   * Without it a transaction's write is sent as it is made, like any other, and an abort sends the
+   * undo. Dev mode says so once for a store, the first time a transaction writes it; `false` is the
+   * same with no warning. Give every sync of a store the same.
+   */
+  readonly hold?: TransactionHold | false;
+  /**
    * The emission floor at a path, for a writer that keeps its floors itself (in a journal).
    * Called at every stamp, once for each path stamped, and never cached: a write's epoch at a path
    * is the highest of this number and the epochs of the live siblings it observed there, plus one
@@ -2125,6 +2195,13 @@ export type OpSync<T = unknown> = {
    */
   readonly behind: Signal<boolean>;
   /**
+   * With a {@link OpSyncOptions.hold hold}: whether a write is kept back until an open transaction
+   * ends, one the transaction made, or one made in what only the transaction has put there. What is
+   * kept back is shown here and sent to nobody. Once the transaction has ended well `behind` is `true`
+   * until it is sent. Without a hold nothing is kept back, and it is always `false`.
+   */
+  readonly holding: Signal<boolean>;
+  /**
    * `false` while a call that raised has not taken back all it wrote, or while it is not known what
    * the document shows, as it could not be read since. Nothing of that is sent. Every call first
    * tries again to set the document right, and a peer's writes are taken meanwhile. While that does
@@ -2164,6 +2241,10 @@ export type OpSync<T = unknown> = {
    * throws, and this write is not taken, when its version, or with `bump` the epoch it would take,
    * is not a safe integer, when the document's `equal` calls a changed value equal to the one shown,
    * and while {@link OpSync.settled} stays `false`.
+   *
+   * With a {@link OpSyncOptions.hold hold} it is not kept back by an open transaction, also when it is
+   * called inside one: it goes out at once, an abort takes nothing of it back, and what a transaction
+   * holds at these paths stays shown over it. A peer's write hidden by that is not cited.
    */
   emitOps(ops: readonly StoreOp[], opt?: { readonly bump?: boolean }): void;
   /**
@@ -2685,6 +2766,60 @@ export function opSync<T extends object>(
       if (ready) untracked(() => during(flushAll, true));
     });
   };
+  // the last try to take what the hold wrote raised: only a call tries again, never a tick by itself
+  let hasRefused = false;
+  let takeAuthored = (): void => undefined;
+  const hiddenAt = new WeakMap<DotFrontier, Hidden>();
+  const seatOf = (): Seat => {
+    const policies = compilePolicies(opt.policies ?? []);
+    // written by the hold and not taken yet, each with what its authors had seen; oldest first
+    const authored: { readonly root: T; readonly viewAt: ViewAt }[] = [];
+    takeAuthored = () => {
+      for (;;) {
+        const next = authored.at(0);
+        if (!next) return;
+        const from = log.baseline();
+        const ops = overOwed(ask(() => diffOps(from, next.root, emit)));
+        hasRefused = true;
+        if (ops.length)
+          emitLocal(ops, next.root, from, 'emission', next.viewAt);
+        else log.moveBaseline(next.root);
+        hasRefused = false;
+        authored.shift();
+      }
+    };
+    return {
+      isClosed: () => calls.running > 0 || !!scopes.at(-1)?.stop,
+      view: () => ({
+        seq: conditions.frontier?.seq ?? conv.captureFrontier().seq,
+        bump: conditions.bump,
+        epoch: 0,
+      }),
+      hidden: () =>
+        conditions.frontier &&
+        (hiddenAt.get(conditions.frontier) ?? kept?.nothingHidden()),
+      epochAt: (path, seq) => conv.epochAt(path, origin, seq),
+      identityAt: (path) => identityOf(policyFor(policies, path)),
+      takePending: () => {
+        if (left || authored.length || log.pending()) flushTaken();
+      },
+      publish: (root, viewAt) => {
+        authored.push({ root: root as T, viewAt });
+        const held = changesHeld;
+        raiseOf(takeAuthored);
+        return !authored.length && changesHeld > held;
+      },
+      wake: () => wake(),
+    };
+  };
+  const seat = opt.hold ? seatOf() : undefined;
+  const kept =
+    opt.hold && seat
+      ? opt.hold[HOLD_JOIN](source as WritableSignal<unknown>, seat)
+      : undefined;
+  const app = source;
+  if (kept) source = kept.face as WritableSignal<T>;
+
   const log = createReplicaLog(
     source,
     opt.driver
@@ -2711,7 +2846,7 @@ export function opSync<T extends object>(
     if (!canDefer || taking || hasEnded) return;
     try {
       // what waits is taken up before what is pending: a tick would only raise again
-      const isWorth = !left?.waits && log.worthRetrying();
+      const isWorth = !left?.waits && !hasRefused && log.worthRetrying();
       if (isWorth || untracked(queue).some((q) => !q.to))
         wakes.update((n) => n + 1);
     } catch {
@@ -2767,6 +2902,8 @@ export function opSync<T extends object>(
 
   /** Ends the replica for every call but this telling, then throws the first raise, if any. */
   const end = (raised?: Raised): void => {
+    // a document that cannot be read raises here: the replica ends all the same
+    raiseOf(() => seat && kept?.leave(seat, true));
     hasEnded = true;
     runEach(
       raised,
@@ -2887,7 +3024,7 @@ export function opSync<T extends object>(
       answer = ask(
         () =>
           changesBetween(shown, next).length > 0 &&
-          getSignalEquality(source)(shown, next),
+          getSignalEquality(app)(shown, next),
       );
     });
     return answer === true;
@@ -2896,6 +3033,10 @@ export function opSync<T extends object>(
   /** Raises when `next`, which the document did not take, holds other values than `before`. */
   const refuseUninstalled = (before: T, next: T): void => {
     if (!ask(() => changesBetween(before, next)).length) return;
+    if (!kept && isKeptByAnother(app))
+      throw new Error(
+        '[@mmstack/primitives] the document did not take a value the replica set: another sync of this store was given a `hold` and shows what an open transaction wrote, and this sync was not. The envelope, the restored tail, the emission or the commit that brought the value was not taken. Give every sync of the store the same `hold`; until then, try again once the transaction has ended.',
+      );
     throw new Error(
       '[@mmstack/primitives] the document did not take a value the replica set: its `equal` calls that value equal to the one it shows. The envelope, the restored tail, the emission or the commit that brought the value was not taken. The `equal` of a synced document must tell apart every two values the diff tells apart: leave it out, or make it compare more closely.',
     );
@@ -2969,10 +3110,15 @@ export function opSync<T extends object>(
     settleLeft();
     return !!left?.waits || log.pending();
   };
-  const flushLog = (): void => {
+  const flushTaken = (): void => {
     settleLeft();
     takeWaiting();
+    takeAuthored();
     log.flush();
+  };
+  const flushLog = (): void => {
+    kept?.settle();
+    flushTaken();
   };
 
   /**
@@ -3314,7 +3460,9 @@ export function opSync<T extends object>(
    * moves (nothing when the document stays). Once it holds, `taken` records it in plain values
    * and `announce` may set a signal.
    */
-  const step = (
+  const step = (...change: Parameters<typeof stepAlone>): void =>
+    kept ? kept.during(() => stepAlone(...change)) : stepAlone(...change);
+  const stepAlone = (
     write: () => StoreOp[],
     roots: (
       now: T,
@@ -3401,11 +3549,15 @@ export function opSync<T extends object>(
     root: T,
     from: T,
     kind?: 'emission' | 'waiting',
+    viewAt?: ViewAt,
   ): void => {
     const emission = kind === 'emission';
-    const { bump, frontier, since } = conditions;
+    const { frontier, since } = conditions;
+    let { bump } = conditions;
+    const seenAt = viewAt ? seenBy(viewAt) : underHidden();
     const stamped = ask(() => {
-      const out = conv.stamp(ops, { bump, frontier, since });
+      if (viewAt) bump = ops.some(({ path }) => viewAt(path)?.bump);
+      const out = conv.stamp(ops, { bump, frontier, since, seenAt });
       if (isDevMode()) lintWireValues(out);
       return out;
     });
@@ -3450,8 +3602,35 @@ export function opSync<T extends object>(
     }
   };
 
+  const seenBy =
+    (viewAt: ViewAt) =>
+    (path: readonly Key[]): OpConditions => {
+      const view = viewAt(path);
+      if (!view) return { bump: false, epoch: 0 };
+      const { seq, bump, epoch } = view;
+      return { bump, epoch, frontier: { seq }, since: { origin, seq: -1 } };
+    };
+  /** Under a frontier: nothing from the first write on that was hidden as it was captured. */
+  const underHidden = () => {
+    const { bump, frontier, since } = conditions;
+    const hidden = frontier && hiddenAt.get(frontier);
+    if (!hidden || !seat) return undefined;
+    return (path: readonly Key[]): OpConditions | undefined => {
+      const until = hidden.at(path.map(String))?.get(seat);
+      if (!until || until.seq >= frontier.seq) return undefined;
+      return { bump, epoch: 0, frontier: { seq: until.seq }, since };
+    };
+  };
+  const capture = (): DotFrontier => {
+    const frontier = conv.captureFrontier();
+    const hidden = kept?.hiddenNow();
+    if (hidden) hiddenAt.set(frontier, hidden);
+    return frontier;
+  };
+
   /** Takes the own write up until nothing is pending. */
   const takeUpAll = (): void => {
+    kept?.settle();
     if (scopes.at(-1)?.doubt) guarded('incoming', () => undefined);
     for (let taken = 0; isPending(); taken++) {
       if (taken === TAKE_UP_LIMIT)
@@ -3615,11 +3794,19 @@ export function opSync<T extends object>(
   };
 
   const behind = computed(
-    () => !ended() && (log.behind() || queue().length > 0),
+    () => !ended() && (log.behind() || queue().length > 0 || !!kept?.owes()),
   );
+  const holding = computed(() => !ended() && !!kept?.holding());
 
   const settled = computed(() => ended() || !hasLeft());
-  takeOff = declareSync(source, { settled });
+  const leaveApp = declareSync(app, { settled, holding });
+  const endAdvice = isDevMode()
+    ? adviseOnHold(app, opt.hold, () => calls.running > 0)
+    : undefined;
+  takeOff = () => {
+    endAdvice?.();
+    leaveApp();
+  };
 
   /** The body of a scope under `inForce`, and the take-up it closes with, or its way back. */
   const runUnder = (inForce: Conditions, fn: () => void): void => {
@@ -3761,6 +3948,7 @@ export function opSync<T extends object>(
         `[@mmstack/primitives] this tail cannot be restored: no safe integer follows its highest version, ${highest}, so the next write would have no number. Nothing of the tail was taken, and the replica goes on without it. Go on with a new replica under a new origin.`,
       );
 
+    kept?.settle();
     let took = false;
     let unplaced: readonly StoreOp[] = [];
     try {
@@ -3895,6 +4083,7 @@ export function opSync<T extends object>(
       }, !canDefer);
     },
     flush: flushAll,
+    holding,
     behind,
     settled,
     emitOps: (ops, o) => {
@@ -3916,6 +4105,13 @@ export function opSync<T extends object>(
         const root = readHanded(() => applyOps(pre, ops));
         const outer = conditions;
         conditions = { ...outer, bump: outer.bump || bump };
+        // what an open transaction hides from the app was not seen by it
+        if (kept?.isHeld() && !outer.frontier)
+          conditions = {
+            ...conditions,
+            frontier: capture(),
+            since: { origin, seq: -1 },
+          };
         try {
           guarded('own', () => emitLocal(ops, root, pre, 'emission'));
         } finally {
@@ -3926,7 +4122,7 @@ export function opSync<T extends object>(
     override: (fn) =>
       within('override', () => ({ ...conditions, bump: true }), fn),
     captureFrontier: () => {
-      if (calls.running || scopes.at(-1)?.stop) return conv.captureFrontier();
+      if (calls.running || scopes.at(-1)?.stop) return capture();
       try {
         // fold pending base writes in first, so they count as observed
         if (scopes.length) takeUpAndTell();
@@ -3936,7 +4132,7 @@ export function opSync<T extends object>(
           flushLog();
           if (held !== changesHeld && !taking && !olderWait) tellQueued();
         }
-        return conv.captureFrontier();
+        return capture();
       } finally {
         wake();
       }
@@ -4112,7 +4308,7 @@ export function opSync<T extends object>(
     destroy: () => {
       if (hasEnded) return;
       refuseIfAsked('destroy');
-      end();
+      end(raiseOf(() => seat && kept?.leave(seat)));
     },
   };
   return {
@@ -4140,7 +4336,8 @@ export function opSync<T extends object>(
  * overwriting a write it never saw. `rebase()` re-observes the base (a following commit then
  * supersedes what is visible now, the reviewed-and-apply step) and ends the edits the base already
  * shows. `discard()` drops the staged edits and re-observes the base as well, and so does a commit
- * that was taken: see {@link SyncedFork}. A transaction that aborts puts the edits back, and what
+ * that was taken: see {@link SyncedFork}. With a {@link OpSyncOptions.hold hold} a commit
+ * inside a transaction is sent when that ends well. A transaction that aborts puts the edits back, and what
  * the fork had observed with them. A commit replaces the committer's OWN earlier write at the same
  * path even when the fork did not observe it (one live write per writer per path); writes by other
  * writers stay concurrent. A checkpoint loaded meanwhile (`hydrate`) changes nothing of what the fork

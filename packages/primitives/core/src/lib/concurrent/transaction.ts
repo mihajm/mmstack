@@ -15,12 +15,16 @@ import {
 import { isMutable } from '../mutable';
 import {
   currentRecorder,
+  declareHeldMark,
   recordWrite,
   swapRecorder,
+  takeCloseHooks,
+  writeHoldOf,
 } from './active-transaction';
 import { isStore } from '../store/internals';
 import { structEq } from '../store/predicates';
 import { recordHoldEntry } from './hold-seed';
+import { storeAddressOf } from './journal-seam';
 import { snapshot } from './snapshot';
 import { bindAbort } from './transaction-driver';
 import { LAY_GUESS, OPEN_OVERLAY } from './optimistic-seam';
@@ -29,7 +33,7 @@ import type { Optimistic } from './optimistic-overlay';
 import type { OptimisticStore } from '../store/optimistic-store';
 import type { WritableSignalStore } from '../store/types';
 
-export { transactional } from './active-transaction';
+export { onTransactionClose, transactional } from './active-transaction';
 import {
   beginPinnedHold,
   claimLoads,
@@ -56,8 +60,9 @@ export type RecordOptions = {
    *
    * When the transaction wrote the signal in several slices and others wrote it in between, it is
    * asked several times for each time others did, also to tell what is no longer this
-   * transaction's. So it has to be a three-way merge without effects: what led from its first
-   * argument to its second, carried over to its third.
+   * transaction's. It is asked too for what transactions still open found on the signal and left
+   * there, to take this one's part out. So it has to be a three-way merge without effects: what led
+   * from its first argument to its second, carried over to its third.
    */
   readonly reconcile?: (
     mine: unknown,
@@ -80,8 +85,9 @@ export type TransactionEntry = {
  *
  * Abort removes this transaction's effect where it is still in effect and yields where a later
  * writer took over: a signal another writer recorded after this one, or set to another value since,
- * keeps that value. Abort preserves later writers' values, not invariants across signals (a value
- * computed from one this transaction wrote stays as computed).
+ * keeps that value. Transactions may end in any order: what an aborted one wrote is also taken out
+ * of what later ones, still open, go back to. Abort preserves later writers' values, not invariants
+ * across signals (a value computed from one this transaction wrote stays as computed).
  *
  * Rollback covers only recorded writes. Nothing is intercepted.
  */
@@ -154,14 +160,20 @@ type Entry = {
   pre: unknown;
   mine: unknown;
   open: boolean;
-  prev: Entry | undefined;
+  /** The entries for the target recorded just before and just after, of transactions still open. */
+  below: Entry | undefined;
+  above: Entry | undefined;
+  /** `pre` is what the entry below had left: nobody else wrote in between. */
+  isOn: boolean;
+  /** A write that stays was made over it, so its undo leaves the target alone. */
+  isCovered: boolean;
+  /** The document keeps the write back itself: there is nothing to undo. */
+  readonly isHeld?: true;
 };
 
 /** Open order of every transaction (and of forks opened outside one), shared by all. */
 let openSeq = 0;
 const openOrders = new WeakMap<Transaction, number>();
-const closeHooks = new WeakMap<Transaction, (() => void)[]>();
-
 /** @internal The next open order, for an overlay fork opened outside a transaction. */
 export function nextOpenOrder(): number {
   return ++openSeq;
@@ -172,16 +184,8 @@ export function openOrderOf(txn: Transaction): number {
   return openOrders.get(txn) ?? 0;
 }
 
-/** @internal Run `fn` once when `txn` closes (after its undo pass, on commit and abort alike). */
-export function onTransactionClose(txn: Transaction, fn: () => void): void {
-  if (txn.closed) return fn();
-  let list = closeHooks.get(txn);
-  if (!list) closeHooks.set(txn, (list = []));
-  list.push(fn);
-}
-
-/** The entry that last recorded each signal: the writer that owns its current value. */
-const owners = new WeakMap<WritableSignal<unknown>, Entry>();
+/** The newest entry for each signal among the transactions still open. */
+const newest = new WeakMap<WritableSignal<unknown>, Entry>();
 
 const UNCLONEABLE =
   'transaction: a mutable signal holding a value that cannot be cloned cannot be recorded for rollback; hold plain data or write it through a plain signal';
@@ -192,28 +196,62 @@ function finalize(e: Entry): void {
   e.mine = untracked(e.target);
 }
 
-function handBack(e: Entry): void {
-  if (e.prev) owners.set(e.target, e.prev);
-  else owners.delete(e.target);
+/** Takes an entry that has ended out of the list of its target. */
+function drop(e: Entry, isKept: boolean): void {
+  const { target, below, above } = e;
+  if (above) {
+    above.below = below;
+    above.isOn &&= !isKept && e.isOn;
+  } else if (below) newest.set(target, below);
+  else newest.delete(target);
+  if (below) {
+    below.above = above;
+    below.isCovered ||= isKept || e.isCovered;
+  }
+  e.below = e.above = undefined;
 }
 
 /**
- * @internal A writer no transaction records writes `sig` next: the entry that owns `sig` is fixed
- * at the value it has now, and `sig` is left without an owner. Every transaction that wrote it
- * before then yields to that write when it aborts.
+ * @internal A writer no transaction records writes `sig` next: the newest entry for `sig` is fixed
+ * at the value it has now. Every transaction that wrote it before then yields to that write when it
+ * aborts.
  */
 export function supersedeOwner(sig: WritableSignal<unknown>): void {
-  const cur = owners.get(sig);
+  const cur = newest.get(sig);
   if (!cur) return;
   finalize(cur);
-  owners.delete(sig);
+  cur.isCovered = true;
 }
 
-/** One atomic compare-and-restore. */
+/** One atomic compare-and-restore, or what the entry above goes back to is changed. */
 function undo(e: Entry): void {
-  const owned = owners.get(e.target) === e;
-  if (owned && Object.is(untracked(e.target), e.mine)) e.target.set(e.pre);
-  if (owned) handBack(e);
+  const { target, above, below, pre } = e;
+  if (above) {
+    if (above.isOn) above.pre = pre;
+  } else if (!e.isCovered && Object.is(untracked(target), e.mine)) {
+    target.set(pre);
+    // a mutable signal goes back to a clone, which is then what the entry below had left
+    if (below && e.isOn) below.mine = untracked(target);
+  }
+  drop(e, false);
+}
+
+/** Takes what `e` wrote out of what the entries above it found and left, as far up as it is there. */
+function liftOut(
+  e: Entry,
+  reconcile: NonNullable<RecordOptions['reconcile']>,
+): void {
+  let was = e.mine;
+  let without = e.pre;
+  const lift = (value: unknown) => {
+    without = reconcile(was, value, without);
+    was = value;
+    return without;
+  };
+  for (let up = e.above; up && !Object.is(was, without); up = up.above) {
+    up.pre = lift(up.pre);
+    if (!up.open) up.mine = lift(up.mine);
+  }
 }
 
 /** What a transaction did to a target while nobody else wrote it, over one entry or more. */
@@ -233,6 +271,7 @@ function runsOf(log: readonly Entry[]): ReadonlyMap<Entry, Run> {
   const latest = new Map<WritableSignal<unknown>, Run>();
   for (const e of log) {
     const { target, reconcile, pre, mine } = e;
+    if (e.isHeld) continue;
     if (!reconcile) {
       latest.delete(target);
       continue;
@@ -295,8 +334,10 @@ function undoRun(run: Run): void {
     value = next;
   }
   if (!Object.is(value, cur)) target.set(value);
-  for (let i = entries.length - 1; i >= 0; i--)
-    if (owners.get(target) === entries[i]) handBack(entries[i]);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    liftOut(entries[i], reconcile);
+    drop(entries[i], false);
+  }
 }
 
 /** Runs before a transaction's outermost slice; the function it returns runs after it. */
@@ -326,6 +367,9 @@ export function createTransaction(): Transaction {
   let generation = 0;
   let depth = 0;
   let closed = false;
+  // what this slice wrote on documents that keep it back, and what they do as it ends
+  const held = new Set<WritableSignal<unknown>>();
+  let sliceEnds: (() => void)[] = [];
   const retained = signal(0);
 
   const close = (undoAll: boolean) => {
@@ -333,31 +377,35 @@ export function createTransaction(): Transaction {
     closed = true;
     untracked(() => {
       for (const e of log) finalize(e);
-      if (!undoAll) return;
-      const runs = runsOf(log);
+      const runs = undoAll ? runsOf(log) : undefined;
       for (let i = log.length - 1; i >= 0; i--) {
         const e = log[i];
-        const run = runs.get(e);
-        if (run) undoRun(run);
+        if (e.isHeld) continue;
+        const run = runs?.get(e);
+        if (!runs) drop(e, true);
+        else if (run) undoRun(run);
         else if (!e.reconcile) undo(e);
       }
     });
-    // closed entries are inert: drop their links so a long-lived signal holds no history
-    for (const e of log) {
-      e.prev = undefined;
-      e.pre = e.mine = undefined;
-    }
     log = [];
-    const hooks = closeHooks.get(txn);
-    closeHooks.delete(txn);
-    if (hooks) untracked(() => hooks.forEach((fn) => fn()));
+    const hooks = takeCloseHooks(txn);
+    if (hooks) untracked(() => hooks.forEach((fn) => fn(undoAll)));
   };
 
   const txn: Transaction = {
     record: (sig, opt) => {
       if (closed) return;
       const kind = opt?.kind ?? 'authoritative';
-      const cur = owners.get(sig);
+      const node = storeAddressOf(sig);
+      const hold = writeHoldOf(node?.root ?? sig);
+      // the write runs through the node, and its document keeps it back
+      if (node && hold?.isKeeping) return;
+      const end = hold?.expect(txn);
+      if (end) {
+        if (end !== true) sliceEnds.push(end);
+        return;
+      }
+      const cur = newest.get(sig);
       if (cur && cur.txn === txn && cur.open && cur.kind === kind) return;
       if (cur) finalize(cur);
       const pre = untracked(sig);
@@ -370,10 +418,14 @@ export function createTransaction(): Transaction {
         pre: isMutable(sig) ? snapshot(pre, UNCLONEABLE) : pre,
         mine: undefined,
         open: true,
-        prev: cur,
+        below: cur,
+        above: undefined,
+        isOn: !!cur && !cur.isCovered && Object.is(cur.mine, pre),
+        isCovered: false,
       };
       log.push(e);
-      owners.set(sig, e);
+      if (cur) cur.above = e;
+      newest.set(sig, e);
       // a view mounted under a hold starts from the pre of the first entry since that hold began
       recordHoldEntry(sig, e.pre);
     },
@@ -391,6 +443,10 @@ export function createTransaction(): Transaction {
         swapRecorder(prev);
         if (--depth === 0) {
           for (const e of log) finalize(e);
+          held.clear();
+          const ends = sliceEnds;
+          sliceEnds = [];
+          for (const end of ends) end();
           after?.();
         }
       }
@@ -442,6 +498,28 @@ export function createTransaction(): Transaction {
     }) as Transaction['overlay'],
   };
   openOrders.set(txn, ++openSeq);
+  declareHeldMark(txn, (sig, pre) => {
+    const cur = newest.get(sig);
+    if (cur) finalize(cur);
+    if (closed || held.has(sig)) return;
+    held.add(sig);
+    log.push({
+      txn,
+      target: sig,
+      kind: 'authoritative',
+      generation: ++generation,
+      reconcile: undefined,
+      pre: undefined,
+      mine: undefined,
+      open: false,
+      below: undefined,
+      above: undefined,
+      isOn: false,
+      isCovered: false,
+      isHeld: true,
+    });
+    recordHoldEntry(sig, pre);
+  });
   return txn;
 }
 

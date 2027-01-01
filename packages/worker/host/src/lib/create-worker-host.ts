@@ -1,4 +1,5 @@
 import {
+  computed,
   isDevMode,
   isSignal,
   signal,
@@ -19,12 +20,14 @@ import {
   type OpSyncCheckpoint,
   type RegisterCheckpoint,
   type SyncSibling,
+  type TransactionHold,
 } from '@mmstack/primitives/core';
 import {
   generateId,
   PROTO_VERSION,
   serializeError,
   takeTransferables,
+  UNKNOWN_FRONTIER,
   type HasSchema,
   type RemoteStatus,
   type StoreFrontier,
@@ -107,6 +110,13 @@ export type CreateWorkerHostOptions = {
    * `opSync`; see `DiffOpsOptions`). Absent: whole-value adds, as before.
    */
   readonly emit?: DiffOpsOptions;
+  /**
+   * With `transactionHold()`, what a transaction inside the worker writes on an OWNED store is kept
+   * back until the transaction ends, and no client sees a write that is aborted (forwarded to each
+   * owned `opSync`). Absent: it is sent as it is made, with a warning in dev mode; `false`: the same
+   * with no warning.
+   */
+  readonly hold?: TransactionHold | false;
 };
 
 export type WorkerHost<M extends WorkerSchema = WorkerSchema> = HasSchema<M> & {
@@ -120,7 +130,9 @@ export type WorkerHost<M extends WorkerSchema = WorkerSchema> = HasSchema<M> & {
    * emits). A `computed` reading a store and its frontier therefore sees a consistent pair at every
    * emission. A published derivation can carry it (`{ ..., of: frontiers.room() }`); a replica
    * compares it with its own `applied` via `storeFrontierEquals`. A replacement host is a new
-   * generation: no frontier of the old one ever equals one of the new.
+   * generation: no frontier of the old one ever equals one of the new. While a transaction keeps a
+   * write back (see `hold`) it reads unknown, which equals nothing: the store shows that write, and no
+   * replica does.
    */
   readonly frontiers: WorkerHostFrontiers<keyof M['stores']>;
   /**
@@ -319,6 +331,7 @@ export function createWorkerHost<
   readonly tasks?: T;
   readonly port?: WorkerPortLike;
   readonly emit?: DiffOpsOptions;
+  readonly hold?: TransactionHold | false;
   // NoInfer: an expected return type (a host assigned into a typed slot) must not drive inference of
   // P through `PublishedValueOf`, which would widen an omitted `published` to `{ [x: string]: any }`
 }): NoInfer<
@@ -534,6 +547,7 @@ export function createWorkerHost<
       driver: writable ? microtaskOpLogDriver() : publishedDriver(key, status),
       // owned stores only: a published derivation is written by the host's diff, never by an app
       emit: writable ? options.emit : undefined,
+      hold: writable && options.hold,
       clock: createHlcClock(),
       onReject: (_env, reason) => {
         rejected = reason;
@@ -547,7 +561,11 @@ export function createWorkerHost<
       equal: (a, b) => frontierEquals(a.applied, b.applied),
     });
     const syncFrontier = (): void => frontier.set(frontierOf());
-    if (writable) frontiers[key] = frontier.asReadonly();
+    // what a transaction keeps back is shown by the store and has no stamp: nothing equals it
+    if (writable)
+      frontiers[key] = options.hold
+        ? computed(() => (sync.holding() ? UNKNOWN_FRONTIER : frontier()))
+        : frontier.asReadonly();
     sync.subscribe((env) => {
       runEach([
         () => status?.tell('unsettled'),

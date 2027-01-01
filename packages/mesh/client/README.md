@@ -441,9 +441,9 @@ raised, and the raise was reported.
 An agent's write is a sample that can be wrong, so the safe default keeps it behind a person's
 approval. `seat.fork()` (and `mesh.fork()` in the browser) gives the agent an isolated branch of
 the synced store. Its writes stay on the fork, so nothing reaches the room until someone approves.
-`ops()` is the staged change as data, ready to render for review. `commit()` emits it to the room;
-`discard()` drops it and re-observes the room, so a later commit from the same fork cites the room
-as it is at the discard.
+`ops()` is the staged change as data, ready to render for review. `commit()` emits it to the room
+and `discard()` drops it. Both re-observe the room, so a later commit from the same fork cites the
+room as it is then. A commit that throws before it was stamped keeps the staged change.
 
 ```ts
 const proposal = seat.fork(); // the agent's isolated branch, off the room

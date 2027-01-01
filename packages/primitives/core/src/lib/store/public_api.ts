@@ -1,4 +1,11 @@
-export * from './fork-store';
+export {
+  forkStore,
+  merge3,
+  type Fork,
+  type ForkStoreOptions,
+  type ForkStrategy,
+  type ReconcileFn,
+} from './fork-store';
 export { isStore, isStoreReservedKey, STORE_RESERVED_KEYS } from './internals';
 export { isLeaf } from './leaf';
 export { isSettled } from './is-settled';

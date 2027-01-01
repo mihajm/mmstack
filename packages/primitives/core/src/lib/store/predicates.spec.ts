@@ -32,6 +32,23 @@ describe('isRecord', () => {
   it('is false for opaque objects', () => {
     expect(isRecord(opaque({ a: 1 }))).toBe(false);
   });
+
+  it('is true for a plain object of another realm', () => {
+    // as a structured clone can hand it back: its prototype is that realm's `Object.prototype`
+    const theirs = Object.create(null) as object;
+    const made = Object.assign(Object.create(theirs) as object, { a: 1 });
+    expect(isRecord(made)).toBe(true);
+  });
+
+  it('is false for what is not plain in another realm', () => {
+    const theirs = Object.create(null) as object;
+    class Foo {}
+    Object.setPrototypeOf(Foo.prototype, theirs);
+    expect(isRecord(new Foo())).toBe(false);
+    expect(isRecord(Object.create(Object.create(theirs) as object))).toBe(
+      false,
+    );
+  });
 });
 
 describe('isLeafValue', () => {

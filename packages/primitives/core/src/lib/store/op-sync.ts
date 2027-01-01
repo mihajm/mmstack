@@ -76,7 +76,13 @@ import {
 import { adviseOnHold, isKeptByAnother } from './hold-advice';
 import { ARRAY_ROAD, HOLD_JOIN, isStore, WRITTEN_AS } from './internals';
 import { declareSync } from './is-settled';
-import { hasControlChar, isCleanId, isRecord, structEq } from './predicates';
+import {
+  hasControlChar,
+  isCleanId,
+  isPlainProto,
+  isRecord,
+  structEq,
+} from './predicates';
 import type { TransactionHold } from './transaction-hold';
 import type { Hidden, Seat, ViewAt } from './txn-hold-document';
 import type { WritableSignalStore } from './types';
@@ -456,8 +462,7 @@ function violationAt(
       }
       return null;
     }
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return 'non-plain-object';
+    if (!isPlainProto(Object.getPrototypeOf(value))) return 'non-plain-object';
     for (const key of Object.keys(value)) {
       const reason = violationAt(
         (value as Record<string, unknown>)[key],

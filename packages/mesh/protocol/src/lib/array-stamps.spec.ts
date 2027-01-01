@@ -141,6 +141,32 @@ describe('validateEnvelope: the stamps of an array', () => {
     expect(verdict(op)).toBeNull();
   });
 
+  // what a structured clone can hand back: the same data, made by another realm
+  const otherRealm = Object.create(null) as object;
+  const foreign = <T>(value: T): T => {
+    if (Array.isArray(value)) return value.map(foreign) as T;
+    if (typeof value !== 'object' || value === null) return value;
+    const copy = Object.create(otherRealm) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(value)) copy[k] = foreign(v);
+    return copy as T;
+  };
+
+  it.each(KINDS)('accepts them from another realm beside a %s', (_kind, op) => {
+    const made = foreign(env('b', 5, [op]));
+    expect(Object.getPrototypeOf(made.ops[0].st)).not.toBe(Object.prototype);
+    expect(validateEnvelope(made)).toBeNull();
+  });
+
+  it('accepts a place inside a row of another realm', () => {
+    const deep = {
+      ...list,
+      next: [{ id: 1, at: { x: 1 } }],
+      st: { ...STAMPS, places: [[[0, 'at', 'x']], [[0, 'id']]] },
+    };
+    expect(validateEnvelope(env('b', 5, [deep]))).toBeNull();
+    expect(validateEnvelope(foreign(env('b', 5, [deep])))).toBeNull();
+  });
+
   it('reads them after the epoch and the cites of their op, and before its path is looked for twice', () => {
     const bad = { st: null };
     expect(verdict({ ...bad, epoch: -1 })).toBe('epoch');

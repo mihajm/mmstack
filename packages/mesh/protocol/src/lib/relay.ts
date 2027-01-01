@@ -5,7 +5,14 @@ import {
   type PolicyViolation,
   type PrincipalCtx,
 } from './policy';
-import { createRanges, recordAdmission, type Ranges } from './ranges';
+import {
+  createRanges,
+  cutOrigins,
+  originLimitOf,
+  recordAdmission,
+  tracedIn,
+  type Ranges,
+} from './ranges';
 import {
   createRegisterStore,
   extentOf,
@@ -920,10 +927,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   const keepTail = <E>(journal: E[]): E[] =>
     journalLimit > 0 ? journal.slice(-journalLimit) : [];
   const afterCuts = opt.compaction?.origins?.afterCuts;
-  const originLimit =
-    afterCuts !== undefined && Number.isInteger(afterCuts) && afterCuts >= 1
-      ? afterCuts
-      : undefined;
+  const originLimit = originLimitOf(afterCuts);
   if (afterCuts !== undefined && originLimit === undefined)
     console.warn(
       `mesh relay: compaction.origins.afterCuts has to be an integer of 1 or more, and is ${String(afterCuts)}. No origin is dropped.`,
@@ -1152,16 +1156,6 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     }
     return out;
   };
-  /** The origins with a trace in registers: a sibling, or a watermark entry. */
-  const tracedIn = (registers: readonly RegisterCheckpoint[]): Set<string> => {
-    const out = new Set<string>();
-    for (const r of registers) {
-      for (const s of r.siblings) out.add(s.origin);
-      for (const origin of Object.keys(r.water)) out.add(origin);
-    }
-    return out;
-  };
-
   const recordOf = (m: ReadonlyMap<string, Hlc>): Record<string, Hlc> =>
     Object.fromEntries(m);
   const receiptsRecord = (room: Room): Receipts =>
@@ -1349,21 +1343,20 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     const seed = room.registers.checkpoint();
     const index = room.head.index + 1;
     const inSeed = tracedIn(seed);
-    // an origin admitted in the generation this cut closes is as young as that generation
-    for (const origin of room.passing.keys())
-      if (room.ranges.has(origin)) room.passing.set(origin, room.head.index);
-    if (originLimit !== undefined) {
-      for (const [origin, last] of [...room.passing]) {
-        if (last >= index - originLimit || inSeed.has(origin)) continue;
-        room.receipts.delete(origin);
-        preCutMax.delete(origin);
-        room.passing.delete(origin);
-        // only a room that dropped an origin stops answering for the clients that were away
-        room.floor = Math.max(room.floor, index - originLimit);
-      }
-      // an origin with a stamp and no receipts came from a document the host gave. It stays: its
-      // client can still hold the write that document showed, and nothing would tell it
-    }
+    room.floor = cutOrigins(
+      {
+        ranges: room.ranges,
+        receipts: room.receipts,
+        passing: room.passing,
+        preCutMax,
+      },
+      {
+        closed: room.head.index,
+        floor: room.floor,
+        seed,
+        afterCuts: originLimit,
+      },
+    );
     room.ranges.clear();
     room.settled.clear();
     room.firstStamps.clear();
@@ -2236,10 +2229,10 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           if (above && !migrates)
             room.schemaVersion = env.schemaVersion as number;
           room.empty = false;
-          const firstOfOrigin = !room.receipts.has(env.origin);
-          recordAdmission(room, env);
-          if (!member.passing) room.passing.delete(env.origin);
-          else if (firstOfOrigin) room.passing.set(env.origin, room.head.index);
+          recordAdmission(room, env, {
+            passing: member.passing,
+            generation: room.head.index,
+          });
           let cut: ReturnType<typeof cutRoom> | undefined;
           if (migrates) {
             const minted = createRegisterStore();

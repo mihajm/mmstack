@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { recordAdmission, createRanges } from './ranges';
+import {
+  createRanges,
+  cutOrigins,
+  recordAdmission,
+  type Ranges,
+} from './ranges';
 import {
   createRelay,
   type RelayOptions,
@@ -13,6 +18,7 @@ import {
   type ArrayStamps,
   type Dot,
   type GenerationState,
+  type Hlc,
   type OpEnvelope,
   type RegisterCheckpoint,
   type SeqEnvelope,
@@ -764,4 +770,125 @@ describe('a room whose limit is off', () => {
       expect(g.floor).toBe(0);
     }
   });
+});
+
+describe('a host that follows the rows with the shared steps', () => {
+  const later = (a: Hlc, b: Hlc | undefined): boolean =>
+    !b || a.p > b.p || (a.p === b.p && a.l > b.l);
+  /** What a host holds of a room, kept by `recordAdmission` and `cutOrigins` alone. */
+  function follower(afterCuts: number | undefined) {
+    const evidence = {
+      ranges: new Map<string, Ranges>(),
+      settled: new Map<string, Hlc>(),
+      everMax: new Map<string, Hlc>(),
+      receipts: new Map<string, Ranges>(),
+      passing: new Map<string, number>(),
+    };
+    let index = 0;
+    let floor = 0;
+    return {
+      commit: (env: SeqEnvelope, state: RoomState): void =>
+        recordAdmission(evidence, env, {
+          passing: Object.hasOwn(state.generation.passing ?? {}, env.origin),
+          generation: index,
+        }),
+      cut: (
+        entering: readonly RegisterCheckpoint[],
+        seed: readonly RegisterCheckpoint[],
+      ): void => {
+        const preCutMax = new Map(evidence.everMax);
+        const raise = (origin: string, h: Hlc): void => {
+          if (later(h, preCutMax.get(origin))) preCutMax.set(origin, h);
+        };
+        for (const r of entering) {
+          for (const x of r.siblings) raise(x.origin, x.hlc);
+          for (const [origin, h] of Object.entries(r.water)) raise(origin, h);
+        }
+        floor = cutOrigins(
+          { ...evidence, preCutMax },
+          { closed: index, floor, seed, afterCuts },
+        );
+        index += 1;
+        evidence.ranges.clear();
+        evidence.settled.clear();
+        evidence.everMax.clear();
+        for (const [origin, h] of preCutMax) evidence.everMax.set(origin, h);
+      },
+      record: () => ({
+        index,
+        floor,
+        passing: Object.fromEntries(evidence.passing),
+        receipts: Object.fromEntries(
+          [...evidence.receipts].map(([o, r]) => [o, r.toJSON()]),
+        ),
+      }),
+      preCutMax: () => Object.fromEntries(evidence.everMax),
+    };
+  }
+  const recordOf = (g: GenerationState) => ({
+    index: g.index,
+    floor: g.floor ?? 0,
+    passing: g.passing ?? {},
+    receipts: g.receipts,
+  });
+
+  it.each([undefined, 1, 2, 3])(
+    'with a limit of %s it holds the record the room holds, after every write and every cut',
+    (afterCuts) => {
+      let dropped = 0;
+      let left = 0;
+      for (let seed = 1; seed <= 40; seed++) {
+        let x = seed * 2654435761;
+        const next = (n: number): number => {
+          x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+          return x % n;
+        };
+        const host = follower(afterCuts);
+        const r = room({
+          ...(afterCuts === undefined ? {} : after(afterCuts)),
+          onCommit: (_, env, state) => {
+            host.commit(env, state);
+            expect(host.record()).toEqual(recordOf(state.generation));
+          },
+        });
+        r.join('host').write(set([], {}));
+        const versions = new Map<string, number>();
+        for (let step = 0; step < 60; step++) {
+          if (next(10) < 7) {
+            const origin = `o${next(6)}`;
+            const writer = r.join(
+              origin,
+              next(4) === 0 ? undefined : true,
+              versions.get(origin) ?? 0,
+            );
+            const was = Object.hasOwn(
+              r.state().generation.passing ?? {},
+              origin,
+            );
+            writer.write(set([`k${next(3)}`], step));
+            versions.set(origin, (versions.get(origin) ?? 0) + 1);
+            writer.leave();
+            const is = Object.hasOwn(
+              r.state().generation.passing ?? {},
+              origin,
+            );
+            if (was && !is) left += 1;
+            continue;
+          }
+          const before = Object.keys(r.state().generation.receipts).length;
+          const entering = next(2) === 0 ? r.state().checkpoint() : EMPTY_DOC;
+          const g = r.cut(entering);
+          const row = r.rows.at(-1);
+          if (row?.kind !== 'cut') throw new Error('the cut wrote no row');
+          host.cut(entering, row.record.seed);
+          expect(host.record()).toEqual(recordOf(g));
+          expect(host.preCutMax()).toEqual(g.preCutMax);
+          dropped += before - Object.keys(g.receipts).length;
+        }
+      }
+      // the runs reach what they are about: origins are forgotten, and origins leave the list
+      expect(dropped > 0).toBe(afterCuts !== undefined);
+      expect(left).toBeGreaterThan(0);
+    },
+  );
 });

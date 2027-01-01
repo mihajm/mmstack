@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   createRanges,
+  cutOrigins,
   recordAdmission,
   type AdmissionEvidence,
 } from './ranges';
+import type { Hlc, RegisterCheckpoint } from './wire';
 
 describe('recordAdmission', () => {
   const fresh = (): AdmissionEvidence => ({
@@ -131,4 +133,178 @@ describe('createRanges', () => {
     r.add(61);
     expect(r.prefix()).toBe(59);
   });
+});
+
+describe('recordAdmission: who keeps no outbox', () => {
+  const fresh = () => ({
+    ranges: new Map(),
+    settled: new Map(),
+    receipts: new Map(),
+    passing: new Map<string, number>(),
+  });
+  const at = (origin: string, version: number) => ({
+    origin,
+    version,
+    hlc: { p: version, l: 0 },
+  });
+
+  it('lists an origin at its first write, under the generation it wrote in, and not again', () => {
+    const evidence = fresh();
+    recordAdmission(evidence, at('tab', 1), { passing: true, generation: 3 });
+    expect([...evidence.passing]).toEqual([['tab', 3]]);
+    recordAdmission(evidence, at('tab', 2), { passing: true, generation: 5 });
+    expect([...evidence.passing]).toEqual([['tab', 3]]);
+  });
+
+  it('never lists an origin whose first write came with an outbox', () => {
+    const evidence = fresh();
+    recordAdmission(evidence, at('saved', 1), {
+      passing: false,
+      generation: 0,
+    });
+    recordAdmission(evidence, at('saved', 2), { passing: true, generation: 0 });
+    expect(evidence.passing.size).toBe(0);
+  });
+
+  it('takes an origin off the list when it writes with an outbox', () => {
+    const evidence = fresh();
+    recordAdmission(evidence, at('tab', 1), { passing: true, generation: 0 });
+    recordAdmission(evidence, at('tab', 2), { passing: false, generation: 1 });
+    expect(evidence.passing.size).toBe(0);
+  });
+
+  it('leaves the list alone when nobody says who wrote', () => {
+    const evidence = fresh();
+    evidence.passing.set('tab', 2);
+    recordAdmission(evidence, at('tab', 1));
+    recordAdmission(evidence, at('other', 1));
+    expect([...evidence.passing]).toEqual([['tab', 2]]);
+  });
+});
+
+describe('cutOrigins', () => {
+  const stamp = (p: number): Hlc => ({ p, l: 0 });
+  /** A room closing generation `closed`: `wrote` were admitted in it, `passing` is the list before. */
+  const closing = (passing: Record<string, number>, wrote: string[] = []) => {
+    const origins = [...Object.keys(passing), ...wrote, 'saved'];
+    return {
+      ranges: new Map(wrote.map((o) => [o, createRanges([[1, 1]])])),
+      receipts: new Map(origins.map((o) => [o, createRanges([[1, 1]])])),
+      passing: new Map(Object.entries(passing)),
+      preCutMax: new Map(origins.map((o) => [o, stamp(1)])),
+    };
+  };
+  const names = (m: ReadonlyMap<string, unknown>) => [...m.keys()].sort();
+  const trace = (
+    origin: string,
+    where: 'sibling' | 'water',
+  ): RegisterCheckpoint[] => [
+    {
+      path: ['k'],
+      siblings:
+        where === 'sibling'
+          ? [
+              {
+                kind: 'set',
+                value: 1,
+                writer: origin,
+                origin,
+                hlc: stamp(1),
+                epoch: 0,
+              },
+            ]
+          : [],
+      water: where === 'water' ? { [origin]: stamp(1) } : {},
+    },
+  ];
+
+  it('an origin that wrote in the closed generation takes its index, a silent one keeps its own', () => {
+    const evidence = closing({ wrote: 0, silent: 1 }, ['wrote']);
+    const floor = cutOrigins(evidence, { closed: 4, floor: 0, seed: [] });
+    expect(Object.fromEntries(evidence.passing)).toEqual({
+      wrote: 4,
+      silent: 1,
+    });
+    expect(floor).toBe(0);
+    expect(names(evidence.receipts)).toEqual(['saved', 'silent', 'wrote']);
+  });
+
+  it('an origin with an outbox that wrote is not listed by the cut', () => {
+    const evidence = closing({}, ['saved']);
+    cutOrigins(evidence, { closed: 4, floor: 0, seed: [], afterCuts: 1 });
+    expect(evidence.passing.size).toBe(0);
+    expect(names(evidence.receipts)).toEqual(['saved']);
+  });
+
+  it('forgets an origin silent for longer than the limit, and only then raises the floor', () => {
+    // closing 4 opens 5: with a limit of 2 an origin last seen in 3 stays, one last seen in 2 goes
+    const evidence = closing({ edge: 3, gone: 2 });
+    const floor = cutOrigins(evidence, {
+      closed: 4,
+      floor: 0,
+      seed: [],
+      afterCuts: 2,
+    });
+    expect(Object.fromEntries(evidence.passing)).toEqual({ edge: 3 });
+    expect(names(evidence.receipts)).toEqual(['edge', 'saved']);
+    expect(names(evidence.preCutMax)).toEqual(['edge', 'saved']);
+    expect(floor).toBe(3);
+
+    const kept = closing({ edge: 3 });
+    expect(
+      cutOrigins(kept, { closed: 4, floor: 1, seed: [], afterCuts: 2 }),
+    ).toBe(1);
+  });
+
+  it('an origin that writes in the generation a cut closes is never forgotten by that cut', () => {
+    const evidence = closing({ back: 0 }, ['back']);
+    const floor = cutOrigins(evidence, {
+      closed: 9,
+      floor: 0,
+      seed: [],
+      afterCuts: 1,
+    });
+    expect(Object.fromEntries(evidence.passing)).toEqual({ back: 9 });
+    expect(floor).toBe(0);
+  });
+
+  it.each(['sibling', 'water'] as const)(
+    'keeps a silent origin with a %s in the seed, and the floor with it',
+    (where) => {
+      const evidence = closing({ gone: 0 });
+      const floor = cutOrigins(evidence, {
+        closed: 4,
+        floor: 0,
+        seed: trace('gone', where),
+        afterCuts: 1,
+      });
+      expect(Object.fromEntries(evidence.passing)).toEqual({ gone: 0 });
+      expect(names(evidence.receipts)).toEqual(['gone', 'saved']);
+      expect(names(evidence.preCutMax)).toEqual(['gone', 'saved']);
+      expect(floor).toBe(0);
+    },
+  );
+
+  it('never lowers the floor', () => {
+    const evidence = closing({ gone: 0 });
+    expect(
+      cutOrigins(evidence, { closed: 4, floor: 7, seed: [], afterCuts: 3 }),
+    ).toBe(7);
+    expect(evidence.passing.size).toBe(0);
+  });
+
+  it.each([undefined, 0, -1, 1.5, NaN, Infinity, '2' as unknown as number])(
+    'a limit of %s is off: nobody is forgotten',
+    (afterCuts) => {
+      const evidence = closing({ gone: 0 });
+      const floor = cutOrigins(evidence, {
+        closed: 40,
+        floor: 0,
+        seed: [],
+        afterCuts,
+      });
+      expect(Object.fromEntries(evidence.passing)).toEqual({ gone: 0 });
+      expect(floor).toBe(0);
+    },
+  );
 });

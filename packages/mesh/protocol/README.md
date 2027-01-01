@@ -542,10 +542,14 @@ outbox are kept for good, so they still add up.
   who has no outbox in `generation.passing`. A host that copies the record field by field must copy
   these two: a room restored without its `floor` takes a write a second time, and what somebody
   deleted is back for everybody. A host that rebuilds a cut's record from its rows takes both from
-  the record of the generation before, and for each origin listed in `passing` that wrote in the
-  generation the cut closed, sets the number to that generation's index.
+  the record of the generation before and runs `cutOrigins` over them, the step the relay runs at
+  every cut: an origin listed in `passing` that wrote in the generation the cut closed gets that
+  generation's index, an origin silent for longer than `afterCuts` is forgotten, and the `floor`
+  comes back. Give it the `afterCuts` the relay has.
 - A room rebuilt from a checkpoint older than an origin's first write does not know that the origin
-  had no outbox, and keeps it.
+  had no outbox, and keeps it. To keep the list exact over such a rebuild, store with each envelope
+  whether its origin is listed in `generation.passing` at the commit, and hand that to
+  `recordAdmission` as `passing` when you read the envelope back.
 - A client that is not `@mmstack/mesh`, such as a script that writes under a new origin each time,
   has to send `passing: true` in its hello, or it is kept for good.
 

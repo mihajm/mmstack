@@ -9,6 +9,7 @@ export {
 } from './lib/policy';
 export {
   createRanges,
+  cutOrigins,
   recordAdmission,
   type AdmissionEvidence,
   type Ranges,

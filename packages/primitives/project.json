@@ -56,6 +56,23 @@
           "../algebra/**/*.model.spec.ts",
           "../algebra/**/*.model.*.spec.ts"
         ],
+        "exclude": [
+          "**/*.browser.spec.ts",
+          "../core/**/*.browser.spec.ts",
+          "**/*.nightly.spec.ts",
+          "../core/**/*.nightly.spec.ts",
+          "../algebra/**/*.nightly.spec.ts"
+        ]
+      }
+    },
+    "test-model-nightly": {
+      "executor": "@mmstack/alibi-angular:unit-test",
+      "options": {
+        "include": [
+          "**/*.nightly.spec.ts",
+          "../core/**/*.nightly.spec.ts",
+          "../algebra/**/*.nightly.spec.ts"
+        ],
         "exclude": ["**/*.browser.spec.ts", "../core/**/*.browser.spec.ts"]
       }
     },

@@ -24,6 +24,10 @@ import {
 // happened, and the write goes out as a write of its own. Told code (a subscriber, the gap
 // callback, `onReject`) may call back.
 //
+// A set that raised may leave another object shown than the one from before. Nothing of it is sent,
+// and it is set back as the call ends. A document that does not take that is set back by the next
+// call that can: until then `settled` is `false`, and a scope and an emission raise.
+//
 // A scenario listed in `RED` is one the code does not meet yet: it runs under `it.fails`, so the
 // file is green while the defect stands and turns red when the defect is fixed. Fixing one means
 // removing its name from `RED`.
@@ -1398,7 +1402,7 @@ describe('a write that code which is only asked makes to the document: the real 
   );
 
   scenario(
-    "when the document's comparator raises as emitOps sets the document, the emission has not happened, its version is used by the next one, and the stamp is kept",
+    "when the document's comparator raises as emitOps sets the document, the emission has not happened, its version is used by the next one, and the last stamp is as before",
     BOTH,
     (mode) => {
       const r = replica(mode);
@@ -1411,7 +1415,7 @@ describe('a write that code which is only asked makes to the document: the real 
       expect(r.sync.watermark()).toEqual({});
       expect(r.registers()).toEqual([]);
       expect(r.source()).toEqual(EMPTY());
-      expect(r.sync.lastStamp()).toBeDefined();
+      expect(r.sync.lastStamp()).toBeUndefined();
       expect(r.sync.behind()).toBe(false);
       r.sync.emitOps([{ kind: 'set', path: ['k'], next: 5 }]);
       r.sync.flush();
@@ -1770,8 +1774,45 @@ describe('own writes a call leaves for the next tick: the real opSync', () => {
     if (mode === 'effect') TestBed.tick();
     else r.sync.flush();
   };
-  const EMISSIONS: readonly (readonly [string, (r: Replica) => void])[] = [
-    ['emitOps', (r) => r.sync.emitOps([{ kind: 'set', path: ['m'], next: 4 }])],
+  const emit = (r: Replica): void =>
+    r.sync.emitOps([{ kind: 'set', path: ['m'], next: 4 }]);
+  scenario(
+    'a write the emission floor makes while a write of emitOps is stamped is heard after it, and the document shows both',
+    BOTH,
+    (mode) => {
+      const r = replica(mode);
+      r.arm('floor', () => r.write({ k: 2 }));
+      emit(r);
+      settle(r, mode);
+      expect(heardBy(r)).toEqual([
+        [1, ['m']],
+        [2, ['k']],
+      ]);
+      expect(r.source()).toEqual({ n: 0, k: 2, m: 4 });
+      expect(
+        r.registers().map((reg) => [reg.path, reg.siblings[0][3]]),
+      ).toEqual([
+        ['k', 2],
+        ['m', 4],
+      ]);
+      expect(r.sync.behind()).toBe(false);
+    },
+  );
+  scenario(
+    'a write the emission floor makes to the very path that emitOps is writing is written over and is not sent',
+    BOTH,
+    (mode) => {
+      const r = replica(mode);
+      r.arm('floor', () => r.write({ m: 99 }));
+      emit(r);
+      settle(r, mode);
+      expect(r.writes()).toEqual([['m', 4]]);
+      expect(r.source()).toEqual({ n: 0, k: 0, m: 4 });
+      expect(r.sync.behind()).toBe(false);
+    },
+  );
+
+  const SCOPES: readonly (readonly [string, (r: Replica) => void])[] = [
     [
       'commitScope',
       (r) =>
@@ -1779,44 +1820,25 @@ describe('own writes a call leaves for the next tick: the real opSync', () => {
     ],
     ['override', (r) => r.sync.override(() => r.write({ m: 4 }))],
   ];
-  for (const [what, emit] of EMISSIONS) {
-    scenario(
-      `a write the emission floor makes while a write of ${what} is stamped is heard after it, and the document shows both`,
-      BOTH,
-      (mode) => {
-        const r = replica(mode);
-        r.arm('floor', () => r.write({ k: 2 }));
-        emit(r);
-        settle(r, mode);
-        expect(heardBy(r)).toEqual([
-          [1, ['m']],
-          [2, ['k']],
-        ]);
-        expect(r.source()).toEqual({ n: 0, k: 2, m: 4 });
-        expect(
-          r.registers().map((reg) => [reg.path, reg.siblings[0][3]]),
-        ).toEqual([
-          ['k', 2],
-          ['m', 4],
-        ]);
-        expect(r.sync.behind()).toBe(false);
-      },
-    );
-    if (what === 'override') continue;
-    scenario(
-      `a write the emission floor makes to the very path that ${what} is writing is written over and is not sent`,
-      BOTH,
-      (mode) => {
-        const r = replica(mode);
-        r.arm('floor', () => r.write({ m: 99 }));
-        emit(r);
-        settle(r, mode);
-        expect(r.writes()).toEqual([['m', 4]]);
-        expect(r.source()).toEqual({ n: 0, k: 0, m: 4 });
-        expect(r.sync.behind()).toBe(false);
-      },
-    );
-  }
+  for (const [what, write] of SCOPES)
+    for (const [where, values] of [
+      ['another path', { k: 2 }],
+      ['the very path that is written', { m: 99 }],
+    ] as const)
+      scenario(
+        `a write the emission floor makes to ${where} while a write of ${what} is stamped ends the call with an error, and both go back and are not sent`,
+        BOTH,
+        (mode) => {
+          const r = replica(mode);
+          r.arm('floor', () => r.write(values));
+          expect(attempt(() => write(r))).toContain(WROTE);
+          expect(r.source()).toEqual(EMPTY());
+          expect(r.registers()).toEqual([]);
+          expect(r.sync.behind()).toBe(false);
+          settle(r, mode);
+          expect(r.sent).toEqual([]);
+        },
+      );
 });
 
 describe('a receive or a hydrate made by a subscriber: the real opSync', () => {
@@ -1924,17 +1946,21 @@ describe('a document that is not a plain signal, or that is set again from insid
     const base = signal<{ readonly doc: Doc }>({ doc: EMPTY() });
     const broken = signal(false);
     let after: After | null = null;
+    let takesNoMore = false;
+    let takesNone = false;
     const document = derived(base, {
       from: (b) => {
         if (broken()) throw new Error('the document cannot be read');
         return b.doc;
       },
       onChange: (next) => {
+        if (takesNone) return;
         const how = after;
         after = null;
         if (how === 'before') throw new Error('the set raised');
         base.set({ doc: how === 'copy' ? { ...next } : next });
         if (how === 'unreadable') broken.set(true);
+        takesNone = takesNoMore;
         if (how) throw new Error('the set raised');
       },
     });
@@ -1942,6 +1968,14 @@ describe('a document that is not a plain signal, or that is set again from insid
       document,
       raiseOnce: (how: After): void => {
         after = how;
+      },
+      /** The set that raises is the last one it takes, until `takesAgain`. */
+      raiseLast: (how: After): void => {
+        after = how;
+        takesNoMore = true;
+      },
+      takesAgain: (): void => {
+        takesNoMore = takesNone = false;
       },
       mend: (): void => broken.set(false),
     };
@@ -1991,9 +2025,12 @@ describe('a document that is not a plain signal, or that is set again from insid
             none.registers(),
             none.sync.appliedFrontier(),
           ]);
-          if (how === 'unreadable') return;
-          expect(run.source().n).toBe(how === 'before' ? 0 : 5);
+          // what it showed goes back as the call ends, or once it can be read
+          expect(run.sync.settled()).toBe(how !== 'unreadable');
+          if (how !== 'unreadable') expect(run.source().n).toBe(0);
           run.sync.flush();
+          expect(run.source().n).toBe(0);
+          expect(run.sync.settled()).toBe(true);
           expect(run.writes()).toEqual([['m', 1]]);
           bring(outer, run);
           bring(outer, whole);
@@ -2001,12 +2038,45 @@ describe('a document that is not a plain signal, or that is set again from insid
         },
       );
 
+    scenario(
+      `when the set of a computed document raises in a ${outer}, the document then shows a new object and takes no set, that is shown and not sent, and once it takes one the next call sets it right`,
+      BOTH,
+      (mode) => {
+        const doc = computedDocument();
+        const r = replica(mode, { document: () => doc.document });
+        r.write({ m: 1 });
+        r.sync.flush();
+        doc.raiseLast('copy');
+        expect(attempt(() => bring(outer, r))).toBe('the set raised');
+        r.sync.flush();
+        expect(r.source().n).toBe(5);
+        expect(r.sync.settled()).toBe(false);
+        expect(r.sync.watermark()).toEqual({ me: 1 });
+        let ran = false;
+        for (const call of [
+          () => r.sync.override(() => (ran = true)),
+          () => r.sync.emitOps([{ kind: 'set', path: ['k'], next: 3 }]),
+        ])
+          expect(attempt(call)).toContain('could not take back');
+        expect(ran).toBe(false);
+        expect(r.writes()).toEqual([['m', 1]]);
+        doc.takesAgain();
+        r.sync.flush();
+        expect(r.source()).toMatchObject({ n: 0, m: 1 });
+        expect(r.sync.settled()).toBe(true);
+        bring(outer, r);
+        r.sync.flush();
+        expect(r.source()).toMatchObject({ n: 5, m: 1 });
+        expect(r.writes()).toEqual([['m', 1]]);
+      },
+    );
+
     for (const [place, by] of [
       ['equal', "the document's comparator"],
       ['document-watcher', 'a watcher of the document'],
     ] as const)
       scenario(
-        `when ${by} sets the document again in a ${outer} and raises, ${noun(outer)} has not happened, that write is not sent, and a second delivery is held`,
+        `when ${by} sets the document again in a ${outer} and raises, ${noun(outer)} has not happened, that write goes back as the call ends and is not sent, and a second delivery is held`,
         BOTH,
         (mode) => {
           const r = replica(mode);
@@ -2018,7 +2088,8 @@ describe('a document that is not a plain signal, or that is set again from insid
             throw new Error('raised inside');
           });
           expect(attempt(() => bring(outer, r))).toBe('raised inside');
-          expect(untracked(r.source)).toBe(other);
+          expect(untracked(r.source)).toEqual({ ...EMPTY(), m: 1 });
+          expect(r.sync.settled()).toBe(true);
           expect(r.sync.watermark()).toEqual({ me: 1 });
           expect(r.live('n')).toEqual([]);
           r.sync.flush();

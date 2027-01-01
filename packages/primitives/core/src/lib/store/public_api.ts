@@ -1,6 +1,7 @@
 export * from './fork-store';
 export { isStore, isStoreReservedKey, STORE_RESERVED_KEYS } from './internals';
 export { isLeaf } from './leaf';
+export { isSettled } from './is-settled';
 export {
   applyOps,
   diffOps,

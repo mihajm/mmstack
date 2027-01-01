@@ -720,7 +720,7 @@ describe('fork commit reconcile: every emit mode, a commit that partly wins and 
 });
 
 describe('fork commit reconcile: a deferred notification', () => {
-  it('a commit made while a drain is owed is reconciled on return; its authored envelope goes out later', () => {
+  it('a commit made while a drain is owed is reconciled on return, and both envelopes are told by then, in order', () => {
     const x = room(2);
     const [a, b] = x.reps;
     const fk = syncedFork(a.sync as OpSync, a.s);
@@ -729,8 +729,9 @@ describe('fork commit reconcile: a deferred notification', () => {
     expect(x.next(0, 1)).toBe(true);
     const sent = a.out.length;
     fk.store.set({ ...fk.store(), w: 3 });
-    fk.commit();
     expect(a.out.length).toBe(sent);
+    fk.commit();
+    expect(a.out.length).toBe(sent + 2);
     expect(a.s().w).toBe(9);
     expect(a.s()).toEqual(materialized(a));
     a.sync.flush();

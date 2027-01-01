@@ -8,6 +8,7 @@ import {
   untracked,
   type WritableSignal,
 } from '@angular/core';
+import { getSignalEquality } from '../get-signal-equality';
 import {
   forkStore,
   merge3,
@@ -33,6 +34,7 @@ import {
   type OpLogDriver,
   type StoreOp,
 } from './op-log';
+import { declareSync } from './is-settled';
 import { isOpaque } from './opaque';
 import { isRecord, structEq } from './predicates';
 import type { WritableSignalStore } from './types';
@@ -1149,8 +1151,8 @@ function createReversibleApply(
   };
   // per-path floor of this replica's own emitted epochs: monotone, survives reset() so a
   // rehydrated replica can never re-emit below an epoch it already exposed
-  const floors = new Map<string, number>();
-  const floorPaths = new Map<string, readonly Key[]>();
+  let floors = new Map<string, number>();
+  let floorPaths = new Map<string, readonly Key[]>();
   const raiseFloor = (path: readonly Key[], epoch: number): void => {
     if (holder || epoch <= 0) return;
     const key = keyOf(path);
@@ -1733,8 +1735,14 @@ function createReversibleApply(
       for (const f of entries) raiseFloor(f.path, f.epoch);
     },
     clearFloors: () => {
-      floors.clear();
-      floorPaths.clear();
+      if (changes) {
+        const before = { floors, floorPaths };
+        changes.push(() => {
+          ({ floors, floorPaths } = before);
+        });
+      }
+      floors = new Map();
+      floorPaths = new Map();
     },
     settle: (settled, paths) => {
       const collect = (key: string, reg: PathReg): void => {
@@ -1910,8 +1918,11 @@ export type OpSyncOptions = {
    * replica (`watermark()`, `behind()`, `liveAt()`). A call from it that writes (`receive`,
    * `hydrate`, `emitOps`, `override`, `commitScope`, `restore`, `seed`, `settle`, `adopt`,
    * `destroy`) or `snapshot()` throws, and a `flush()` from it does nothing. When it throws, the
-   * `receive` or `hydrate` under way has not happened. It should not write the document either:
-   * see {@link OpSync.receive}.
+   * `receive` or `hydrate` under way has not happened, an own write being taken up stays pending
+   * and is tried again by the next `flush()`, and an `emitOps` or a `seed` has not happened; a
+   * `restore` it stops ends the replica. A write that an `override` or a `commitScope` ends with is
+   * taken back instead: see {@link OpSync.override}. It should not write the document either: see
+   * {@link OpSync.receive}.
    */
   readonly folds?: readonly FoldPolicyEntry[];
   /** The clock that stamps own writes and observes incoming stamps. Called for an answer only (see `folds`). */
@@ -1925,7 +1936,10 @@ export type OpSyncOptions = {
   readonly emit?: DiffOpsOptions;
   /** A version gap from a known origin (missed envelopes) — the resync hook. */
   readonly onGap?: (origin: string, expected: number, got: number) => void;
-  /** A received envelope rejected as malformed by {@link validateEnvelope}, with the reason. */
+  /**
+   * A received envelope rejected as malformed by {@link validateEnvelope}, or one of another
+   * protocol that `restore` dropped, with the reason. The replica may be called from it.
+   */
   readonly onReject?: (env: OpEnvelope, reason: string) => void;
   /**
    * The emission floor at a path, for a writer that keeps its floors itself (in a journal).
@@ -1934,8 +1948,9 @@ export type OpSyncOptions = {
    * for a bump. Given, the instance keeps no floors of its own: {@link OpSync.floors} is empty, and
    * `restore` ignores its floors argument. It must return a finite number that is not negative,
    * the epochs an envelope may carry, and must not throw: any other value throws a `TypeError`
-   * from the write, and a write whose stamping throws is not sent. The store keeps showing that
-   * write's value, and no peer ever receives it.
+   * from the call that takes the write up. That write stays in the store, pending: the next
+   * `flush()` stamps it again, and until that works every call that takes it up first throws too.
+   * Only a write that an `override` or a `commitScope` ends with is taken back instead.
    */
   readonly emissionFloor?: (path: readonly Key[]) => number;
 };
@@ -1989,10 +2004,14 @@ export type OpSync<T = unknown> = {
    * was deferred); it is never part of the envelope.
    *
    * Envelopes are told oldest first, each to every subscriber before the next. Nobody is told
-   * while a `receive` or a `hydrate` is under way: an own write they took up is told when the call
-   * ends, or on the next tick without a driver. A subscriber may call the replica back, `receive`
-   * and `hydrate` included. When a subscriber throws, the subscribers after it do not hear that
-   * envelope, the caller hears the error, and the envelopes behind it are told later.
+   * while a `receive`, a `hydrate`, an `emitOps` or a `seed` is under way: an own write they took
+   * up is told when the call ends, or on the next tick without a driver. Inside an `override` or a
+   * `commitScope` a call that tells also tells what subscribers wrote meanwhile, and what they
+   * write there goes out as plain writes, without the bump or the frontier. A subscriber may call
+   * the replica back, `receive` and `hydrate` included, but not `restore` while such a scope is open. When a subscriber throws, the others still
+   * hear that envelope, the call that began telling it throws the first such error, and the
+   * envelopes behind it are told by a later call. After a call that threw because a write could not
+   * be taken up, nobody is told by that call.
    */
   subscribe(cb: (env: OpEnvelope, ctx?: EmitContext) => void): () => void;
   /**
@@ -2003,7 +2022,9 @@ export type OpSync<T = unknown> = {
    * as if the envelope had not arrived: registers, document and `watermark()` are unchanged, so
    * delivering it again takes it. One exception: when the document already holds the new value as
    * a watcher or the comparator throws, the envelope is held and the error still reaches the
-   * caller. The clock is not put back.
+   * caller. When the document cannot be read right after it was set, the envelope was not taken. The
+   * document may then need a later call to show what it did before: see {@link OpSync.settled}.
+   * The clock is not put back.
    *
    * A local write that is pending when the call starts is stamped first, so it never cites what
    * the envelope brings. Code that keeps writing the document as those writes are stamped ends the
@@ -2012,20 +2033,43 @@ export type OpSync<T = unknown> = {
    * A fold, a merge function or a getter that writes the document while the envelope is being
    * taken ends the call with an error (`code that is only asked wrote the document`): the envelope
    * has not happened, and that write goes out as a write of its own. Code that writes on every
-   * call keeps its envelope out for good.
+   * call keeps its envelope out for good. Inside an `override` or a `commitScope` that write is put
+   * back instead, also one made by the clock or a watcher: see {@link OpSync.override}.
    */
   receive(env: OpEnvelope): void;
   /**
    * Synchronously emit any pending local delta now: tells what waited, takes the pending write
-   * up, and tells it. Does nothing when called by code the replica calls for an answer.
+   * up, and tells it. Does nothing when called by code the replica calls for an answer. Inside an
+   * `override` or a `commitScope` it takes the pending write up as a write of that scope first.
    */
   flush(): void;
   /**
    * `true` while a local write has not been told to every subscriber yet: the source holds a write
    * the engine has not taken up, or an envelope waits to be told (it reads `true` to a subscriber
-   * that is being told of it). `flush()` settles both. Not kept after `destroy()`.
+   * that is being told of it). `flush()` settles both. What a call that raised left shown is no such
+   * write, and is not sent: {@link OpSync.settled} tells of it. It reads `false` once the replica
+   * has ended, by `destroy()` or by a `restore` that failed.
    */
   readonly behind: Signal<boolean>;
+  /**
+   * `false` while a call that raised has not taken back all it wrote, or while it is not known what
+   * the document shows, as it could not be read since. Nothing of that is sent. Every call first
+   * tries again to set the document right, and a peer's writes are taken meanwhile. While that does
+   * not work, `override`, `commitScope` and `emitOps` throw before they write. A checkpoint leaves
+   * out what is still to be taken back; a `seed()` takes the document as it stands. A write of a
+   * subscriber that waited as a scope stopped is none of it: the next `flush()` sends it, also while
+   * `behind` is `false`.
+   *
+   * It speaks of this replica. Another one on the same document cannot tell what is left shown from
+   * a write of the app, and sends it.
+   *
+   * What the app writes while the document cannot be read may be taken back with the rest, unsent,
+   * and so may what a subscriber wrote in a scope that stopped while nothing could be read. An app
+   * that must not lose an edit keeps it until this is `true`: call `flush()`, then read this, then
+   * write. It reads `true` once the replica has ended. Where only the store is at hand,
+   * {@link isSettled} reads it from there.
+   */
+  readonly settled: Signal<boolean>;
   /**
    * Emit raw ops as ONE envelope, stamped like any local write: cites and epochs from the current
    * registers (`bump`: as an authority override), expansion clears included. For re-writing a
@@ -2040,6 +2084,13 @@ export type OpSync<T = unknown> = {
    * a value no register knows (an unseeded base) stays. The {@link EmitContext} root is the raw
    * result, the ops applied to the store as it was. The batch must be well-formed (see
    * {@link validateOps}): an ill-formed one throws and changes nothing.
+   *
+   * Pending local writes are taken up first, each as a write of its own; when one cannot be, the
+   * call throws and emits nothing. Subscribers hear those writes and this one after the call has
+   * done its work, or on the next tick when, without a driver, older writes wait for it. It also
+   * throws, and this write is not taken, when its version, or with `bump` the epoch it would take,
+   * is not a safe integer, when the document's `equal` calls a changed value equal to the one shown,
+   * and while {@link OpSync.settled} stays `false`.
    */
   emitOps(ops: readonly StoreOp[], opt?: { readonly bump?: boolean }): void;
   /**
@@ -2047,8 +2098,34 @@ export type OpSync<T = unknown> = {
    * epoch `max(observed at that path) + 1`, and a bumped subtree replace bumps every path it
    * clears, so concurrent edits under it lose the fold instead of surviving. Scoped and
    * synchronous: writes before/after emit normally. WHO may bump is admission policy at the
-   * transport/relay, not merge semantics; the register accepts any well-formed epoch. When `fn`
-   * throws, the writes it made are still emitted with the bump, and the error propagates.
+   * transport/relay, not merge semantics; the register accepts any well-formed epoch.
+   *
+   * What was written before is taken up and told first; when that throws, `fn` does not run. The
+   * writes `fn` made last are taken up as it returns and told after. When `fn` throws, they are
+   * still taken up with the bump and the error propagates; they are told by the next run of the
+   * driver or the next `flush()`.
+   *
+   * A call that raises takes back what it wrote. So when the last writes of `fn` cannot be taken up
+   * (the clock throws, or the version or an epoch they would take is not a safe integer), the
+   * document shows what it showed before them, and the call throws.
+   *
+   * Inside `fn`, subscribers are told by each call that tells, and what they write goes out without
+   * the bump. When such a write cannot be taken up, or code that is only asked writes the document
+   * while a write of `fn` is taken up, the scope stops: every later call in `fn` that writes
+   * throws, what `fn` writes after that is taken back, and `override` throws the error that stopped
+   * it, whatever `fn` does. The write of the subscriber is kept, and goes out without the bump. Code
+   * that is only asked may never write the document in here: its write is put back, and the call it
+   * ran in throws. One failed read of the document does not stop the scope by itself.
+   *
+   * What cannot be taken back at once stays shown: the document's `equal` calls the two values
+   * equal, code that is only asked writes it again, or the document cannot be read. It is not sent,
+   * and every later call tries again. Until that works {@link OpSync.settled} is `false`, and
+   * `override`, `commitScope` and `emitOps` throw before they write. A scope around this one, and
+   * one that was telling the subscriber that opened it, stops as well.
+   *
+   * An array that goes out whole takes along what it still shows: with `emit.arrays: 'unit'` that is
+   * every write of it, with `'index'` one that changes its length. Where arrays go out by index, an
+   * item past the end that peers have is not shown by them.
    */
   override(fn: () => void): void;
   /**
@@ -2066,8 +2143,9 @@ export type OpSync<T = unknown> = {
    * flushes (`flush()`, `captureFrontier()` or an `emitOps` inside `fn` reconcile mid-scope).
    * Several emissions inside one scope are ordered among themselves, a later one observes what the
    * earlier ones wrote; the scope as a whole stays concurrent with what its frontier does not cover.
-   * When `fn` throws, the writes it made are still emitted against the frontier, and the error
-   * propagates.
+   * It opens, stops and ends as {@link OpSync.override} does: when `fn` throws, the writes it made
+   * are still emitted against the frontier, later, and the error propagates; when it raises over
+   * writes that cannot be taken up, it takes them back, at once or by a later call.
    */
   commitScope(frontier: DotFrontier, fn: () => void): void;
   /**
@@ -2089,18 +2167,21 @@ export type OpSync<T = unknown> = {
    * The full checkpoint (root + register state + watermark), for answering a peer's hello. It
    * leaves out this replica's emission floors (see {@link OpSyncCheckpoint}). Pending local
    * writes are flushed first; a write a subscriber makes while that flush tells it is not in the
-   * checkpoint and stays pending. Throws when called by code the replica calls for an answer.
+   * checkpoint and stays pending, except inside an `override` or a `commitScope`, where it is taken
+   * up too. Throws when called by code the replica calls for an answer.
    */
   snapshot(): OpSyncCheckpoint<T>;
   /**
    * Start a new lineage from the CURRENT root: the fresh-room seed of the relay contract. Pending
-   * local writes are flushed first (they emit as ordinary writes); then every register and the
+   * local writes are taken up first (they emit as ordinary writes); then every register and the
    * recent own envelopes `hydrate` would replay are dropped, and so are this replica's own emission
    * floors. It then emits ONE envelope marked `seed: true`: a single root `set` of the store as it
    * stands, citing nothing, with no clears, at epoch 0 even inside {@link override} or a
    * {@link commitScope}, under the next version and stamp. The seed is registered as a local write,
    * so the next write cites it. The ingest sequence keeps counting, so a frontier captured before
-   * the seed observes none of what follows it.
+   * the seed observes none of what follows it. When it throws before the seed is registered (a
+   * pending write cannot be taken up, the clock or a fold throws, no version is left), nothing was
+   * dropped and no seed is sent. Subscribers hear all of it after the call has done its work.
    */
   seed(): void;
   /**
@@ -2110,7 +2191,8 @@ export type OpSync<T = unknown> = {
    * are never silently lost; the next emitted version continues past the folded watermark and
    * past every re-applied envelope's version. Pass `pending` (a durable outbox) to rebase from it
    * instead of the bounded in-memory recent ring, so an offline burst larger than that ring is not
-   * dropped from the rebase. The clock observes every loaded stamp, the re-applied envelopes
+   * dropped from the rebase. One of another protocol makes the call throw with nothing taken, unless
+   * the checkpoint covers it. The clock observes every loaded stamp, the re-applied envelopes
    * included, so the next local write is stamped after all of them.
    *
    * Like {@link OpSync.receive}, it happens wholly or not at all: when code the replica calls for
@@ -2120,21 +2202,33 @@ export type OpSync<T = unknown> = {
    */
   hydrate(state: OpSyncCheckpoint<T>, pending?: readonly OpEnvelope[]): void;
   /**
-   * Continue a writer on boot from what it persisted, WITHOUT minting new versions: each envelope
-   * of its unacknowledged tail is registered as a local write and the store shows what the
-   * registers then hold (echo-free, as a receiver of the envelope would show it). Nothing is handed
-   * to subscribers: the caller already holds the tail it persisted and resends it VERBATIM itself.
+   * Continue a writer on boot from what it persisted, WITHOUT minting new versions: each envelope of
+   * its unacknowledged tail is registered as a local write and the store shows what the registers
+   * then hold (echo-free, as a receiver of the envelope would show it). Nothing is handed to
+   * subscribers: the caller already holds the tail it persisted and resends it VERBATIM itself.
    * Envelopes are accepted regardless of origin; their versions track per recorded origin, and each
    * one is kept for a later `hydrate` to replay. An envelope of another protocol is dropped and
-   * reported to `onReject`. `highWater` is the emit high-water (>= every `env.version`, including
-   * any acked then dropped from the tail): of the tail's origin when envelopes are kept, of this
-   * instance's own origin when none is given or none is kept, so the next write is minted above
-   * it either way. `floors`
-   * are raised as persisted (ignored when the instance was given an `emissionFloor`). `clock` is
-   * the persisted clock high-water: the clock observes it and every restored stamp, so the next
-   * write is stamped after all of them. Call once, first, on a FRESH instance, before any
-   * `receive`/`hydrate`: a restored envelope keeps the cites it was written with, so against
-   * registers that have moved on the fold decides what shows, and it may show nothing.
+   * reported to `onReject` as the last thing the call does, once the tail is in: a call that throws
+   * before that reports nothing. The reports end at the first hook that throws, which the call
+   * throws, and when the replica has ended; so one that did not come says nothing about whether the
+   * tail is in. The replica keeps the `path` arrays of the ops it is handed: do not change them
+   * afterwards. `highWater` is the emit high-water (>= every `env.version`,
+   * including any acked then dropped from the tail): of the tail's origin when envelopes are kept,
+   * of this instance's own origin when none is given or none is kept, so the next write is minted
+   * above it either way. `floors` are raised as persisted (ignored when the instance was given an
+   * `emissionFloor`). `clock` is the persisted clock high-water: the clock observes it and every
+   * restored stamp, so the next write is stamped after all of them. Call once, first, on a FRESH
+   * instance, before any `receive`/`hydrate`: a restored envelope keeps the cites it was written
+   * with, so against registers that have moved on the fold decides what shows, and it may show
+   * nothing.
+   *
+   * The tail is taken as one step. A local write that is pending stays on top and goes out later,
+   * above the tail. When the tail cannot be read (a getter on it throws) or the step fails (the
+   * clock, a fold or the document's `equal` throws, or the document does not take the values),
+   * nothing of the tail was taken and the replica ends, as by `destroy()`: what waits to be told is
+   * told, and the call throws. A tail whose versions leave no safe integer for one more write is
+   * refused: the call throws, nothing of it was taken, and the replica lives. So is a call made
+   * while an `override` or a `commitScope` is open, also by a subscriber that is told in it.
    */
   restore(
     envs: readonly OpEnvelope[],
@@ -2172,6 +2266,12 @@ export type OpSync<T = unknown> = {
   }[];
   /** The stamp of the last envelope this replica minted, for persisting the clock high-water. */
   lastStamp(): Hlc | undefined;
+  /**
+   * Ends the replica and tells every envelope that waits, then throws the first error of a
+   * subscriber in that telling. A local write that is pending is not taken up. Afterwards the reads
+   * still answer, `override` and `commitScope` run their function and nothing else, and every other
+   * call does nothing.
+   */
   destroy(): void;
 };
 
@@ -2206,7 +2306,166 @@ function generateOrigin(): string {
   return Date.now().toString(36) + Math.random().toString(36).substring(2);
 }
 
+/**
+ * A handed envelope with its head as plain values, each read once: a getter may raise, call the
+ * replica or answer something else the next time. The ops stay the caller's, so a value in them
+ * keeps its identity. Total, as {@link validateEnvelope} is, which judges what comes out: a value it
+ * refuses is handed on as it is, or as another one it refuses.
+ */
+const headOf = (
+  env: OpEnvelope,
+  proto: OpEnvelope['proto'],
+  origin: string,
+): OpEnvelope => {
+  const { instance, writer, version, hlc, policyVersion, ops, seed } = env;
+  // not in the type, and judged with the rest
+  const { schemaVersion } = env as { readonly schemaVersion?: unknown };
+  return {
+    proto,
+    instance,
+    origin,
+    writer,
+    version,
+    // a plain copy of a callable stamp would pass
+    hlc:
+      typeof hlc === 'object' && hlc !== null
+        ? { p: hlc.p, l: hlc.l }
+        : (null as unknown as Hlc),
+    policyVersion,
+    ops,
+    ...(seed === undefined ? {} : { seed }),
+    ...(schemaVersion === undefined ? {} : { schemaVersion }),
+  };
+};
+
 type Raised = { readonly error: unknown };
+
+const raiseOf = (run: () => void): Raised | undefined => {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    return { error };
+  }
+};
+
+/** What an own write is stamped under: a bump, and the frontier a commit was made against. */
+type Conditions = {
+  readonly bump: boolean;
+  readonly frontier?: DotFrontier;
+  /** The ingest seq as a commit began: own writes registered after it are observed by it. */
+  readonly since?: { readonly origin: string; readonly seq: number };
+};
+const PLAIN: Conditions = { bump: false };
+
+/** Whether `value` answers by a getter where it is not the very object `known` holds there. */
+const hasAccessor = (value: unknown, known: unknown): boolean => {
+  if (Object.is(value, known)) return false;
+  if (!isRecord(value) && !isPlainArray(value)) return false;
+  return Object.keys(value).some((key) => {
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (d?.get) return true;
+    const there =
+      known && typeof known === 'object'
+        ? Object.getOwnPropertyDescriptor(known, key)?.value
+        : undefined;
+    return hasAccessor(d?.value, there);
+  });
+};
+
+const NOWHERE: unique symbol = Symbol('nowhere');
+
+/** The baseline over which only what differs from every one of `bases` is a change of `shown`. */
+const surest = (
+  bases: readonly unknown[],
+  shown: unknown,
+  index: boolean,
+): unknown => {
+  if (bases.some((b) => b !== NOWHERE && structEq(b, shown))) return shown;
+  if (isRecord(shown) && bases.some(isRecord)) {
+    const out: Record<string, unknown> = {};
+    const keys = new Set(
+      [shown, ...bases.filter(isRecord)].flatMap((r) => Object.keys(r)),
+    );
+    for (const key of keys) {
+      const at = bases.map((b) =>
+        isRecord(b) && Object.hasOwn(b, key) ? b[key] : NOWHERE,
+      );
+      if (!Object.hasOwn(shown, key)) {
+        if (!at.includes(NOWHERE)) out[key] = at[0];
+        continue;
+      }
+      const base = surest(at, shown[key], index);
+      if (base !== NOWHERE) out[key] = base;
+    }
+    return out;
+  }
+  if (index && isPlainArray(shown)) {
+    const alike = bases.filter(
+      (b) => isPlainArray(b) && b.length === shown.length,
+    ) as unknown[][];
+    if (alike.length)
+      return shown.map((v, i) =>
+        surest(
+          alike.map((b) => b[i]),
+          v,
+          index,
+        ),
+      );
+  }
+  return bases[0];
+};
+
+/** Whether a place where `now` should show `root` still shows what it `was` before the set. */
+const keepsLeft = (root: unknown, now: unknown, was: unknown): boolean => {
+  if (Object.is(now, root)) return false;
+  if (structEq(now, was)) return !structEq(now, root);
+  const isBoth = (is: (value: unknown) => boolean): boolean =>
+    is(now) && is(was);
+  if (!isBoth(isRecord) && !isBoth(isPlainArray)) return false;
+  const at = (from: unknown, key: string): unknown =>
+    (isRecord(from) || isPlainArray(from)) && Object.hasOwn(from, key)
+      ? (from as Record<string, unknown>)[key]
+      : NOWHERE;
+  const all = isRecord(root) ? [root, now, was] : [now, was];
+  return [...new Set(all.flatMap((o) => Object.keys(o as object)))].some(
+    (key) => keepsLeft(at(root, key), at(now, key), at(was, key)),
+  );
+};
+
+/** A document, and the baseline it goes with. */
+type Shown<T> = { readonly root: T; readonly base: T };
+
+/** What is left shown once a set back did not hold: the baseline has it, the registers do not. */
+type Left<T> = {
+  /** The document with every write taken up, and without what is left. */
+  readonly settled: T;
+  /** Only while it could not be read since: what it may show. */
+  readonly either?: readonly Shown<T>[];
+  /** It was not read before the set back either, so it may show what no read has seen. */
+  readonly isBlind?: boolean;
+  /** What waited as a scope stopped, `root` over `base`: an own write, taken up before any other. */
+  readonly waits?: Shown<T>;
+  /** What the document showed after a try that a tick made: the next tick may be of its making. */
+  readonly afterTick?: T;
+};
+
+/** An `override` or a `commitScope` whose body runs, and what stopped it, if anything did. */
+type Scope<T> = {
+  stop?: Stop<T>;
+  /** What the document showed before asked code raised, while no read has worked since. */
+  doubt?: T;
+  /** The set back it ended with did not hold: it left something shown. */
+  leftShown?: true;
+};
+type Stop<T> = {
+  /** The document as the scope stopped. */
+  readonly at: Shown<T>;
+  /** Thrown by every call the stopped scope refuses. */
+  readonly error: unknown;
+  /** What the call that stopped it raised first: thrown by the scope. */
+  readonly first: unknown;
+};
 
 /** Runs every one, also after a raise. The first raise, `raised` before any, is thrown at the end. */
 const runEach = (
@@ -2231,6 +2490,8 @@ const runEach = (
  */
 const RECENT_LOCAL_CAP = 64;
 const TAKE_UP_LIMIT = 100;
+/** How often the baseline follows a document that is written as it moves. */
+const SET_BACK_LIMIT = 5;
 
 export function opSync<T extends object>(
   source: WritableSignal<T>,
@@ -2276,29 +2537,60 @@ export function opSync<T extends object>(
     /** The subscribers as its telling began, and how many of them were called. */
     to?: readonly ((env: OpEnvelope, ctx?: EmitContext) => void)[];
     called: number;
+    /** The first raise of a subscriber told of it, whichever call told that subscriber. */
+    raised?: Raised;
   };
+  const isUntold = (q: Queued): boolean => !q.to || q.called < q.to.length;
   // own envelopes whose telling has not ended, oldest first
   const queue = signal<readonly Queued[]>([]);
   const wakes = signal(0);
-  // receives and hydrates in progress: nobody is told of an own write meanwhile
+  // calls in progress that tell last: nobody is told of an own write meanwhile
   let taking = 0;
-  let bumping = false;
-  // set while a synced fork's commit is emitting: freezes emission cites to what the fork observed
-  let scopeFrontier: DotFrontier | undefined;
-  // the ingest seq at scope entry: own writes registered after it are observed by later emissions
-  let scopeEntry: number | undefined;
+  // set by `destroy`, and by a `restore` that took nothing: every later call does nothing
+  let hasEnded = false;
+  // the same for `behind`: a signal may not be read by a watcher that is being notified
+  const ended = signal(false);
+  let takeOff = (): void => undefined;
+  let conditions = PLAIN;
+  // the scopes whose conditions are in force, outermost first: none while subscribers are told
+  let scopes: readonly Scope<T>[] = [];
+  // every scope with an open body, also while its conditions are set aside
+  let openScopes = 0;
+  // goes up as the registers take a change: what raised after that stands
+  let changesHeld = 0;
+  let left: Left<T> | undefined;
+  // whether there is one, for the app: set only as that changes
+  const hasLeft = signal(false);
+  const setLeft = (next: Left<T> | undefined): void => {
+    left = next;
+    if (untracked(hasLeft) !== !!next)
+      raiseOf(() => ask(() => hasLeft.set(!!next)));
+  };
+  /** The same with what waits kept. Nothing is left when the document shows `base` and nothing waits. */
+  const leave = (next: Left<T>, base?: T): void => {
+    const waits = 'waits' in next ? next.waits : left?.waits;
+    setLeft(
+      Object.is(next.settled, base) && !waits ? undefined : { ...next, waits },
+    );
+  };
+  // where the last scope that stopped went back to, and `changesHeld` then: only within one call
+  let stopped: { readonly at: Shown<T>; readonly held: number } | undefined;
+  // whether a call left it and has not ended yet, which is when it is tried again
+  let isFresh = false;
+  // the calls under way, a call of a subscriber inside another one included
+  let depth = 0;
+  // the innermost telling with the conditions set aside, and the raise of a call made meanwhile
+  // that left something shown
+  type Telling = { leftShown?: Raised };
+  let telling: Telling | undefined;
 
   let ready = false;
   const onRun = (): void => {
     if (canDefer) wakes();
-    let raised: Raised | undefined;
-    try {
-      ask(source); // track every commit
-    } catch (error) {
-      raised = { error }; // what waits is told all the same
-    }
+    // track every commit; what waits is told also when that raises
+    const raised = raiseOf(() => ask(source));
     runEach(raised, () => {
-      if (ready) untracked(flush);
+      if (ready) untracked(() => during(flushAll, true));
     });
   };
   const log = createReplicaLog(
@@ -2306,7 +2598,15 @@ export function opSync<T extends object>(
     opt.driver
       ? { origin, driver: opt.driver, emit }
       : { origin, injector: resolvedInjector as Injector, emit },
-    { calls, onRun },
+    {
+      calls,
+      onRun,
+      takeUp: (ops, root, from) => {
+        const own = overOwed(ops);
+        if (own.length) emitLocal(own, root, from);
+        else log.moveBaseline(root);
+      },
+    },
   );
   ready = true;
 
@@ -2316,9 +2616,11 @@ export function opSync<T extends object>(
    * in there would otherwise wake itself without end.
    */
   const wake = (): void => {
-    if (!canDefer || taking) return;
+    if (!canDefer || taking || hasEnded) return;
     try {
-      if (untracked(queue).some((q) => !q.to) || log.worthRetrying())
+      // what waits is taken up before what is pending: a tick would only raise again
+      const isWorth = !left?.waits && log.worthRetrying();
+      if (isWorth || untracked(queue).some((q) => !q.to))
         wakes.update((n) => n + 1);
     } catch {
       // a document that cannot be read is not woken for: every tick would raise again
@@ -2326,47 +2628,80 @@ export function opSync<T extends object>(
   };
 
   /**
-   * Tells every queued envelope, oldest first. A call made by a subscriber first finishes the
-   * envelope being told; an envelope leaves the queue when the call that began its telling ends.
+   * Tells every queued envelope, oldest first, each to every subscriber. A call made by a
+   * subscriber first finishes the envelope being told; an envelope leaves the queue when the call
+   * that began its telling ends, and that call throws the first raise about it. The envelopes
+   * behind one that met a raise wait for a call of their own, unless the replica has ended.
    */
   const tellQueued = (): void => {
     for (;;) {
-      const next = untracked(queue).find(
-        (q) => !q.to || q.called < q.to.length,
-      );
+      const queued = untracked(queue);
+      const next = queued.find(isUntold);
       if (!next) return;
       const began = !next.to;
+      if (began && !hasEnded && queued.some((q) => q.raised)) return;
       const to = (next.to ??= [...subscribers]);
-      let raised: Raised | undefined;
       while (next.called < to.length) {
         try {
           to[next.called++](next.env, next.ctx);
         } catch (error) {
-          raised = { error };
-          next.called = to.length; // the subscribers after it do not hear this one
+          next.raised ??= { error };
         }
       }
-      if (began)
-        runEach(raised, () =>
-          ask(() => queue.update((all) => all.filter((q) => q !== next))),
-        );
-      else if (raised) throw raised.error;
+      if (!began) continue;
+      const { raised } = next;
+      next.raised = undefined; // its telling is over: nothing waits behind it any more
+      runEach(raised, () =>
+        ask(() => queue.update((all) => all.filter((q) => q !== next))),
+      );
     }
   };
 
-  /** Tells what an own emission queued, unless older ones wait for the tick: then it waits too. */
-  const tellEmitted = (): void => {
-    if (taking) return;
-    const waiting = untracked(queue).filter((q) => !q.to);
-    if (canDefer && waiting.length > 1) return;
-    tellQueued();
+  /** Tells all that is queued, also after a raise, and throws the first one at the end. */
+  const tellAll = (): void => {
+    let raised: Raised | undefined;
+    while (untracked(queue).some(isUntold)) {
+      try {
+        tellQueued();
+      } catch (error) {
+        raised ??= { error };
+      }
+    }
+    if (raised) throw raised.error;
   };
 
-  const flush = (): void => {
-    if (calls.running) return;
+  /** Ends the replica for every call but this telling, then throws the first raise, if any. */
+  const end = (raised?: Raised): void => {
+    hasEnded = true;
+    runEach(
+      raised,
+      () => ask(() => ended.set(true)),
+      () => ask(takeOff),
+      () => log.destroy(),
+      tellAll,
+      () => subscribers.clear(),
+    );
+  };
+
+  /** Without a driver, whether own writes queued earlier wait for the tick. */
+  const waitsForTick = (): boolean =>
+    canDefer && untracked(queue).some((q) => !q.to);
+
+  const refuseIfStopped = (): void => {
+    const stop = scopes.at(-1)?.stop;
+    if (stop) throw stop.error;
+  };
+
+  const flushAll = (): void => {
+    if (calls.running || hasEnded) return;
+    refuseIfStopped();
     try {
+      if (scopes.length) {
+        takeUpAndTell();
+        return;
+      }
       if (!taking) tellQueued();
-      log.flush();
+      flushLog();
       if (!taking) tellQueued();
     } finally {
       wake();
@@ -2381,6 +2716,496 @@ export function opSync<T extends object>(
     ask(() => queue.update((all) => [...all, { env, ctx, called: 0 }]));
 
   const readDocument = (): T => ask(() => untracked(source));
+
+  /** What leads from one document to another, as the replica diffs its own writes. */
+  const changesBetween = (from: T, to: T): StoreOp[] =>
+    diffOps(from, to, { arrays: emit.arrays });
+
+  /** `base`, with what was written from `read` to `now` kept on top. */
+  const withWritesSince = (base: T, read: T, now: T): T =>
+    Object.is(read, now) ? base : applyOps(base, changesBetween(read, now));
+
+  /** The number of the next own write. Raises, with nothing written, when none is left. */
+  const nextVersion = (): number => {
+    const last = versions.get(origin) ?? 0;
+    if (Number.isSafeInteger(last + 1)) return last + 1;
+    throw new Error(
+      `[@mmstack/primitives] this replica has no number left for its next write: no safe integer follows version ${last} of origin "${origin}". This write was not taken. Outside an \`override\` or a \`commitScope\` an edit of the document stays pending; one of those takes its own edits back. Go on with a new replica under a new origin.`,
+    );
+  };
+
+  /** A bump mints an epoch, which has to be a safe integer. A plain write goes out at any. */
+  const refuseSpentEpochs = (stamped: readonly SyncOp[]): void => {
+    for (const op of stamped) {
+      if (Number.isSafeInteger(op.epoch)) continue;
+      throw new Error(
+        `[@mmstack/primitives] a bump at ${JSON.stringify(op.path)} would take the epoch ${op.epoch}, which is not a safe integer, so this write was not taken. The path may be one that the write clears: a bump of anything above it can be refused for the same reason. A write without a bump still goes out there.`,
+      );
+    }
+  };
+
+  /** The envelope of an own write, under the next number and stamp. Nothing is written yet. */
+  const mint = (ops: readonly SyncOp[], seed = false): OpEnvelope => ({
+    proto: OP_PROTO_VERSION,
+    instance: instance ?? '',
+    origin,
+    writer: opt.writer,
+    version: nextVersion(),
+    hlc: ask(() => clock.next()),
+    policyVersion: opt.policyVersion ?? 0,
+    ops,
+    ...(seed ? { seed: true } : {}),
+  });
+
+  /** The registers hold the envelope: from here on the write is taken up. */
+  const takeNumber = (env: OpEnvelope): void => {
+    changesHeld++;
+    versions.set(origin, env.version);
+    lastStamp = env.hlc;
+    keepRecent(env);
+  };
+
+  const stillAt = (before: T): boolean => {
+    try {
+      return Object.is(readDocument(), before);
+    } catch {
+      return false; // what it shows is not known, and its set did not raise
+    }
+  };
+
+  /**
+   * Whether the document, which showed `before`, did not take `next`. When it shows a third value,
+   * asked code wrote: its `equal` tells a `next` that was never set from one that was written over.
+   * That function is read from Angular's internals, so only a plain `true` counts.
+   */
+  const isRefused = (before: T, shown: T, next: T): boolean => {
+    if (Object.is(shown, next)) return false;
+    if (Object.is(shown, before)) return true;
+    let answer: unknown;
+    raiseOf(() => {
+      answer = ask(
+        () =>
+          changesBetween(shown, next).length > 0 &&
+          getSignalEquality(source)(shown, next),
+      );
+    });
+    return answer === true;
+  };
+
+  /** Raises when `next`, which the document did not take, holds other values than `before`. */
+  const refuseUninstalled = (before: T, next: T): void => {
+    if (!ask(() => changesBetween(before, next)).length) return;
+    throw new Error(
+      '[@mmstack/primitives] the document did not take a value the replica set: its `equal` calls that value equal to the one it shows. The envelope, the restored tail, the emission or the commit that brought the value was not taken. The `equal` of a synced document must tell apart every two values the diff tells apart: leave it out, or make it compare more closely.',
+    );
+  };
+
+  const askedWrote = (): Error =>
+    new Error(
+      scopes.length
+        ? `[@mmstack/primitives] code that is only asked wrote the document in an \`override\` or a \`commitScope\`, while a write of its body, an envelope, a checkpoint, an emission or a seed was being taken. Nothing of it was taken. The replica tried to set the document back to what it showed before: write from a subscriber or from the app, never from a clock, a fold, an emission floor or a getter.`
+        : '[@mmstack/primitives] code that is only asked wrote the document while an envelope, a checkpoint, a restored tail or an emission was being taken. Nothing of it was taken, and that write goes out as a write of its own, unless a failed restore has ended the replica: write from a subscriber or from the app, never from a fold, a merge function or a getter.',
+    );
+  const mayHaveWritten = (): Error =>
+    new Error(
+      `[@mmstack/primitives] code that is only asked may have written the document in an \`override\` or a \`commitScope\`: a call raised, the document could not be read right after it, and now it shows something else. What the body wrote since the last take-up was not taken, and the replica tried to set the document back to before it. A body that catches such an error and goes on: call \`flush()\` before you write again.`,
+    );
+  const watcherWrote = (): Error =>
+    new Error(
+      `[@mmstack/primitives] code that is only asked wrote the document in an \`override\` or a \`commitScope\`, once a write of its body, an envelope, a checkpoint, an emission or a seed had been taken. What was taken stands, and the replica tried to set the document back to before what that code wrote: write from a subscriber or from the app, never from code that runs as the document or \`behind\` changes.`,
+    );
+
+  /** In a scope code that is only asked may not write the document, which showed `read`. */
+  const refuseWriteInScope = (read: T): void => {
+    if (scopes.length && !stillAt(read)) throw askedWrote();
+  };
+
+  /** The document, or `other` when it cannot be read: for reads that follow a raise. */
+  const shownOr = <O>(other: O): T | O => {
+    try {
+      return readDocument();
+    } catch {
+      return other;
+    }
+  };
+
+  /**
+   * Finds out what an unread document shows. Only what is in none of the documents it may show is a
+   * write that waits, and not even that when it may show what no read has seen. Until it can be
+   * read this raises, so a take-up, which asks first, sends nothing.
+   */
+  const settleLeft = (read: () => T = readDocument): void => {
+    if (!left?.either) return;
+    const { settled, either, isBlind } = left;
+    const shown = read();
+    const known = either.find(({ root }) => Object.is(root, shown));
+    let base =
+      known?.base ??
+      (ask(() =>
+        surest(
+          either.map((e) => e.base),
+          shown,
+          emit.arrays === 'index',
+        ),
+      ) as T);
+    if (isBlind && !known) {
+      if (isDevMode()) warnTakenBack(ask(() => changesBetween(base, shown)));
+      base = shown;
+    }
+    leave({ settled }, base);
+    raiseOf(() => log.moveBaseline(base));
+  };
+  const warnTakenBack = (ops: readonly StoreOp[]): void => {
+    if (!ops.length) return;
+    const places = ops.slice(0, 5).map(({ path }) => JSON.stringify(path));
+    if (ops.length > places.length)
+      places.push(`${ops.length - places.length} more`);
+    console.warn(
+      `[@mmstack/primitives] a call raised while the document could not be read. Now it can, and it shows changes nobody could see being made, at ${places.join(', ')}: by that call, or by the app since. They are not sent, and the document is set back. If the app made one of them, make it again. To lose none, keep an edit until \`settled\` is \`true\`: call \`flush()\`, then read it, then write.`,
+    );
+  };
+  const isPending = (): boolean => {
+    settleLeft();
+    return !!left?.waits || log.pending();
+  };
+  const flushLog = (): void => {
+    settleLeft();
+    takeWaiting();
+    log.flush();
+  };
+
+  /**
+   * Stamps what waited as a scope stopped, also while the document cannot be set right. It is older
+   * than all that waits and than all that comes in, so it goes first, and a raise ends the call.
+   */
+  const takeWaiting = (): void => {
+    if (!left?.waits) return;
+    const { settled, waits } = left;
+    const root = ask(() =>
+      applyOps(settled, changesBetween(waits.base, waits.root)),
+    );
+    const ops = ask(() => diffOps(settled, root, emit));
+    if (ops.length) emitLocal(ops, root, settled, 'waiting');
+    else leave({ ...left, waits: undefined });
+  };
+
+  /**
+   * The same changes over the document that is owed, as what is left shown was no value of a
+   * register. One that changes nothing there is none.
+   */
+  const overOwed = (ops: readonly StoreOp[]): readonly StoreOp[] => {
+    if (!left) return ops;
+    const { settled } = left;
+    return ask(() =>
+      ops.flatMap((op): StoreOp[] => {
+        if (op.kind === 'clear') return [op];
+        const { found, value: prev } = lookupAt(settled, op.path);
+        if (op.kind === 'delete') return found ? [{ ...op, prev }] : [];
+        const { kind, path, next } = op;
+        if (!found) return [{ kind, path, next }];
+        return diffOps({ at: prev }, { at: next }, emit).length
+          ? [{ ...op, prev }]
+          : [];
+      }),
+    );
+  };
+
+  /** A document that cannot be read counts as one that holds a write. */
+  const mayWait = (): boolean => {
+    try {
+      return isPending();
+    } catch {
+      return true;
+    }
+  };
+
+  /**
+   * Where a scope that stops now goes back to at its end. When the document cannot be read, that is
+   * where the last one that stopped went back to, unless a write was taken up since.
+   */
+  const stopsAt = (): Shown<T> => {
+    const shown = shownOr(undefined);
+    if (shown) raiseOf(() => settleLeft(() => shown));
+    if (shown && !left?.either) return { root: shown, base: log.baseline() };
+    if (stopped?.held === changesHeld) return stopped.at;
+    const root = left?.settled ?? log.baseline();
+    return { root, base: root };
+  };
+
+  /** From here on the scope whose body runs takes nothing up. */
+  const stopScope = (error: unknown): void => {
+    const scope = scopes.at(-1);
+    if (scope) scope.stop ??= { at: stopsAt(), error, first: error };
+  };
+
+  /**
+   * A set back left something shown: an array written again would carry it, under conditions it was
+   * not written under. So the scope stops, and so does each that is telling meanwhile.
+   */
+  const stopOverShown = (error: unknown): void => {
+    stopScope(error);
+    if (telling) telling.leftShown ??= { error };
+  };
+
+  const leaveUnread = (either: readonly Shown<T>[], isBlind = false): void => {
+    isFresh = true;
+    leave({
+      settled: left?.settled ?? log.baseline(),
+      either: either.filter(
+        (e, i) => either.findIndex((o) => Object.is(o.root, e.root)) === i,
+      ),
+      isBlind,
+    });
+  };
+  /** What is shown stays, and none of it is sent. */
+  const leaveShown = (shown: T): void => {
+    isFresh = true;
+    leave({ settled: left?.settled ?? log.baseline() });
+    raiseOf(() => log.moveBaseline(shown));
+  };
+
+  /**
+   * Whether the document shows `root`, or its values. Then the baseline is `base` again. With `was`,
+   * the document before the set, it is enough that nothing that was to go is still shown.
+   */
+  const holds = ({ root, base }: Shown<T>, was?: T): boolean => {
+    let shown: T | undefined;
+    let isWhole = true;
+    raiseOf(() => {
+      const now = readDocument();
+      ask(() => {
+        if (!Object.is(now, root)) {
+          if (hasAccessor(now, root)) return;
+          isWhole = !changesBetween(now, root).length;
+          if (!isWhole && (!was || keepsLeft(root, now, was))) return;
+        }
+        shown = now;
+      });
+    });
+    if (!shown || !stillAt(shown)) return false;
+    const next = isWhole && Object.is(root, base) ? shown : base;
+    if (left && was && Object.is(left.settled, base)) setLeft(undefined);
+    else if (left) leave({ settled: left.settled }, base);
+    if (Object.is(log.baseline(), next)) return true;
+    raiseOf(() => log.moveBaseline(next));
+    return !!was || stillAt(shown);
+  };
+
+  const keepWaiting = ({ root, base }: Shown<T>): void => {
+    if (!left || Object.is(root, base)) return;
+    const { waits } = left;
+    setLeft({
+      ...left,
+      waits: waits
+        ? {
+            root: ask(() => applyOps(waits.root, changesBetween(base, root))),
+            base: waits.base,
+          }
+        : { root, base },
+    });
+  };
+
+  /** What is left, once the registers took `deltas`: they are not owed. */
+  const leftAfter = (was: Left<T>, deltas: readonly StoreOp[]): Left<T> => ({
+    ...was,
+    settled: applyOps(was.settled, deltas),
+  });
+
+  /** The changes from one document to another that still are one on `settled`. */
+  const changesOver = (settled: T, from: T, to: T): StoreOp[] =>
+    changesBetween(from, to).filter(
+      (op) => op.kind !== 'delete' || lookupAt(settled, op.path).found,
+    );
+
+  /**
+   * Sets the document back, and answers whether it held. It follows a raise, so its own is thrown
+   * by nobody. When it did not hold, all that is shown is left there, whoever wrote it. `waiting`:
+   * what `to` has over its baseline is no write of a body, so it is kept for the next try.
+   */
+  const goBack = (to: Shown<T>, waiting?: 'waiting'): boolean => {
+    if (hasEnded || holds(to)) return true;
+    const before = shownOr(undefined);
+    const older = before
+      ? [{ root: before, base: before }]
+      : (left?.either ?? []);
+    raiseOf(() => ask(() => source.set(to.root)));
+    let wasRead = false;
+    for (let moved = 0; moved < SET_BACK_LIMIT; moved++) {
+      const shown = shownOr(undefined);
+      if (!shown) continue;
+      if (holds(to)) return true;
+      wasRead = true;
+      leaveShown(shown);
+      // a watcher may write as the baseline moves
+      if (stillAt(shown)) break;
+    }
+    if (!wasRead)
+      leaveUnread([{ root: to.root, base: to.root }, ...older], !before);
+    if (waiting) raiseOf(() => keepWaiting(to));
+    return false;
+  };
+
+  /**
+   * Tries once more to set the document to what it should show, with the app's writes since on
+   * top. Whatever raises in it, nobody throws. When it does not hold, what is left stays left.
+   */
+  const setRight = (isTick = false): void => {
+    if (!left || openScopes || calls.running || hasEnded) return;
+    isFresh = false;
+    raiseOf(() => {
+      settleLeft();
+      if (!left) return;
+      const { settled, afterTick, waits } = left;
+      const base = log.baseline();
+      const shown = readDocument();
+      if (isTick && afterTick && Object.is(afterTick, shown)) {
+        left = { ...left, afterTick: undefined }; // that try may have caused this tick, not the next
+        return;
+      }
+      const owed = waits
+        ? ask(() =>
+            applyOps(settled, changesOver(settled, waits.base, waits.root)),
+          )
+        : settled;
+      const writes = ask(() => changesOver(owed, base, shown));
+      const root = ask(() => applyOps(owed, writes));
+      const to = { root, base: settled };
+      if (!stillAt(shown)) return;
+      if (holds(to, shown)) return;
+      raiseOf(() => ask(() => source.set(root)));
+      const now = shownOr(undefined);
+      if (!now) {
+        leave({
+          settled,
+          either: [
+            { root, base: owed },
+            { root: shown, base },
+          ],
+        });
+        return;
+      }
+      if (!Object.is(now, shown)) {
+        if (holds(to, shown)) return;
+        // written by code that is only asked: only the app's writes stay pending
+        log.moveBaseline(ask(() => applyOps(now, invertBatch(writes))));
+      }
+      leave({ settled, afterTick: isTick ? now : undefined });
+    });
+  };
+
+  /** Runs one call. What is left shown is tried again first, and once more when this left it. */
+  const during = <R>(run: () => R, isTick = false): R => {
+    setRight(isTick);
+    depth++;
+    try {
+      return run();
+    } finally {
+      depth--;
+      if (!depth) {
+        stopped = undefined;
+        if (isFresh) setRight();
+      }
+    }
+  };
+
+  /** What is written under conditions may not carry what is left shown. */
+  const refuseOverLeft = (method: string): void => {
+    if (!left) return;
+    throw new Error(
+      `[@mmstack/primitives] ${method} was called while the document still shows a write that an earlier call could not take back: its \`equal\` calls the two equal, code that is only asked writes it again, or it cannot be read. Nothing was written. Look for the error that earlier call threw and mend its cause. Then call \`flush()\`, which tries again to set the document back, and make this call once \`settled\` is \`true\`.`,
+    );
+  };
+
+  /**
+   * Runs one change of the replica. In a scope, what asked code wrote meanwhile goes back and the
+   * change raises. `own`: it takes up a write of the body, so such a write also stops the scope.
+   * `closing`: it is the scope's last, so a raise takes the body's write back with it. A set back
+   * that did not hold stops the scope, and the one around it when it was the last.
+   */
+  const guarded = (
+    change: 'own' | 'closing' | 'incoming',
+    run: () => void,
+  ): void => {
+    const scope = scopes.at(-1);
+    if (!scope && !telling) {
+      run();
+      return;
+    }
+    const from = log.baseline();
+    const held = changesHeld;
+    if (!scope) {
+      const failed = raiseOf(run);
+      if (!failed) return;
+      raiseOf(settleLeft);
+      if (left) stopOverShown(failed.error);
+      throw failed.error;
+    }
+
+    let isBack = true;
+    let read = from;
+    let raised = raiseOf(() => {
+      read = readDocument();
+    });
+    const { doubt } = scope;
+    if (doubt && !raised) scope.doubt = undefined;
+    if (doubt && !raised && !Object.is(read, doubt)) {
+      raised = { error: mayHaveWritten() };
+      isBack = goBack({ root: from, base: from });
+      if (change !== 'closing') stopScope(raised.error);
+    } else if (raised) {
+      if (change === 'closing') isBack = goBack({ root: from, base: from });
+    } else {
+      raised = raiseOf(run);
+      if (held === changesHeld && Object.is(log.baseline(), from)) {
+        let now = shownOr(undefined);
+        for (let i = 1; !now && i < SET_BACK_LIMIT; i++)
+          now = shownOr(undefined);
+        // whether it wrote is settled by the first read that works, at the latest the closing one
+        const isOpen = !now && change !== 'closing' && !left?.either;
+        if (isOpen) scope.doubt = read;
+        const wrote = !isOpen && !Object.is(now, read);
+        if (wrote) raised ??= { error: askedWrote() };
+        if (wrote || (raised && change === 'closing'))
+          isBack = goBack({ root: from, base: from });
+        else {
+          raiseOf(settleLeft);
+          isBack = !left; // it was refused, and no read says yet what is shown
+        }
+        if (raised && wrote && change === 'own') stopScope(raised.error);
+      } else {
+        isBack = !left;
+        if (mayWait()) {
+          raised ??= { error: watcherWrote() };
+          const base = log.baseline();
+          isBack = goBack({ root: base, base }) && isBack;
+        }
+      }
+    }
+    if (!raised) return;
+    if (!isBack && change === 'closing') scope.leftShown = true;
+    else if (!isBack) stopOverShown(raised.error);
+    throw raised.error;
+  };
+
+  /**
+   * Reads what a call was handed, before the call does anything. In a scope, what a getter wrote
+   * goes back and the call raises; the body's own write stays pending.
+   */
+  const readHanded = <R>(read: () => R): R => {
+    if (!scopes.length) return ask(read);
+    const before = readDocument();
+    let raised: Raised | undefined;
+    try {
+      const out = ask(read);
+      if (stillAt(before)) return out;
+    } catch (error) {
+      raised = { error };
+      if (stillAt(before)) throw error;
+    }
+    const { error } = raised ?? { error: askedWrote() };
+    if (!goBack({ root: before, base: log.baseline() })) stopOverShown(error);
+    throw error;
+  };
 
   /**
    * Writes the registers and sets the document as one change, whole or not at all. `write` fills
@@ -2398,50 +3223,63 @@ export function opSync<T extends object>(
     announce?: () => void,
   ): void => {
     const before = readDocument();
+    settleLeft(() => before);
     const refuseWrite = (): void => {
-      if (Object.is(readDocument(), before)) return;
-      throw new Error(
-        '[@mmstack/primitives] code that is only asked wrote the document while an envelope, a checkpoint or an emission was being taken. Nothing of it was taken, and that write goes out as a write of its own: write from a subscriber or from the app, never from a fold, a merge function or a getter.',
-      );
+      if (!Object.is(readDocument(), before)) throw askedWrote();
     };
     const { value: deltas, undo } = conv.reversible(() => ask(write));
+    const was = left;
+    let still: Left<T> | undefined;
     let to: { readonly next: T; readonly base: T } | undefined;
     try {
       refuseWrite();
       to = ask(() => roots(before, deltas));
+      if (was) still = ask(() => leftAfter(was, deltas));
       refuseWrite();
     } catch (e) {
       undo();
       throw e;
     }
     if (!to) {
+      changesHeld++;
       taken();
       return;
     }
 
-    const { next, base } = to;
-    let raised: Raised | undefined;
-    try {
-      ask(() => source.set(next));
-    } catch (error) {
-      raised = { error };
-      let now: { readonly root: T } | undefined;
-      try {
-        now = { root: readDocument() };
-      } catch {
-        // what it shows is not known: the baseline stays
-      }
-      // the same object before and after cannot tell the two apart: it did not happen
-      if (!now || !Object.is(now.root, next) || Object.is(next, before)) {
-        undo();
-        const shown = now ? now.root : before;
-        // a third object: nothing of it may go out as an own write
-        runEach(raised, () => {
-          if (!Object.is(shown, before)) log.moveBaseline(shown);
-        });
-        return;
-      }
+    const { next } = to;
+    let { base } = to;
+    const raised = raiseOf(() => ask(() => source.set(next)));
+    let shown = before;
+    const unread = raiseOf(() => {
+      shown = readDocument();
+    });
+    if (unread) {
+      undo();
+      leaveUnread([
+        { root: next, base },
+        { root: before, base: log.baseline() },
+      ]);
+      throw (raised ?? unread).error;
     }
+    // the same object before and after cannot tell the two apart: it did not happen
+    if (raised && (!Object.is(shown, next) || Object.is(next, before))) {
+      undo();
+      // a third object: nothing of it may go out as an own write
+      if (!Object.is(shown, before)) leaveShown(shown);
+      throw raised.error;
+    }
+    if (!raised && isRefused(before, shown, next)) {
+      try {
+        refuseUninstalled(before, next);
+      } catch (e) {
+        undo();
+        throw e;
+      }
+      // it showed every value of `next` already: the baseline moves to the document as it was
+      if (Object.is(base, next)) base = before;
+    }
+    changesHeld++;
+    if (still) setLeft(still);
     taken(base);
     runEach(
       raised,
@@ -2451,93 +3289,151 @@ export function opSync<T extends object>(
   };
 
   /**
-   * `root`: the store value these ops produced (before any reconcile). `before`: the store value
-   * before the write, by identity. A `peer` write, or any write under a frontier, lands as a peer
-   * receives it: the store ends at `before` moved by the deltas the registers return, never at the
-   * raw result, and a write still pending stays so.
+   * Takes one own write up. `from`: the document before the write, by identity. `root`: the value
+   * these ops produced from it. A `waiting` write leaves the document as it is: what is shown there is
+   * not known to be it. An `emission` was not set yet. It, or any write under a frontier,
+   * lands as a peer receives it: the document ends at `from` moved by the deltas the registers
+   * return, never at the raw result, and what was written meanwhile at other paths stays pending.
    */
   const emitLocal = (
     ops: readonly StoreOp[],
-    root: unknown,
-    before?: unknown,
-    peer = false,
+    root: T,
+    from: T,
+    kind?: 'emission' | 'waiting',
   ): void => {
-    const bump = bumping;
-    const frontier = scopeFrontier;
-    const since =
-      scopeEntry === undefined ? undefined : { origin, seq: scopeEntry };
+    const emission = kind === 'emission';
+    const { bump, frontier, since } = conditions;
     const stamped = ask(() => {
       const out = conv.stamp(ops, { bump, frontier, since });
       if (isDevMode()) lintWireValues(out);
       return out;
     });
-    const nextVersion = (versions.get(origin) ?? 0) + 1;
-    const env: OpEnvelope = {
-      proto: OP_PROTO_VERSION,
-      instance: instance ?? '',
-      origin,
-      writer: opt.writer,
-      version: nextVersion,
-      hlc: ask(() => clock.next()),
-      policyVersion: opt.policyVersion ?? 0,
-      ops: stamped,
-    };
-    lastStamp = env.hlc;
-    if (peer || frontier) {
-      const from = (before ?? readDocument()) as T;
+    if (bump) refuseSpentEpochs(stamped);
+    const env = mint(stamped);
+    const read = emission ? from : root;
+    refuseWriteInScope(read);
+    if (emission || frontier) {
       let shown = from;
       step(
         () => conv.ingest(env, { local: true, reconcile: true }),
         (now, deltas) => {
           // the write may lose its fold: the store shows what the registers hold
           const base = applyOps(from, deltas);
-          const taken = log.baseline();
-          if (Object.is(now, taken)) return { next: base, base };
-          const start = Object.is(from, taken)
-            ? now
-            : applyOps(from, diffOps(taken, now));
+          if (Object.is(now, read)) return { next: base, base };
+          const start = emission ? now : withWritesSince(from, read, now);
           return { next: applyOps(start, deltas), base };
         },
         (base) => {
           shown = base as T;
-          versions.set(origin, nextVersion);
-          keepRecent(env);
+          takeNumber(env);
         },
         () => enqueue(env, { root, from, shown, raws: ops, bump }),
       );
     } else {
-      versions.set(origin, nextVersion);
-      ask(() => conv.ingest(env, { local: true }));
-      keepRecent(env);
-      enqueue(
-        env,
-        before === undefined
-          ? { root, shown: root, raws: ops, bump }
-          : { root, from: before, shown: root, raws: ops, bump },
+      const was = left;
+      const { value: still } = conv.reversible(() => {
+        const deltas = ask(() =>
+          conv.ingest(env, { local: true, reconcile: !!was }),
+        );
+        refuseWriteInScope(root);
+        return was && ask(() => leftAfter(was, deltas));
+      });
+      takeNumber(env);
+      const isWaiting = kind === 'waiting';
+      if (still) setLeft(isWaiting ? { ...still, waits: undefined } : still);
+      runEach(
+        undefined,
+        () => isWaiting || log.moveBaseline(root),
+        () => enqueue(env, { root, from, shown: root, raws: ops, bump }),
       );
     }
-    tellEmitted();
   };
 
   /** Takes the own write up until nothing is pending. */
   const takeUpAll = (): void => {
-    for (let taken = 0; log.pending(); taken++) {
+    if (scopes.at(-1)?.doubt) guarded('incoming', () => undefined);
+    for (let taken = 0; isPending(); taken++) {
       if (taken === TAKE_UP_LIMIT)
         throw new Error(
-          `[@mmstack/primitives] code that is only asked keeps writing the document: after ${TAKE_UP_LIMIT} own writes in a row another one was waiting, so what was being taken was not. A clock, a fold or an emission floor returns an answer; it does not write the document each time it is asked.`,
+          `[@mmstack/primitives] code that is only asked keeps writing the document: after ${TAKE_UP_LIMIT} own writes in a row another one was waiting, so the call that took them up gave up, and what it was to take after them was not taken. A clock, a fold or an emission floor returns an answer; it does not write the document each time it is asked.`,
         );
-      log.flush();
+      guarded('own', flushLog);
     }
+  };
+
+  /**
+   * Tells what is queued with no scope's conditions in force, and takes up and tells what the
+   * subscribers wrote meanwhile, as plain writes, until nothing is pending. After a raise nobody
+   * is told, and what is pending is still taken up. When something waits all the same, or a set
+   * back in a call of a subscriber left something shown, the scope whose body asked for the telling
+   * is stopped.
+   */
+  const tellAside = (): void => {
+    if (taking || hasEnded) return;
+    const inForce = { conditions, scopes };
+    conditions = PLAIN;
+    scopes = [];
+    let raised: Raised | undefined;
+    let stop: Stop<T> | undefined;
+    const outer = telling;
+    const here: Telling = {};
+    // as a scope opens, no body carries yet what a subscriber left
+    telling = inForce.scopes.length || outer ? here : undefined;
+    try {
+      // also when the subscriber caught it
+      raised = raiseOf(tellQueued) ?? here.leftShown;
+      for (let taken = 0; !stop && mayWait(); taken++) {
+        const held = changesHeld;
+        const failed = raiseOf(() => {
+          if (taken === TAKE_UP_LIMIT)
+            throw new Error(
+              `[@mmstack/primitives] a subscriber writes the document each time it is told of a write: after ${TAKE_UP_LIMIT} own writes in a row another one was waiting, so the telling ended there, and an \`override\` or a \`commitScope\` under way takes nothing more up. Let the subscriber write only when there is something to change.`,
+            );
+          flushLog();
+        });
+        raised ??= failed;
+        if (failed && raised && held === changesHeld && mayWait())
+          stop = {
+            at: stopsAt(),
+            error: failed.error,
+            first: raised.error,
+          };
+        raised ??= raiseOf(tellQueued) ?? here.leftShown;
+      }
+    } finally {
+      ({ conditions, scopes } = inForce);
+      telling = outer;
+    }
+    const { leftShown } = here;
+    if (leftShown) {
+      stop = {
+        at: stopsAt(),
+        error: leftShown.error,
+        first: (raised ?? leftShown).error,
+      };
+      if (outer) outer.leftShown ??= leftShown;
+    }
+    const scope = scopes.at(-1);
+    if (stop && scope) scope.stop = stop;
+    if (raised) throw raised.error;
+  };
+
+  /** How every call that tells ends while a scope's body runs. */
+  const takeUpAndTell = (): void => {
+    takeUpAll();
+    tellAside();
   };
 
   /** Stamps every own write before the step: what comes in was not seen by whoever made them. */
   const open = (stamps: readonly Hlc[]): void => {
     takeUpAll();
-    for (const hlc of stamps) ask(() => clock.observe(hlc));
+    guarded('incoming', () => {
+      for (const hlc of stamps) ask(() => clock.observe(hlc));
+    });
     takeUpAll();
   };
 
-  /** The frame of a receive or a hydrate: nobody is told inside; `tells` once it ended well. */
+  /** The frame of a call that tells last: nobody is told inside; `tells` once it ended well. */
   const take = (run: () => void, tells: boolean): void => {
     const outermost = taking === 0;
     taking++;
@@ -2547,165 +3443,269 @@ export function opSync<T extends object>(
       } finally {
         taking--;
       }
-      if (outermost && tells) tellQueued();
+      if (!outermost || !tells) return;
+      if (scopes.length) takeUpAndTell();
+      else tellQueued();
     } finally {
       if (outermost) wake();
     }
   };
 
+  /**
+   * The frame of an emission or a seed. Without a driver, when older writes wait for the tick as
+   * it begins, its own wait with them, except in a scope's body.
+   */
+  const takeOwn = (run: () => void): void =>
+    take(run, scopes.length > 0 || !waitsForTick());
+
   const mintSeed = (): void => {
-    log.flush();
-    conv.reset();
-    recentLocal.length = 0;
-    if (!opt.emissionFloor) conv.clearFloors();
-    const root = untracked(source);
-    const ops: SyncOp[] = [
-      { kind: 'set', path: [], next: root, cites: [], epoch: 0 },
-    ];
-    if (isDevMode()) ask(() => lintWireValues(ops));
-    const version = (versions.get(origin) ?? 0) + 1;
-    const env: OpEnvelope = {
-      proto: OP_PROTO_VERSION,
-      instance: instance ?? '',
-      origin,
-      writer: opt.writer,
-      version,
-      hlc: ask(() => clock.next()),
-      policyVersion: opt.policyVersion ?? 0,
-      ops,
-      seed: true,
-    };
-    versions.set(origin, version);
-    lastStamp = env.hlc;
-    ask(() => conv.ingest(env, { local: true }));
-    keepRecent(env);
-    enqueue(env, {
-      root,
-      shown: root,
-      raws: [{ kind: 'set', path: [], next: root }],
-      bump: false,
+    // what waits is in the seed where it is shown: sent before it, it could differ from it at a peer
+    const waits = left?.waits;
+    if (left && waits) left = { ...left, waits: undefined };
+    try {
+      takeSeed();
+    } catch (error) {
+      if (left && waits) {
+        const { settled } = left;
+        const { root, base } = waits;
+        const at = (doc: T, { path }: StoreOp) => lookupAt(doc, path).value;
+        // no seed went out, so it still waits, but for what a pending write replaced since
+        const still = ask(() =>
+          changesBetween(base, root).filter((op) =>
+            Object.is(at(settled, op), at(base, op)),
+          ),
+        );
+        left = {
+          ...left,
+          waits: still.length
+            ? { root: ask(() => applyOps(base, still)), base }
+            : undefined,
+        };
+      }
+      throw error;
+    }
+  };
+  const takeSeed = (): void => {
+    takeUpAll();
+    guarded('incoming', () => {
+      const root = readDocument();
+      const ops: SyncOp[] = [
+        { kind: 'set', path: [], next: root, cites: [], epoch: 0 },
+      ];
+      if (isDevMode()) ask(() => lintWireValues(ops));
+      const env = mint(ops, true);
+      refuseWriteInScope(root);
+      conv.reversible(() => {
+        conv.reset();
+        if (!opt.emissionFloor) conv.clearFloors();
+        ask(() => conv.ingest(env, { local: true }));
+        refuseWriteInScope(root);
+      });
+      recentLocal.length = 0;
+      setLeft(undefined); // the registers hold all that is shown
+      takeNumber(env);
+      enqueue(env, {
+        root,
+        shown: root,
+        raws: [{ kind: 'set', path: [], next: root }],
+        bump: false,
+      });
     });
-    tellEmitted();
   };
 
-  const unsub = log.subscribe((batch, ctx) =>
-    emitLocal(batch.ops, ctx?.root ?? untracked(source), ctx?.from),
+  const behind = computed(
+    () => !ended() && (log.behind() || queue().length > 0),
   );
 
-  const behind = computed(() => log.behind() || queue().length > 0);
+  const settled = computed(() => ended() || !hasLeft());
+  takeOff = declareSync(source, { settled });
 
-  const runBumped = (fn: () => void): void => {
-    log.flush(); // earlier pending writes emit un-bumped
-    const was = bumping;
-    bumping = true;
-    let failed = false;
-    let error: unknown;
+  /** The body of a scope under `inForce`, and the take-up it closes with, or its way back. */
+  const runUnder = (inForce: Conditions, fn: () => void): void => {
+    const outer = { conditions, scopes };
+    const scope: Scope<T> = {};
+    conditions = inForce;
+    scopes = [...scopes, scope];
+    openScopes++;
+    let failed: Raised | undefined;
     try {
-      fn();
-    } catch (e) {
-      failed = true;
-      error = e;
-    }
-    try {
-      log.flush(); // the writes fn made carry the bump, also when fn threw
-    } catch (e) {
-      if (!failed) {
-        failed = true;
-        error = e;
-      }
+      failed = raiseOf(fn);
+      const { stop } = scope;
+      if (hasEnded) {
+        // it sets no document and takes nothing up any more
+      } else if (!stop) {
+        const closing = raiseOf(() => guarded('closing', flushLog));
+        failed ??= closing; // the body's error wins over the one behind it
+      } else if (!goBack(stop.at, 'waiting')) scope.leftShown = true;
     } finally {
-      bumping = was;
+      ({ conditions, scopes } = outer);
+      openScopes--;
     }
-    if (failed) throw error;
+    const { stop } = scope;
+    const around = scopes.at(-1);
+    // what still waits is not for the scope around it to send either
+    if (stop) stopped = { at: stop.at, held: changesHeld };
+    if (stop && around) around.stop = { ...stop, at: stopsAt() };
+    if (stop) failed = { error: stop.first };
+    if (!failed) return;
+    if (scope.leftShown) stopOverShown(failed.error);
+    throw failed.error;
   };
 
-  const runScoped = (frontier: DotFrontier, fn: () => void): void => {
-    log.flush(); // earlier pending writes emit against the frontier in force, not this one
-    const outer = scopeFrontier;
-    const outerEntry = scopeEntry;
-    scopeFrontier = frontier;
-    scopeEntry = conv.captureFrontier().seq;
-    let failed = false;
-    let error: unknown;
-    try {
-      fn();
-    } catch (e) {
-      failed = true;
-      error = e;
+  /**
+   * A scope: what `fn` writes is stamped under the conditions `begin` gives. All that is older is
+   * taken up and told before they begin, and what the scope took up is told once they have ended.
+   */
+  const within = (
+    method: string,
+    begin: () => Conditions,
+    fn: () => void,
+  ): void => {
+    if (hasEnded) {
+      fn(); // the body is the caller's: what it writes is shown and taken up by nobody
+      return;
     }
+    refuseIfAsked(method);
+    refuseIfStopped();
+    refuseOverLeft(method);
     try {
-      log.flush(); // stamp + register the scoped writes now, while the frontier is frozen
-    } catch (e) {
-      // the body's error wins over a flush error behind it
-      if (!failed) {
-        failed = true;
-        error = e;
+      takeUpAndTell();
+      if (hasEnded) {
+        fn();
+        return;
       }
+      setRight();
+      refuseOverLeft(method);
+      // opened by a subscriber: what is queued behind a write that met a raise waits untold
+      const queued = untracked(queue);
+      const kept = queued.find((q) => q.raised)?.raised;
+      if (kept && queued.some((q) => !q.to)) throw kept.error;
+
+      let olderWait = false;
+      runUnder(begin(), () => {
+        fn();
+        olderWait = waitsForTick();
+      });
+      if (scopes.length) takeUpAndTell();
+      else if (!taking && !olderWait) tellQueued();
     } finally {
-      // restore, never clear: a scope opened inside another (a fork commit inside a manager
-      // emission) hands the outer one back its frontier for the writes that follow
-      scopeFrontier = outer;
-      scopeEntry = outerEntry;
+      wake();
     }
-    if (failed) throw error;
   };
 
-  const restoreTail: OpSync<T>['restore'] = (
-    all,
-    highWater,
-    floors,
-    clockHigh,
+  /** A tail as plain values: nothing the caller handed is read once the step begins, but the ops. */
+  const readTail = (
+    ...[all, highWater, floors, clockHigh]: Parameters<OpSync<T>['restore']>
   ) => {
-    // an outbox written under another protocol folds differently: drop it, loudly
-    const envs = all.filter((env) => {
-      if (env.proto === OP_PROTO_VERSION) return true;
-      const reason = `proto ${env.proto} (expected ${OP_PROTO_VERSION})`;
+    const envs: OpEnvelope[] = [];
+    const dropped: { readonly env: OpEnvelope; readonly reason: string }[] = [];
+    for (const env of all) {
+      const { proto } = env;
+      if (proto === OP_PROTO_VERSION) envs.push(headOf(env, proto, env.origin));
+      else
+        dropped.push({
+          env,
+          reason: `proto ${proto} (expected ${OP_PROTO_VERSION})`,
+        });
+    }
+    const numbers = new Map<string, number>();
+    const raise = (o: string, version: number): void => {
+      numbers.set(o, Math.max(numbers.get(o) ?? 0, version));
+    };
+    for (const env of envs) raise(env.origin, env.version);
+    if (highWater != null) raise(envs.at(-1)?.origin ?? origin, highWater);
+    return {
+      envs,
+      dropped,
+      numbers,
+      floors: floors?.map(({ path, epoch }) => ({ path: [...path], epoch })),
+      clockHigh: clockHigh && { p: clockHigh.p, l: clockHigh.l },
+    };
+  };
+
+  const restoreTail: OpSync<T>['restore'] = (...handed) => {
+    let tail: ReturnType<typeof readTail>;
+    try {
+      tail = readHanded(() => readTail(...handed));
+    } catch (error) {
+      end({ error }); // its numbers are not known, so no next number is safe
+      return;
+    }
+    const { envs, dropped, numbers, floors, clockHigh } = tail;
+    const highest = Math.max(0, ...numbers.values());
+    if (!Number.isSafeInteger(highest + 1))
+      throw new Error(
+        `[@mmstack/primitives] this tail cannot be restored: no safe integer follows its highest version, ${highest}, so the next write would have no number. Nothing of the tail was taken, and the replica goes on without it. Go on with a new replica under a new origin.`,
+      );
+
+    let took = false;
+    try {
+      ask(() => {
+        if (clockHigh) clock.observe(clockHigh); // an acked, dropped tail still moved the clock
+        for (const env of envs) clock.observe(env.hlc); // the next own write is stamped above them
+      });
+      step(
+        () => {
+          if (floors) conv.restoreFloors(floors);
+          return envs.flatMap((env) =>
+            conv.ingest(env, { local: true, reconcile: true }),
+          );
+        },
+        (now, deltas) => {
+          if (!deltas.length) return undefined;
+          const pre = log.baseline();
+          const base = applyOps(pre, deltas);
+          return { next: withWritesSince(base, pre, now), base };
+        },
+        () => {
+          took = true;
+          for (const env of envs) keepRecent(env);
+          for (const [o, v] of numbers)
+            versions.set(o, Math.max(versions.get(o) ?? 0, v));
+        },
+      );
+    } catch (error) {
+      if (took) throw error;
+      end({ error });
+    }
+
+    // an outbox written under another protocol folds differently: it is dropped, loudly, and only
+    // now, so that a write of the hook goes out above the tail
+    for (const { env, reason } of dropped) {
+      if (hasEnded) return;
       if (isDevMode()) {
         console.warn(
           `[@mmstack/primitives] restore dropped an outbox envelope with ${reason}: an offline tail from another protocol version is never replayed`,
         );
       }
       opt.onReject?.(env, reason);
-      return false;
-    });
-    if (floors) conv.restoreFloors(floors);
-    if (clockHigh) ask(() => clock.observe(clockHigh)); // an acked, dropped tail still moved the clock
-    let tailOrigin: string | undefined;
-    for (const env of envs) {
-      ask(() => clock.observe(env.hlc)); // keep the clock ≥ restored stamps before any future mint
-      // register it as a local write (survives a reconnect merge) and show what the registers
-      // hold, as a receiver would: one echo-free set per envelope
-      const deltas = ask(() =>
-        conv.ingest(env, { local: true, reconcile: true }),
-      );
-      if (deltas.length) log.apply(deltas);
-      keepRecent(env);
-      versions.set(
-        env.origin,
-        Math.max(versions.get(env.origin) ?? 0, env.version),
-      );
-      tailOrigin = env.origin;
-    }
-    if (highWater != null) {
-      const at = tailOrigin ?? origin;
-      versions.set(at, Math.max(versions.get(at) ?? 0, highWater));
     }
   };
 
-  return {
+  const sync: OpSync<T> = {
     origin,
     subscribe: (cb) => {
-      subscribers.add(cb);
+      if (!hasEnded) subscribers.add(cb);
       return () => subscribers.delete(cb);
     },
     receive: (env) => {
+      if (hasEnded) return;
       refuseIfAsked('receive');
-      const { from, proto } = ask(() => ({
-        from: env.origin,
-        proto: env.proto,
-      }));
+      refuseIfStopped();
+      const {
+        proto,
+        origin: from,
+        head,
+      } = readHanded(() => {
+        const { proto, origin: from } = env;
+        if (from === origin || proto !== OP_PROTO_VERSION)
+          return { proto, origin: from };
+        // a callable envelope is refused, and its head as a record would pass
+        const head = typeof env === 'object' ? headOf(env, proto, from) : env;
+        return { proto, origin: from, head };
+      });
       if (from === origin) return;
-      if (proto !== OP_PROTO_VERSION) {
+      if (!head) {
         if (isDevMode()) {
           console.warn(
             `[@mmstack/primitives] dropped envelope with proto ${proto} (expected ${OP_PROTO_VERSION}: ops must carry cites + epoch; emitters from another protocol version are rejected rather than silently mixed)`,
@@ -2713,7 +3713,7 @@ export function opSync<T extends object>(
         }
         return;
       }
-      const reason = ask(() => validateEnvelope(env));
+      const reason = readHanded(() => validateEnvelope(head));
       if (reason !== null) {
         if (isDevMode()) {
           console.warn(
@@ -2724,68 +3724,78 @@ export function opSync<T extends object>(
         return;
       }
 
-      const { version, hlc } = ask(() => ({
-        version: env.version,
-        hlc: { p: env.hlc.p, l: env.hlc.l },
-      }));
+      const { version, hlc } = head;
       const covered = (): boolean => (versions.get(from) ?? -1) >= version;
       if (covered()) return; // duplicate: idempotent
       take(() => {
         const known = versions.get(from);
         if (known !== undefined && version !== known + 1) {
           opt.onGap?.(from, known + 1, version);
-          if (covered()) return; // the gap callback may have taken it
+          // the gap callback may have ended it, stopped the scope or taken this
+          if (hasEnded) return;
+          refuseIfStopped();
+          if (covered()) return;
         }
         open([hlc]);
-        step(
-          () => conv.ingest(env),
-          (now, deltas) => {
-            if (!deltas.length) return undefined;
-            const next = applyOps(now, deltas);
-            const taken = log.baseline();
-            return {
-              next,
-              base: Object.is(now, taken) ? next : applyOps(taken, deltas),
-            };
-          },
-          () => versions.set(from, version),
+        guarded('incoming', () =>
+          step(
+            () => conv.ingest(head),
+            (now, deltas) => {
+              if (!deltas.length) return undefined;
+              const next = applyOps(now, deltas);
+              const taken = log.baseline();
+              return {
+                next,
+                base: Object.is(now, taken) ? next : applyOps(taken, deltas),
+              };
+            },
+            () => versions.set(from, version),
+          ),
         );
       }, !canDefer);
     },
-    flush,
+    flush: flushAll,
     behind,
+    settled,
     emitOps: (ops, o) => {
+      if (hasEnded) return;
       refuseIfAsked('emitOps');
-      const fault = ask(() => validateOps(ops));
+      refuseIfStopped();
+      refuseOverLeft('emitOps');
+      const { fault, bump } = readHanded(() => ({
+        fault: validateOps(ops),
+        bump: !!o?.bump,
+      }));
       if (fault)
         throw new Error(
           `[@mmstack/primitives] emitOps: ill-formed batch (${fault})`,
         );
-      const was = bumping;
-      try {
-        log.flush(); // earlier pending writes emit first, on their own
-        // not the live document: a write a subscriber just made is a write of its own
+      takeOwn(() => {
+        takeUpAll(); // earlier writes go out first, on their own
         const pre = log.baseline();
-        const root = ask(() => applyOps(pre, ops));
-        bumping = was || !!o?.bump;
-        emitLocal(ops, root, pre, true);
-      } finally {
-        bumping = was;
-        wake();
-      }
+        const root = readHanded(() => applyOps(pre, ops));
+        const outer = conditions;
+        conditions = { ...outer, bump: outer.bump || bump };
+        try {
+          guarded('own', () => emitLocal(ops, root, pre, 'emission'));
+        } finally {
+          conditions = outer;
+        }
+      });
     },
-    override: (fn) => {
-      refuseIfAsked('override');
-      try {
-        runBumped(fn);
-      } finally {
-        wake();
-      }
-    },
+    override: (fn) =>
+      within('override', () => ({ ...conditions, bump: true }), fn),
     captureFrontier: () => {
-      if (calls.running) return conv.captureFrontier();
+      if (calls.running || scopes.at(-1)?.stop) return conv.captureFrontier();
       try {
-        log.flush(); // fold pending base writes in first, so they count as observed
+        // fold pending base writes in first, so they count as observed
+        if (scopes.length) takeUpAndTell();
+        else {
+          const olderWait = waitsForTick();
+          const held = changesHeld;
+          flushLog();
+          if (held !== changesHeld && !taking && !olderWait) tellQueued();
+        }
         return conv.captureFrontier();
       } finally {
         wake();
@@ -2794,17 +3804,21 @@ export function opSync<T extends object>(
     liveUnder: (path) => conv.liveUnder(path),
     liveAt: (path) => conv.liveAt(path),
     appliedFrontier: () => conv.appliedFrontier(),
-    commitScope: (frontier, fn) => {
-      refuseIfAsked('commitScope');
-      try {
-        runScoped(frontier, fn);
-      } finally {
-        wake();
-      }
-    },
+    commitScope: (frontier, fn) =>
+      within(
+        'commitScope',
+        () => ({
+          bump: conditions.bump,
+          frontier,
+          since: { origin, seq: conv.captureFrontier().seq },
+        }),
+        fn,
+      ),
     watermark: () => Object.fromEntries(versions),
     settle: (settled, paths) => {
+      if (hasEnded) return;
       refuseIfAsked('settle');
+      refuseIfStopped();
       try {
         conv.settle(settled, paths);
       } finally {
@@ -2812,7 +3826,9 @@ export function opSync<T extends object>(
       }
     },
     adopt: (next) => {
+      if (hasEnded) return;
       refuseIfAsked('adopt');
+      refuseIfStopped();
       if (instance !== undefined && instance !== '' && next !== instance)
         conv.clearFloors();
       instance = next;
@@ -2822,26 +3838,26 @@ export function opSync<T extends object>(
     lastStamp: () => lastStamp,
     snapshot: () => {
       refuseIfAsked('snapshot');
-      flush();
+      if (!scopes.at(-1)?.stop) flushAll();
       return {
         proto: OP_PROTO_VERSION,
         // not the live document: a write made since the flush is in no register yet
-        root: log.baseline(),
+        root: left?.settled ?? log.baseline(),
         registers: conv.checkpoint(),
         wm: Object.fromEntries(versions),
       };
     },
     seed: () => {
+      if (hasEnded) return;
       refuseIfAsked('seed');
-      try {
-        mintSeed();
-      } finally {
-        wake();
-      }
+      refuseIfStopped();
+      takeOwn(mintSeed);
     },
     hydrate: (state, pending) => {
+      if (hasEnded) return;
       refuseIfAsked('hydrate');
-      const proto = ask(() => state.proto);
+      refuseIfStopped();
+      const proto = readHanded(() => state.proto);
       // absent = written before the field existed = 3; below 3 registers lack cites + epoch, above
       // they may mean something this fold cannot read: neither is guessed at
       // 4, 5 and 6 are the current register shape too (5 changed the room contract, 6 the
@@ -2859,13 +3875,7 @@ export function opSync<T extends object>(
         );
       }
 
-      type Replayed = {
-        readonly env: OpEnvelope;
-        readonly origin: string;
-        readonly version: number;
-        readonly hlc: Hlc;
-      };
-      const read = ask(() => {
+      const read = readHanded(() => {
         const numbers = new Map(Object.entries(state.wm ?? {}));
         const stamps: Hlc[] = [];
         const keep = ({ p, l }: Hlc): Hlc => ({ p, l });
@@ -2873,25 +3883,27 @@ export function opSync<T extends object>(
           for (const s of r.siblings) stamps.push(keep(s.hlc));
           for (const h of Object.values(r.water)) stamps.push(keep(h));
         }
-        const uncovered = (envs: readonly OpEnvelope[]): Replayed[] =>
-          envs
-            .map((env) => ({
-              env,
-              origin: env.origin,
-              version: env.version,
-              hlc: keep(env.hlc),
-            }))
-            .filter((e) => e.version > (numbers.get(e.origin) ?? 0));
-        const given = pending && uncovered(pending);
+        const uncovered = (envs: readonly OpEnvelope[]): OpEnvelope[] =>
+          envs.filter((env) => env.version > (numbers.get(env.origin) ?? 0));
+        const given =
+          pending &&
+          uncovered(pending.map((env) => headOf(env, env.proto, env.origin)));
+        for (const { proto } of given ?? []) {
+          if (proto === OP_PROTO_VERSION) continue;
+          throw new Error(
+            `[@mmstack/primitives] cannot hydrate with a pending envelope written by protocol ${proto}: this replica speaks protocol ${OP_PROTO_VERSION}, and the checkpoint does not cover that envelope. Nothing was taken, of the checkpoint or of the pending envelopes.`,
+          );
+        }
         // like receive: local stamps must sort after every write this state carries
-        for (const e of given ?? uncovered(recentLocal)) stamps.push(e.hlc);
+        for (const env of given ?? uncovered(recentLocal))
+          stamps.push(keep(env.hlc));
         return { numbers, stamps, uncovered, given };
       });
 
       take(() => {
         open(read.stamps);
         const replayed = ask(() => {
-          const once = new Map<string, Replayed>();
+          const once = new Map<string, OpEnvelope>();
           for (const e of [
             ...(read.given ?? read.uncovered(recentLocal)),
             ...read.uncovered(untracked(queue).map((q) => q.env)),
@@ -2901,34 +3913,43 @@ export function opSync<T extends object>(
           }
           return [...once.values()].sort((a, b) => a.version - b.version);
         });
-        step(
-          () => {
-            conv.reset();
-            // parity: the root is what THIS fold derives from the loaded registers, whatever fold
-            // wrote the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
-            const deltas = conv.load(state.registers ?? []);
-            for (const e of replayed)
-              deltas.push(
-                ...conv.ingest(e.env, { local: true, reconcile: true }),
-              );
-            return deltas;
-          },
-          (_now, deltas) => {
-            const next = applyOps(state.root, deltas);
-            return { next, base: next };
-          },
-          () => {
-            const raise = (o: string, v: number): void => {
-              versions.set(o, Math.max(versions.get(o) ?? 0, v));
-            };
-            for (const e of replayed) raise(e.origin, e.version);
-            for (const [o, v] of read.numbers) raise(o, v);
-          },
+        guarded('incoming', () =>
+          step(
+            () => {
+              conv.reset();
+              // parity: the root is what THIS fold derives from the loaded registers, whatever fold
+              // wrote the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
+              const deltas = conv.load(state.registers ?? []);
+              for (const e of replayed)
+                deltas.push(
+                  ...conv.ingest(e, { local: true, reconcile: true }),
+                );
+              return deltas;
+            },
+            (_now, deltas) => {
+              const next = applyOps(state.root, deltas);
+              return { next, base: next };
+            },
+            () => {
+              setLeft(undefined);
+              const raise = (o: string, v: number): void => {
+                versions.set(o, Math.max(versions.get(o) ?? 0, v));
+              };
+              for (const e of replayed) raise(e.origin, e.version);
+              for (const [o, v] of read.numbers) raise(o, v);
+            },
+          ),
         );
       }, true);
     },
     restore: (envs, highWater, floors, clockHigh) => {
+      if (hasEnded) return;
       refuseIfAsked('restore');
+      refuseIfStopped();
+      if (openScopes)
+        throw new Error(
+          '[@mmstack/primitives] restore was called while an `override` or a `commitScope` is under way. Nothing of the tail was taken, and the replica goes on without it. Restore before the scope opens, or once it has returned.',
+        );
       try {
         restoreTail(envs, highWater, floors, clockHigh);
       } finally {
@@ -2936,17 +3957,25 @@ export function opSync<T extends object>(
       }
     },
     destroy: () => {
+      if (hasEnded) return;
       refuseIfAsked('destroy');
-      try {
-        tellQueued(); // don't silently drop frozen-but-unsent local writes
-      } catch (e) {
-        wake();
-        throw e;
-      }
-      unsub();
-      subscribers.clear();
-      log.destroy();
+      end();
     },
+  };
+  return {
+    ...sync,
+    receive: (env) => during(() => sync.receive(env)),
+    flush: () => during(sync.flush),
+    emitOps: (ops, o) => during(() => sync.emitOps(ops, o)),
+    override: (fn) => during(() => sync.override(fn)),
+    captureFrontier: () => during(sync.captureFrontier),
+    commitScope: (frontier, fn) => during(() => sync.commitScope(frontier, fn)),
+    snapshot: () => during(sync.snapshot),
+    seed: () => during(sync.seed),
+    hydrate: (state, pending) => during(() => sync.hydrate(state, pending)),
+    restore: (...tail) => during(() => sync.restore(...tail)),
+    settle: (...vector) => during(() => sync.settle(...vector)),
+    adopt: (next) => during(() => sync.adopt(next)),
   };
 }
 

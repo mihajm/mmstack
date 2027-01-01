@@ -446,7 +446,7 @@ describe('commitScope: nested scopes, after the inner one returns', () => {
 });
 
 describe('commitScope: when the scope body throws', () => {
-  it('the writes made before the throw are emitted against the frontier before control returns, and the error reaches the caller', () => {
+  it('the writes made before the throw are taken up against the frontier and told by the next flush, and the error reaches the caller', () => {
     const x = room(2);
     const [a, b] = x.reps;
     const F = a.sync.captureFrontier();
@@ -456,7 +456,7 @@ describe('commitScope: when the scope body throws', () => {
     const boom = new Error('boom');
     const before = a.out.length;
     let caught: unknown;
-    let emitted: OpEnvelope[] = [];
+    let toldOnReturn: OpEnvelope[] = [];
     try {
       a.sync.commitScope(F, () => {
         pend(a, { kind: 'set', path: ['a', 'x'], value: 4 });
@@ -464,9 +464,12 @@ describe('commitScope: when the scope body throws', () => {
       });
     } catch (e) {
       caught = e;
-      emitted = a.out.slice(before);
+      toldOnReturn = a.out.slice(before);
     }
+    a.sync.flush();
+    const emitted = a.out.slice(before);
     expect(caught).toBe(boom);
+    expect(toldOnReturn).toEqual([]);
     expect(emitted.map(brief)).toEqual([
       [{ path: 'a.x', kind: 'set', cites: [], epoch: 0 }],
     ]);
@@ -511,9 +514,9 @@ describe('commitScope: when the scope body throws', () => {
     return { caught, body, flush, armed, plain };
   };
 
-  it('a body error wins over a flush error behind it, and the frontier is still handed back', () => {
+  it('after a body error nobody is told before control returns, so no subscriber error stands behind it, and the frontier is still handed back', () => {
     const r = failingFlush(true);
-    expect(r.armed).toBe(false);
+    expect(r.armed).toBe(true);
     expect(r.caught).toBe(r.body);
     expect(r.plain).toContain('o1');
   });
@@ -544,11 +547,12 @@ describe('commitScope: when the scope body throws', () => {
       } catch (e) {
         caught = e;
       }
-      const inner = last(a);
+      expect(last(a)).toBe(e1);
+      a.sync.emitOps([set(['b', 'm'], 3), set(['a'], A)]);
+      const inner = a.out[a.out.length - 2];
       expect(brief(inner)).toEqual([
         { path: 'a.y', kind: 'set', cites: [], epoch: 0 },
       ]);
-      a.sync.emitOps([set(['b', 'm'], 3), set(['a'], A)]);
       expect(brief(last(a))).toEqual([
         { path: 'b.m', kind: 'set', cites: [], epoch: 0 },
         { path: 'a', kind: 'set', cites: [], epoch: 0 },

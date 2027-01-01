@@ -36,6 +36,7 @@ import {
   SIGNAL_FN_PROP,
   STORE_KIND,
   STORE_NODE,
+  STORE_SYNC_ROOTS,
   STORE_SHARED_GLOBALS,
   STORE_SHARED_OPTIONS,
   type ProxyCache,
@@ -95,12 +96,16 @@ export type toStoreOptions = {
   };
   /** @internal Where a child node sits; set by its parent only. */
   [STORE_NODE]?: StoreNode;
+  /** @internal What the document this one is a view of stands on. */
+  [STORE_SYNC_ROOTS]?: readonly object[];
 };
 
 export type StoreOptions<T> = CreateSignalOptions<T> & toStoreOptions;
 
 /** @internal The options a store hands on to its children; never a node's own place. */
-type SharedStoreOptions = Required<Omit<toStoreOptions, typeof STORE_NODE>>;
+type SharedStoreOptions = Required<
+  Omit<toStoreOptions, typeof STORE_NODE | typeof STORE_SYNC_ROOTS>
+>;
 
 /**
  * @internal Reads (or lazily builds + caches) the child node proxy for `prop` on `target`,
@@ -281,6 +286,7 @@ export function toStore<T extends AnyRecord>(
     root: backing as WritableSignal<unknown>,
     path: [],
     hook,
+    syncRoots: rest[STORE_SYNC_ROOTS] ?? [backing],
   };
 
   const isMutableSource = isWritableSource && isMutable(backing);
@@ -420,6 +426,7 @@ export function toStore<T extends AnyRecord>(
               ? 'writable'
               : 'readonly';
         if (prop === STORE_SHARED_OPTIONS) return STORE_OPTIONS;
+        if (prop === STORE_SYNC_ROOTS) return node.syncRoots;
         if (prop === STORE_ADDRESS)
           return (address ??= {
             root: node.root,
@@ -437,6 +444,7 @@ export function toStore<T extends AnyRecord>(
               vivify,
               noUnionLeaves,
               [STORE_SHARED_GLOBALS]: STORE_OPTIONS[STORE_SHARED_GLOBALS],
+              [STORE_SYNC_ROOTS]: node.syncRoots,
             }),
           );
         };
@@ -472,6 +480,7 @@ export function toStore<T extends AnyRecord>(
                 root: node.root,
                 path: [...node.path, key],
                 hook: node.hook,
+                syncRoots: node.syncRoots,
               },
             ),
           STORE_OPTIONS[STORE_SHARED_GLOBALS].cache,
@@ -531,6 +540,9 @@ function scopedStore(
         ? store(seed, options).asReadonlyStore()
         : store(seed, options);
 
+  const syncRoots = (): readonly object[] =>
+    [parent, local].flatMap((layer) => (layer as any)[STORE_SYNC_ROOTS]);
+
   const localValue = () => untracked(local) as object;
   const parentValue = () => untracked(parent) as object;
 
@@ -581,12 +593,13 @@ function scopedStore(
         if (prop === STORE_KIND) return kind;
         if (prop === SCOPE_PARENT) return parent;
         if (prop === STORE_SHARED_OPTIONS) return options;
+        if (prop === STORE_SYNC_ROOTS) return syncRoots();
       }
       if (prop === 'asReadonlyStore')
         return () =>
           toStore(
             computed(() => ({ ...parent(), ...local() })),
-            options,
+            { ...options, [STORE_SYNC_ROOTS]: syncRoots() },
           );
       if (typeof prop === 'symbol' || SIGNAL_FN_PROP.has(prop))
         return target[prop as keyof typeof target];
@@ -625,7 +638,11 @@ function storeKind(s: any): StoreKind {
 
 export type ExtendStoreOptions = Omit<
   toStoreOptions,
-  'vivify' | 'noUnionLeaves' | typeof STORE_SHARED_GLOBALS | typeof STORE_NODE
+  | 'vivify'
+  | 'noUnionLeaves'
+  | typeof STORE_SHARED_GLOBALS
+  | typeof STORE_NODE
+  | typeof STORE_SYNC_ROOTS
 >;
 
 export function extendStore<T extends AnyRecord, L extends AnyRecord>(

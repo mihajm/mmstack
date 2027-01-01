@@ -490,7 +490,7 @@ function build<T extends object>(
         }
         // the watermark tells whether the envelope was taken, also after a raise
         if (!awaitingCheckpoint) {
-          if ((sync.watermark()[env.origin] ?? 0) >= env.version)
+          if (sync.versionOf(env.origin) >= env.version)
             advance(env.origin, env.hlc);
           else rehydrate();
         }

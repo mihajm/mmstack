@@ -560,8 +560,7 @@ export function createWorkerHost<
     const take = (env: OpEnvelope): Taken => {
       if (env.origin === sync.origin) return { refused: 'origin' };
       if (env.proto !== OP_PROTO_VERSION) return { refused: 'proto' };
-      const holds = (): boolean =>
-        (sync.watermark()[env.origin] ?? 0) >= env.version;
+      const holds = (): boolean => sync.versionOf(env.origin) >= env.version;
       if (holds()) return { refused: 'order' };
       rejected = undefined;
       let raised: Taken['raised'];

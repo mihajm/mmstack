@@ -259,7 +259,7 @@ export async function client(
     link,
     backing,
     journal,
-    own: () => sync.watermark()[origin] ?? 0,
+    own: () => sync.versionOf(origin),
     doc,
     sync,
     session,

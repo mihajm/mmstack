@@ -630,7 +630,7 @@ export function meshSession<T extends object>(
   let heard = state().versionHigh;
   // `ownAtRelease`: once the engine is let go, what it takes is no write of this session
   let ownAtRelease: number | null = null;
-  const own = (): number => ownAtRelease ?? sync.watermark()[sync.origin] ?? 0;
+  const own = (): number => ownAtRelease ?? sync.versionOf(sync.origin);
   const releaseEngine = (): void => {
     ownAtRelease ??= own();
     unsubLocal();
@@ -1416,7 +1416,7 @@ export function meshSession<T extends object>(
     // not taken is not sent again: a snapshot holds it
     if (
       !reported(() => sync.receive(env)) &&
-      (sync.watermark()[env.origin] ?? -1) < env.version
+      sync.versionOf(env.origin) < env.version
     ) {
       giveUp(transport);
       return false;

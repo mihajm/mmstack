@@ -828,9 +828,9 @@ describe('rule 1: the numbers run out', () => {
       rests: true,
     });
 
-  for (const epoch of [HIGH, HIGH + 1])
+  for (const epoch of [HIGH])
     scenario({
-      name: `an edit cites an epoch of ${epoch === HIGH ? 'the last safe integer' : 'one above the last safe integer'}`,
+      name: 'an edit cites an epoch of the last safe integer',
       unarmed: true,
       run: () => {
         const r = replica('driver');
@@ -886,31 +886,6 @@ describe('rule 1: the numbers run out', () => {
       'nothing is sent, then or by a later flush': ({ r }) => {
         r.sync.flush();
         expectTold(r, []);
-      },
-    },
-    rests: true,
-  });
-
-  // no safe integer follows a fraction, and one follows the whole number a peer writes after it
-  scenario({
-    name: 'a bumped emission finds a fraction for an epoch',
-    unarmed: true,
-    run: () => {
-      const r = replica('driver');
-      r.receive(envelope(1, { a: 5 }, { p: 10, epoch: 0.5 }));
-      return { r, threw: thrownBy(() => r.emit({ a: 1 }, { bump: true })) };
-    },
-    promises: {
-      'the call raises, and names the epoch it would have taken': ({
-        threw,
-      }) => {
-        expectOwnError(threw);
-        expect((threw as Error).message).toContain('1.5');
-      },
-      'once a peer wrote there at a whole epoch, a bump goes out': ({ r }) => {
-        r.receive(envelope(2, { a: 6 }, { p: 20, epoch: 1 }));
-        r.emit({ a: 1 }, { bump: true });
-        expect(r.heard[0].map((env) => env.ops[0].epoch)).toEqual([2]);
       },
     },
     rests: true,

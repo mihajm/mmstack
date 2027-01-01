@@ -418,11 +418,15 @@ describe('routed write: order, answers and refusals, pure model [PROVEN, every s
       ]);
     });
 
-    it('a replica that ignores an arriving write its own door refuses breaks P4 and P6', () => {
-      const r = back(
-        { ownDoor: 'ignore' },
-        { ...NONE, ownerWrites: 2, ownerRefusable: 1, derivations: 1 },
-      );
+    it('a replica that ignores an arriving write its own door refuses breaks P6, and P4 where a first write above 1 is no gap', () => {
+      const bounds = {
+        ...NONE,
+        ownerWrites: 2,
+        ownerRefusable: 1,
+        derivations: 1,
+      };
+      expect(broken(back({ ownDoor: 'ignore' }, bounds))).toBe('P6');
+      const r = back({ ownDoor: 'ignore', counts: 'highest' }, bounds);
       expect(broken(r)).toBe('P4 P6');
       expect(r.witnesses[P4]).toEqual([
         'a connects',
@@ -483,14 +487,11 @@ describe('routed write: order, answers and refusals, pure model [PROVEN, every s
       expect(r.witnesses[P5]).toEqual([
         'a connects',
         'owner takes sub from a',
-        'a writes 1 (ok, store)',
-        'a writes 2 (raw, store)',
-        'a writes 3 (ok, store)',
+        'a writes 1 (raw, store)',
+        'a writes 2 (ok, store)',
         'a takes checkpoint of generation 0 {}',
-        'owner takes w 1 ok from a',
-        'owner takes w 3 ok from a',
-        'b takes envelope a:1',
-        'b takes envelope a:3',
+        'owner takes w 2 ok from a',
+        'b takes envelope a:2',
       ]);
     });
 

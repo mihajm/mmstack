@@ -17,7 +17,14 @@ import {
   type WriteDot,
   writeStamps,
 } from './array-stamps';
-import { keyedArray, positional } from './op-sync';
+import {
+  keyedArray,
+  OP_PROTO_VERSION,
+  type OpEnvelope,
+  positional,
+  validateEnvelope,
+  wireValueViolation,
+} from './op-sync';
 import { opaque } from './opaque';
 
 type Rows = readonly unknown[];
@@ -39,6 +46,15 @@ const dot = (origin: string, p: number, epoch = 0): WriteDot => ({
   epoch,
 });
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+/** The same data as another realm makes it, which is what a structured clone can hand back. */
+const otherRealm = Object.create(null) as object;
+const foreign = <T>(value: T): T => {
+  if (Array.isArray(value)) return value.map(foreign) as T;
+  if (typeof value !== 'object' || value === null) return value;
+  const copy = Object.create(otherRealm) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(value)) copy[k] = foreign(v);
+  return copy as T;
+};
 const start = (rows: Rows): ArrayView =>
   viewArray(rows, { value: rows }, [], new Map());
 
@@ -305,6 +321,73 @@ describe('what is no plain record or array is one value', () => {
       faultOf({ kind: 'set', next: json(value), epoch: 0, st }, own.hlc),
     ).toBeNull();
     expect(foldArrays([{ ...own, value, st }], policy).value).toBe(value);
+  });
+});
+
+describe('data of another realm', () => {
+  const value = [{ id: 1, a: 1, p: { x: 1 } }, 5];
+  const st: ArrayStamps = {
+    base: 'n',
+    origins: ['a', 'b'],
+    dots: [[0, 5, 0]],
+    places: [[[0, 'a']], [[0, 'p', 'x']]],
+    seen: [[1, 9, 0]],
+  };
+  const op = { kind: 'set', path: ['list'], next: value, epoch: 1, st };
+
+  it('is another realm here', () => {
+    const made = foreign(op);
+    expect(Object.getPrototypeOf(made.st)).not.toBe(Object.prototype);
+    expect(Object.getPrototypeOf(made.next[0])).not.toBe(Object.prototype);
+    expect(made).toEqual(op);
+  });
+
+  it('has its stamps and the places in its rows accepted', () => {
+    expect(faultOf(op, { p: 10, l: 0 })).toBeNull();
+    expect(faultOf(foreign(op), { p: 10, l: 0 })).toBeNull();
+  });
+
+  it('is an envelope that is accepted', () => {
+    const env = {
+      proto: OP_PROTO_VERSION,
+      instance: 'g',
+      origin: 'o',
+      writer: 'w',
+      version: 2,
+      hlc: { p: 10, l: 0 },
+      policyVersion: 0,
+      ops: [{ ...op, cites: [] }],
+    } as unknown as OpEnvelope;
+    expect(validateEnvelope(env)).toBeNull();
+    expect(validateEnvelope(foreign(env))).toBeNull();
+  });
+
+  it('can travel as a value, and what is not plain there cannot', () => {
+    expect(wireValueViolation(foreign(value))).toBeNull();
+    class Foo {}
+    Object.setPrototypeOf(Foo.prototype, otherRealm);
+    expect(wireValueViolation([new Foo()])).toBe('non-plain-object');
+  });
+
+  it.each(POLICIES)('folds as it does at home, by %s', (_, policy) => {
+    const rows = many(2);
+    const a = send(start(rows), setIn(rows, 0, { a: 1 }), dot('a', 1), policy);
+    const b = send(
+      start(rows),
+      setIn(rows, 0, { b: { x: 2 } }),
+      dot('b', 2),
+      policy,
+    );
+    const home = foldArrays([b, a], policy);
+    const away = foldArrays([foreign(b), foreign(a)], policy);
+    expect(home.value).toEqual([
+      { id: 0, a: 1, b: { x: 2 } },
+      { id: 1, a: 0, b: { x: 0 } },
+    ]);
+    expect(JSON.stringify(away.value)).toBe(JSON.stringify(home.value));
+    expect(JSON.stringify(writeStamps(away, dot('c', 3)))).toBe(
+      JSON.stringify(writeStamps(home, dot('c', 3))),
+    );
   });
 });
 

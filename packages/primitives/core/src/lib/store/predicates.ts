@@ -25,13 +25,24 @@ export const hasControlChar = (s: string): boolean => {
 export const isCleanId = (v: unknown): v is string =>
   typeof v === 'string' && v.length > 0 && !hasControlChar(v);
 
+/**
+ * Whether a prototype is the one a plain object has: none, this realm's `Object.prototype`, or
+ * another realm's, which a structured clone or a frame can hand over. Another realm's is told by
+ * having no prototype of its own.
+ */
+export function isPlainProto(proto: object | null): boolean {
+  return (
+    proto === Object.prototype ||
+    proto === null ||
+    Object.getPrototypeOf(proto) === null
+  );
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || isOpaque(value))
     return false;
 
-  const proto = Object.getPrototypeOf(value);
-
-  return proto === Object.prototype || proto === null;
+  return isPlainProto(Object.getPrototypeOf(value));
 }
 
 /**

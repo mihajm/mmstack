@@ -31,10 +31,16 @@ type ArrayStampsFault =
   | 'stamps-seen'
   | 'stamps-place';
 
+// a plain object of any realm: a structured clone can come back from another one, whose
+// `Object.prototype` is told by having no prototype of its own
 const isRecord = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== 'object') return false;
   const proto = Object.getPrototypeOf(v);
-  return proto === Object.prototype || proto === null;
+  return (
+    proto === Object.prototype ||
+    proto === null ||
+    Object.getPrototypeOf(proto) === null
+  );
 };
 
 /**

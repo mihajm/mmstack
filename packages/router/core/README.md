@@ -709,6 +709,25 @@ An output that fires once per swap this outlet performs, saying how it ended.
 
 `committed` and `immediate` fire after the view is actually on screen, which under a hold is well after `NavigationEnd`. For the navigation-wide answer across several (or nested) outlets, read [`injectVisualCommit`](#visual-commit) instead.
 
+#### `injectHeldBack`
+
+A signal a page reads to know that the outlet still keeps it hidden behind the page on screen. It is `true` from the moment the view is created until it is swapped in, also for everything inside that view, nested outlets included. It is `false` on a first load, for an `immediateTransition` route, for a view that is attached again, and where there is no transition outlet.
+
+```typescript
+@Component({/* ... */})
+export class UserPage {
+  private readonly heldBack = injectHeldBack();
+
+  constructor() {
+    effect(() => {
+      if (!this.heldBack()) this.tour.start();
+    });
+  }
+}
+```
+
+Call it in the routed component, or in anything rendered inside it. For the navigation as a whole, read [`injectVisualCommit`](#visual-commit).
+
 #### View Transitions
 
 The swap can be wrapped in the browser's [View Transitions API](https://developer.mozilla.org/en-US/docs/Web/API/View_Transition_API) — the old view cross-fades (or whatever your `::view-transition-*` CSS says) into the new one. Feature-detected: browsers without `document.startViewTransition` fall back to the instant swap.
@@ -717,6 +736,20 @@ The swap can be wrapped in the browser's [View Transitions API](https://develope
 
 ```html
 <mm-transition-outlet viewTransition />
+```
+
+**Decide per swap** by passing a function instead of a boolean. The outlet calls it when the swap happens, not when the navigation starts, so it can read whatever is true at that moment. Returning `false` swaps without a transition.
+
+```typescript
+@Component({
+  selector: 'app-shell',
+  imports: [TransitionRouterOutlet],
+  template: `<mm-transition-outlet [viewTransition]="animateSwap" />`,
+})
+export class AppShell {
+  protected readonly animateSwap = () =>
+    !matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
 ```
 
 **Alongside Angular's router view transitions** — wrap Angular's option with `mmRouterViewTransitions()` and it just works, no attribute needed:

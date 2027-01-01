@@ -1,5 +1,6 @@
 export { provideRouteA11y, type RouteA11yOptions } from './lib/a11y/route-a11y';
 export * from './lib/breadcrumb/public_api';
+export { injectHeldBack } from './lib/held-back';
 export * from './lib/link';
 export * from './lib/navigation-hold';
 export * from './lib/mount-switch/public_api';

@@ -17,6 +17,7 @@ import {
   type OutputEmitterRef,
   untracked,
   ViewContainerRef,
+  type WritableSignal,
 } from '@angular/core';
 import { type ActivatedRoute, RouterOutlet } from '@angular/router';
 import {
@@ -26,6 +27,7 @@ import {
   provideForwardingTransitionScope,
   type ResourceLike,
 } from '@mmstack/primitives';
+import { HeldBackViews } from './held-back';
 import { HeldRouteInjectors } from './held-route-injectors';
 import {
   heldInjectorDestroyedWarning,
@@ -91,7 +93,7 @@ export type SwapCommitEvent = {
  */
 @Directive({
   selector: 'mm-transition-outlet',
-  providers: [provideForwardingTransitionScope()],
+  providers: [provideForwardingTransitionScope(), HeldBackViews],
 })
 export class TransitionRouterOutlet extends RouterOutlet {
   private readonly forwarder =
@@ -111,6 +113,7 @@ export class TransitionRouterOutlet extends RouterOutlet {
   private readonly routerViewTransitions = inject(RouterViewTransitions);
   private readonly visualCommit = inject(VisualCommitCoordinator);
   private readonly heldInjectors = inject(HeldRouteInjectors);
+  private readonly heldBackViews = inject(HeldBackViews, { self: true });
   private readonly warnHeldInjectorDestroyed = isDevMode()
     ? heldInjectorDestroyedWarning()
     : null;
@@ -132,16 +135,20 @@ export class TransitionRouterOutlet extends RouterOutlet {
    * Tri-state: **unset** → follow the app's router-view-transitions setting (on when
    * `withViewTransitions(mmRouterViewTransitions())` is wired, off otherwise);
    * **`true`** → always animate; **`false`** → never animate.
+   *
+   * Pass a function to decide per swap: it is called when the swap happens, not when the
+   * navigation starts, and returning `false` swaps without a transition.
    */
   readonly viewTransition = input(undefined, {
-    transform: (v: boolean | string | undefined) =>
-      v === undefined ? undefined : booleanAttribute(v),
+    transform: (v: boolean | string | (() => boolean) | undefined) =>
+      v === undefined || typeof v === 'function' ? v : booleanAttribute(v),
   });
 
   /** Captured outgoing view, kept visible until the incoming view settles. */
   private held: ComponentRef<unknown> | null = null;
   private releaseHeldGuard: (() => void) | null = null;
   private hiddenIncoming: HTMLElement[] | null = null;
+  private incomingHeldBack: WritableSignal<boolean> | null = null;
   private currentEnv: EnvironmentInjector | null = null;
   /** The env each live view was activated with, so a re-attached view brings its own back. */
   private readonly envOf = new WeakMap<object, EnvironmentInjector>();
@@ -189,10 +196,15 @@ export class TransitionRouterOutlet extends RouterOutlet {
       ? new Set()
       : new Set(untracked(this.transitionScope.resources));
 
+    const hold =
+      hadHeld && route.snapshot.data?.['immediateTransition'] !== true;
+    // Before super.activateWith too: the component may read it in its constructor.
+    const heldBack = this.heldBackViews.add(route, hold);
+
     super.activateWith(route, env);
     this.envOf.set(this.component, env);
 
-    if (!hadHeld || route.snapshot.data?.['immediateTransition'] === true) {
+    if (!hold) {
       this.dropHeld();
       this.resetArm();
       this.armImmediate();
@@ -202,6 +214,7 @@ export class TransitionRouterOutlet extends RouterOutlet {
     this.routerViewTransitions.active?.skipTransition?.();
     this.hiddenIncoming = this.incomingRootNodes();
     this.setHidden(this.hiddenIncoming, true);
+    this.incomingHeldBack = heldBack;
     this.arm();
   }
 
@@ -339,8 +352,11 @@ export class TransitionRouterOutlet extends RouterOutlet {
   private commitSwap(): void {
     if (!this.held) return;
 
+    const setting = this.viewTransition();
     const useViewTransition =
-      this.viewTransition() ?? this.routerViewTransitions.enabled;
+      typeof setting === 'function'
+        ? setting()
+        : (setting ?? this.routerViewTransitions.enabled);
 
     if (
       useViewTransition &&
@@ -360,6 +376,7 @@ export class TransitionRouterOutlet extends RouterOutlet {
     if (this.hiddenIncoming) {
       this.setHidden(this.hiddenIncoming, false);
       this.hiddenIncoming = null;
+      this.incomingHeldBack?.set(false);
     }
     this.armed = false; // this arm committed — the reset below must not read it as superseded
     this.resetArm();

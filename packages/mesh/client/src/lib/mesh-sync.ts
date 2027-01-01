@@ -54,6 +54,7 @@ import {
   bootHold,
   holdsNothingOutstanding,
   judgeIncompatible,
+  bootPolicy,
   mintHeld,
   restoreEngine,
   sessionBoot,
@@ -98,6 +99,10 @@ export type MeshPeer = PresenceState;
  * `'exhausted'` (the outbox ran out of sequence numbers) or `'storage'` (a save failed, or the
  * outcome of a write is not known: it is reported neither as saved nor as lost). A first read of
  * the outbox that fails does not end the handle; see `outboxUnreadable`.
+ * `'ejected'` with the reason `'boot'`: the handle could not start. Code the boot asked raised (the
+ * raise was reported), or the saved writes could not be continued. In the second case the next boot
+ * over the same outbox ends the same way: `clearOutbox()` is the way on, and it drops the saved
+ * writes that were pending. This handle cannot list them: `conflicts` and `unstored` read empty.
  */
 export type SyncHealthStatus =
   | 'live'
@@ -120,6 +125,7 @@ export type SyncHealth = {
     | 'storage'
     | 'moved'
     | 'exhausted'
+    | 'boot'
     | (string & {});
   /** `Date.now()` of the last successful sync (welcome or applied env). */
   readonly lastSyncedAt?: number;
@@ -174,10 +180,15 @@ export type MeshSyncOptions = {
   /**
    * How local writes are diffed into ops (forwarded to `opSync`; see `DiffOpsOptions`). Absent:
    * whole-value adds, as before. A per-path `added` predicate keeps chosen collections leafy (so
-   * concurrent first writers merge) while their entries stay one atomic `set`.
+   * concurrent first writers merge) while their entries stay one atomic `set`. A predicate that throws
+   * keeps its edit from being taken up. While it throws every time, the client cannot take in the room
+   * either: it reports each try and reconnects, more slowly each time, until the predicate answers.
    */
   readonly emit?: DiffOpsOptions;
-  /** Emit-side validation, symmetric with the relay's (tripwire honesty). */
+  /**
+   * Emit-side validation, symmetric with the relay's (tripwire honesty). A rule answers and does not
+   * write the document (see `OpPolicy`).
+   */
   readonly policy?: OpPolicy;
   /** kind/claims of this principal, so a shared policy evaluates identically on both sides. */
   readonly ctx?: Omit<PrincipalCtx, 'writer'>;
@@ -210,9 +221,9 @@ export type MeshSyncOptions = {
   /** Register with the nearest transition scope so (re)connection surfaces as `pending`. */
   readonly register?: 'track' | 'suspend';
   /**
-   * Called once when the handle ends by itself (`ejected`, with the reason) and when a
-   * `clearOutbox()` ends it (`'cleared'`); never for `close()`. A callback that throws is reported
-   * and changes nothing.
+   * Called once when the handle ends by itself (`ejected`, with the reason; `'boot'` when it could
+   * not start, see {@link SyncHealthStatus}) and when a `clearOutbox()` ends it (`'cleared'`); never
+   * for `close()`. A callback that throws is reported and changes nothing.
    */
   readonly onEject?: (reason: string) => void;
   /**
@@ -335,8 +346,8 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * (immediately if it already is). Before the outbox has loaded it waits for the load. Rejects
    * with the terminal reason if the session ends while writes are outstanding or a write can no
    * longer land (`'closed'` for writes held in a boot that is closed before it connects), with
-   * `'storage'`, `'moved'` or `'exhausted'` once the outbox can no longer save, with `'cleared'`
-   * after `clearOutbox()`, and with `'schema'` when this client's data shape is older than the
+   * `'storage'`, `'moved'` or `'exhausted'` once the outbox can no longer save, with `'boot'` once
+   * the handle could not start, with `'cleared'` after `clearOutbox()`, and with `'schema'` when this client's data shape is older than the
    * room's. While a conflict is held it rejects at once with `conflict: <cause>`; a terminal reason
    * wins. A write the relay refused rejects the calls pending when its answer is saved with
    * `refused: <reason>`; a later call does not wait for it. The barrier to await before publishing
@@ -455,15 +466,25 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * The handle is frozen from then on: the store keeps working locally, but nothing is sent or
    * saved, and `acked`, `conflicts`, `unstored` and `generation` keep the value they had at close.
    * Destroying the injector closes it the same way.
+   * A close can throw, and has closed the handle all the same: every step of it runs, then the first
+   * error of application code asked on the way (`emit.added`, a merge function, a synchronous
+   * watcher) reaches the caller. When a write could not be taken up for it, `acked` reads `false` and
+   * `whenAcked()` rejects, for good. Destroying the injector reports that error instead of throwing
+   * it. A second call does nothing, and so does one made while the first runs. Do not call it from
+   * `emit.added` or a merge function: the op engine refuses to be destroyed there, so the call
+   * throws and the engine is left running over the store.
    */
   close(): void;
   /**
    * Close once `whenAcked()`, called now, settles: every write made so far is in the room, or one
    * of them can no longer land. The handle stays in the room, and keeps the outbox lock, until
    * then. The promise settles as that `whenAcked()` does, after the close: resolved when
-   * everything was acknowledged, rejected with its reason otherwise. Nothing times out: while
-   * offline it waits, so call `close()` when you have waited long enough, and the promise rejects
-   * with `'closed'`. Destroying the injector closes at once, as `close()` does.
+   * everything was acknowledged, rejected with its reason otherwise; when the close itself throws
+   * (see `close()`), it rejects with that error, and the handle is closed all the same. Nothing
+   * times out: while offline it waits, so call `close()` when you have waited long enough, and the
+   * promise rejects with `'closed'`. Destroying the injector closes at once, as `close()` does.
+   * When a write made before the call cannot be taken up because `emit.added` or a merge function
+   * throws, the call itself throws and nothing is closed: call it again.
    */
   closeWhenAcked(): Promise<void>;
 };
@@ -495,6 +516,38 @@ export const guarded = (fn: () => void): void => {
     reportThrown(error);
   }
 };
+
+/**
+ * Runs every step in order, also after one raised, then throws the first raise.
+ * @internal
+ */
+export const runEvery = (...steps: readonly (() => void)[]): void => {
+  let raised: { readonly error: unknown } | undefined;
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      raised ??= { error };
+    }
+  }
+  if (raised) throw raised.error;
+};
+
+/**
+ * The step, followed by `mark` when it raises; the step's raise stands.
+ * @internal
+ */
+export const markRaise =
+  (step: () => void, mark: () => void): (() => void) =>
+  () => {
+    try {
+      step();
+    } catch (error) {
+      runEvery(() => {
+        throw error;
+      }, mark);
+    }
+  };
 
 /**
  * Hands a `direct` frame to every listener through {@link guarded}.
@@ -684,6 +737,8 @@ export function meshSync<T extends object>(
   // ended while its load's reads were out: the waiters are answered from what the reads find
   let loadOut = false;
   let heldWrites = false;
+  // the boot took writes out of the hold and the session has not recorded them yet
+  let heldTaken = false;
   let clearing = false;
   let pendingPresence: { data: unknown } | undefined;
   // the boot's ask of the page's lock broker: ending it lets go of the lock, or stops waiting
@@ -778,41 +833,55 @@ export function meshSync<T extends object>(
 
   // The one way a handle ends. In this order, with nothing between that waits: marked ended (the
   // first ending stands), the journal closed, the lock released or its request dropped, what callers
-  // are owed settled, and only then the application told.
+  // are owed settled, and only then the application told. Every step runs, also when one raises (the
+  // read of the hold asks the application's `emit`, a synchronous watcher can throw). Only a plain
+  // close reads the hold: no other ending is ever clean.
   const end = (
     s: 'closed' | 'ejected',
     reason: string | undefined,
     storage: string | null,
   ): void => {
     if (now().ended) return;
-    put({ ended: { status: s, reason, storage } });
     const pre = !session;
-    if (pre) {
-      heldWrites = hold.written();
-      hold.drop();
-      loadOut = !!boot?.reading();
-      const { phase, stored } = now();
-      if (!loadOut)
-        put({
-          closedClean:
-            s === 'closed' &&
-            reason === undefined &&
-            !heldWrites &&
-            (phase !== 'open' ||
-              (stored !== null && holdsNothingOutstanding(stored))),
-        });
-    }
-    boot?.end();
-    releaseLock();
-    if (pre && !loadOut) answerWaiters();
-    for (const c of queuedClears.splice(0))
-      c.reject(new Error(reason ?? 'closed'));
     const cleared = s === 'closed' && reason === 'cleared';
-    for (const c of liveClears.splice(0))
-      if (cleared) c.resolve();
-      else c.reject(new Error(reason ?? 'closed'));
-    changed({ status: s, reason });
-    if (s === 'ejected' || cleared) guarded(() => opt.onEject?.(reason ?? s));
+    runEvery(
+      () => put({ ended: { status: s, reason, storage } }),
+      () => {
+        if (!pre || s !== 'closed' || reason !== undefined) return;
+        heldWrites = true; // a hold that cannot be read counts as written
+        heldWrites = heldTaken || hold.written();
+      },
+      () => {
+        if (!pre) return;
+        hold.drop();
+        loadOut = !!boot?.reading();
+        const { phase, stored } = now();
+        if (!loadOut)
+          put({
+            closedClean:
+              s === 'closed' &&
+              reason === undefined &&
+              !heldWrites &&
+              (phase !== 'open' ||
+                (stored !== null && holdsNothingOutstanding(stored))),
+          });
+      },
+      () => boot?.end(),
+      releaseLock,
+      () => {
+        if (pre && !loadOut) answerWaiters();
+        for (const c of queuedClears.splice(0))
+          c.reject(new Error(reason ?? 'closed'));
+        for (const c of liveClears.splice(0))
+          if (cleared) c.resolve();
+          else c.reject(new Error(reason ?? 'closed'));
+      },
+      () => changed({ status: s, reason }),
+      () => {
+        if (s === 'ejected' || cleared)
+          guarded(() => opt.onEject?.(reason ?? s));
+      },
+    );
   };
 
   // a handle ended while its load read: the reads are in, and the waiters answer from them
@@ -831,6 +900,9 @@ export function meshSync<T extends object>(
     answerWaiters();
   };
 
+  let isBooting = true;
+  const policy = bootPolicy(opt.policy, () => isBooting, reportThrown);
+
   // Only a write this boot could actually get admitted is sent again: recorded under this writer,
   // on the current proto and policyVersion pins (the relay rejects a stale pin per envelope), well
   // formed, and passing the local policy, checked as the session checks each write it is handed
@@ -840,13 +912,10 @@ export function meshSync<T extends object>(
     env.proto === OP_PROTO_VERSION &&
     env.writer === opt.writer &&
     env.policyVersion === policyVersion &&
-    checkEnvelope(
-      opt.policy,
-      env,
-      { ...opt.ctx, writer: opt.writer },
-      opt.room,
-      { seq: 0, empty: !!env.seed },
-    ) === null;
+    checkEnvelope(policy, env, { ...opt.ctx, writer: opt.writer }, opt.room, {
+      seq: 0,
+      empty: !!env.seed,
+    }) === null;
 
   const beginClear = (asked: Owed[]): void => {
     liveClears.push(...asked);
@@ -856,6 +925,29 @@ export function meshSync<T extends object>(
     changed();
   };
 
+  // what a boot that goes no further has built; its handle has ended already
+  const takeDown = (s = session): void =>
+    runEvery(
+      () => s?.close(),
+      () => {
+        if (!started) return;
+        destroyed = true;
+        sync.destroy();
+      },
+    );
+
+  // from here the session answers the calls made while the boot ran
+  const handOver = (): void => {
+    const s = session;
+    if (!s) return;
+    const { lost } = now();
+    for (const w of waiters.splice(0))
+      if (lost !== undefined) w.reject(new Error(lost));
+      else s.whenAcked().then(w.resolve, w.reject);
+  };
+
+  // It asks the application's code at several steps, and that code can end the handle: after each the
+  // boot goes no further, and takes down what it built.
   const initCore = (j: OpenedJournal): void => {
     const journal = j.journal;
     origin.set(j.origin);
@@ -864,7 +956,10 @@ export function meshSync<T extends object>(
         `[@mmstack/mesh] the saved outbox under "${opt.outbox?.key}" cannot be read by this build (${j.unreadable}). It is left as it is; this tab's writes are kept in memory only, as a new client, until it closes.`,
       );
     }
+    heldTaken = true; // until it is known what the hold held, it counts as written
     const heldSegments = hold.take();
+    heldTaken = heldSegments.length > 0;
+    if (now().ended) return;
     sync = opSync(source, {
       writer: opt.writer,
       origin: j.origin,
@@ -884,7 +979,9 @@ export function meshSync<T extends object>(
       },
     });
     started = true;
+    if (now().ended) return takeDown();
     const dropped = judgeIncompatible(journal, sendable);
+    if (now().ended) return takeDown();
     if (dropped > 0) {
       put({ droppedOffline: dropped });
       if (isDevMode()) {
@@ -896,10 +993,11 @@ export function meshSync<T extends object>(
     const stop = journal.ended();
     if (stop !== null) {
       const word = stop.kind === 'cleared' ? 'storage' : stop.kind;
-      end('ejected', word, word);
+      runEvery(() => end('ejected', word, word), takeDown);
       return;
     }
     const observed = restoreEngine(sync, journal);
+    if (now().ended) return takeDown();
     // set once this session ends: only then are the links riding on its port retired
     let sessionEnded = false;
     session = meshSession({
@@ -909,7 +1007,7 @@ export function meshSync<T extends object>(
       sync,
       journal,
       policies: opt.policies,
-      policy: opt.policy,
+      policy,
       ctx: opt.ctx,
       policyVersion,
       schemaVersion: opt.schemaVersion,
@@ -979,13 +1077,18 @@ export function meshSync<T extends object>(
     });
     put({ phase: 'run' });
     // a write changes `acked`, also one made after the session ended
-    sync.subscribe(() => changed());
+    sync.subscribe(() => guarded(() => changed()));
     refresh();
-    mintHeld(sync, observed, heldSegments, session.recordTogether);
     const s = session;
-    for (const w of waiters.splice(0)) s.whenAcked().then(w.resolve, w.reject);
-    if (now().ended) return;
+    if (!now().ended) mintHeld(sync, observed, heldSegments, s.recordTogether);
+    isBooting = false;
+    if (now().ended) {
+      if (heldTaken) untaken(); // the session recorded none of them
+      return takeDown();
+    }
+    heldTaken = false;
     if (queuedClears.length) {
+      handOver(); // a wait that nothing holds back resolves before the clear discards
       beginClear(queuedClears.splice(0));
       return;
     }
@@ -1099,24 +1202,44 @@ export function meshSync<T extends object>(
     settleAttempt(a, false, 'closed');
   };
 
-  const teardown = (): void => {
-    appClosed = true;
-    if (session) {
+  // what the close could not take up is outstanding for good, under the first ending's reason
+  const untaken = (): void => changed({ lost: now().lost ?? waitReason() });
+
+  const closeAll = (): void => {
+    const s = session;
+    runEvery(
       // a write made this tick reaches the journal, so the close can hand it to storage
-      if (!destroyed) sync.flush();
-      refresh();
-      frozen = true;
-      // the coordinator runs inside, unless the session has ended already
-      session.close();
-    } else end('closed', undefined, null);
-    endAttempt();
-    if (started && !destroyed) {
-      destroyed = true;
-      sync.destroy();
-    }
+      markRaise(() => {
+        if (s) sync.flush();
+      }, untaken),
+      refresh,
+      () => {
+        if (s) frozen = true;
+      },
+      () => {
+        // the coordinator runs inside, unless the session has ended already
+        if (s) s.close();
+        else end('closed', undefined, null);
+      },
+      endAttempt,
+      markRaise(() => {
+        if (!started) return;
+        destroyed = true; // also when the replica refuses to end: no answer flushes it again
+        sync.destroy();
+      }, untaken),
+    );
   };
 
-  injector.get(DestroyRef).onDestroy(teardown);
+  // Entered once, also by a close made inside it. Every step runs, then the first raise is thrown.
+  const teardown = (): void => {
+    if (appClosed) return;
+    appClosed = true;
+    // `emit` may be asked by a computed (`acked` before the boot), where no signal can be written
+    untracked(closeAll);
+  };
+
+  // a throw out of a destroy hook would stop the hooks after it, and nobody there can catch it
+  injector.get(DestroyRef).onDestroy(() => guarded(teardown));
 
   // Load the outbox's journal (or a memory one), then boot under its origin. The coordinator ends
   // the boot; after every await the boot asks whether the handle has ended, and does nothing more if
@@ -1154,9 +1277,12 @@ export function meshSync<T extends object>(
     memory = read.memory;
     changed({ stored: read.stored, phase: 'open' });
     if (untracked(acked)) for (const w of waiters.splice(0)) w.resolve();
+    if (now().ended) return; // that read asks the application's `emit`, which can close
     const j = b.open();
+    // the boot can end before it waits for the first record
+    j.born.catch(() => undefined);
     handle = j.journal;
-    j.journal.onChange(() => changed());
+    j.journal.onChange(() => guarded(() => changed()));
     changed();
     try {
       await j.born;
@@ -1167,14 +1293,36 @@ export function meshSync<T extends object>(
     }
     if (now().ended) return;
     initCore(j);
+    handOver();
   };
+
+  // A raise of the boot ends the handle, unless it has ended already: then that ending stands. The
+  // session is let go first, as it never heard of the raise and could answer that all is saved.
+  const bootFailed = (error: unknown): void => {
+    const s = session;
+    if (!now().ended) session = undefined;
+    guarded(() =>
+      runEvery(
+        () => end('ejected', 'boot', null),
+        () => reportThrown(error),
+        () => {
+          if (session && heldTaken) untaken();
+        },
+        () => takeDown(s),
+        handOver,
+      ),
+    );
+  };
+
+  const startBoot = (durable: boolean): void =>
+    void runBoot(durable).catch(bootFailed);
 
   const beginConnect = (): void => {
     if (now().ended) return;
     put({ phase: 'lock' });
     // the lock and the outbox's read hold the boot
     hold.start();
-    if (!opt.outbox) return void runBoot(false);
+    if (!opt.outbox) return startBoot(false);
     const mode = opt.outbox.crossTab ?? 'queue';
     if (mode === 'off') {
       if (isDevMode()) {
@@ -1182,7 +1330,7 @@ export function meshSync<T extends object>(
           `[@mmstack/mesh] outbox crossTab:"off" runs without a lock: every tab that opens the key "${opt.outbox.key}" writes as the same client. Storage keeps the outbox whole, but when two tabs use it at once one of them ends ejected with the reason 'moved'. Make sure only one tab uses this key at a time.`,
         );
       }
-      return void runBoot(true);
+      return startBoot(true);
     }
     const locks = globalThis.navigator?.locks;
     if (!locks) {
@@ -1191,7 +1339,7 @@ export function meshSync<T extends object>(
           `[@mmstack/mesh] outbox crossTab:"${mode}" needs the Web Locks API (navigator.locks), unavailable here: running WITHOUT a lock ('queue' and 'ephemeral' both own the slot). Storage keeps the outbox whole, but two tabs sharing this key end one of them ejected with the reason 'moved'; coordinate ownership yourself, or set crossTab:"off" to silence this.`,
         );
       }
-      return void runBoot(true);
+      return startBoot(true);
     }
     // a granted lock is held until the ending (or a fallback to memory) ends the ask
     let waited = false;
@@ -1200,12 +1348,12 @@ export function meshSync<T extends object>(
       granted: () => {
         if (now().ended) return;
         if (waited) setStatus('connecting');
-        void runBoot(true);
+        startBoot(true);
       },
       // another tab (or another handle of this page) owns the outbox
       refused: () => {
         if (now().ended || booting) return;
-        if (mode === 'ephemeral') return void runBoot(false);
+        if (mode === 'ephemeral') return startBoot(false);
         waited = true;
         setStatus('waiting');
       },
@@ -1213,7 +1361,7 @@ export function meshSync<T extends object>(
       broken: () => {
         if (now().ended || booting) return;
         if (waited) setStatus('connecting');
-        void runBoot(true);
+        startBoot(true);
       },
     });
     if (now().ended) endAsk();
@@ -1226,7 +1374,8 @@ export function meshSync<T extends object>(
       .then(
         () => beginConnect(),
         () => beginConnect(),
-      );
+      )
+      .catch(bootFailed);
   } else {
     beginConnect();
   }
@@ -1327,10 +1476,7 @@ export function meshSync<T extends object>(
       appliedFrontier: () => (started ? sync.appliedFrontier() : {}),
     },
     close: teardown,
-    closeWhenAcked: () =>
-      whenAcked().finally(() => {
-        if (!appClosed) teardown();
-      }),
+    closeWhenAcked: () => whenAcked().finally(teardown),
   };
   probes.set(ref, { changed: state, reason: () => now().reason });
   return ref;

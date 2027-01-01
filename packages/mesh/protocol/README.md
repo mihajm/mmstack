@@ -169,6 +169,15 @@ const policy = pathPrefixAcl([
 `pathPrefixAcl` grants write access by path prefix, and can discriminate by principal, so an
 agent peer can be given a narrower surface than a human. It denies every path that no rule
 grants. For richer rules, write your own `OpPolicy` with `canWrite` and `validate`.
+
+A rule that throws (a lookup that timed out, say) has not answered. The write is not let in, and the
+error goes to `onPolicyError`, or to `console.error` without it. A throw of `canWrite`, `validate` or
+`canMigrate` ejects the connection the write came on and nothing else, whatever `ejection` says: the
+writer is not banned, their other connections stay, and `onViolation` hears of it with the detail
+`'threw'`. The client keeps the write if it has an outbox: after a reload it is sent again and judged
+again, so a rule that throws for a write each time ejects that client at each start. A throw of
+`canBump` refuses the write as a denial does.
+
 Schema-aware validation (deriving a policy from your data model) composes on top and stays in
 your codebase, not here.
 

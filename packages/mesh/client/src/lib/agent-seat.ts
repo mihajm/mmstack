@@ -29,7 +29,9 @@ import {
 import {
   deliverGuarded,
   guarded,
+  markRaise,
   reportThrown,
+  runEvery,
   type SeatSync,
 } from './mesh-sync';
 import {
@@ -45,6 +47,7 @@ import {
   bootHold,
   holdsNothingOutstanding,
   judgeIncompatible,
+  bootPolicy,
   mintHeld,
   restoreEngine,
   sessionBoot,
@@ -121,14 +124,18 @@ export type AgentSeatOptions = {
   /**
    * How the seat's writes are diffed into ops (forwarded to its `opSync`; see `DiffOpsOptions`).
    * Absent: whole-value adds, as before. A per-path `added` predicate keeps chosen collections
-   * leafy while each entry stays one atomic `set` (the whole-entry law the relay holds agents to).
+   * leafy while each entry stays one atomic `set` (the whole-entry law the relay holds agents to). A
+   * predicate that throws keeps its edit from being taken up. While it throws every time, the seat
+   * cannot take in the room either: it reports each try and reconnects, more slowly each time, until
+   * the predicate answers.
    */
   readonly emit?: DiffOpsOptions;
   /**
    * Emit-side validation, symmetric with the relay's — an optimization, not the
    * enforcement (the relay validates every envelope regardless). A violating write is
    * never sent and ejects the seat exactly as the relay would have; the refused value
-   * stays visible in the local replica for post-mortem, and `stableSnapshot` is `null`.
+   * stays visible in the local replica for post-mortem, and `stableSnapshot` is `null`. A rule
+   * answers and does not write the document (see `OpPolicy`).
    */
   readonly policy?: OpPolicy;
   /** kind/claims of this principal (e.g. `{ kind: 'agent' }`), for policy evaluation. */
@@ -155,7 +162,8 @@ export type AgentSeatOptions = {
   readonly context?: toStoreOptions;
   /**
    * Called once when the seat ends by itself (`ejected`, with the reason, an outdated data shape
-   * included) and when a `clearOutbox()` ends it (`'cleared'`); never for `close()`. It is called
+   * included; `'boot'` when the seat could not start, because code the start asked raised, and the
+   * raise was reported) and when a `clearOutbox()` ends it (`'cleared'`); never for `close()`. It is called
    * last: the seat has ended and every clear it owed has settled, so inside it `status()`,
    * `peers()`, `acked()` and `whenAcked()` answer as they do after it (`'ejected'`, or `'closed'`
    * after a clear). A callback that throws is reported and changes nothing.
@@ -274,14 +282,23 @@ export type AgentSeat<T extends object> = {
    * they answer once its journal has been read: with nothing written, `acked()` reads `true` and
    * `whenAcked()` resolves; until then `acked()` is `false` and `whenAcked()` waits.
    * A write made in the same tick is never sent: to send it first, use `closeWhenAcked()`.
+   * A close can throw, and has closed the seat all the same: every step of it runs, then the first
+   * error of application code asked on the way (`emit.added`, a merge function) reaches the caller.
+   * When a write could not be taken up for it, `acked()` reads `false` and `whenAcked()` rejects, for
+   * good. A second call does nothing, and so does one made while the first runs. Do not call it from
+   * `emit.added` or a merge function: the op engine refuses to be destroyed there, so the call
+   * throws and the engine is left running over the replica.
    */
   close(): void;
   /**
    * Close once `whenAcked()`, called now, settles: every write made so far is in the room, or one
    * of them can no longer land. The seat stays in the room until then. The promise settles as that
    * `whenAcked()` does, after the close: resolved when everything was acknowledged, rejected with
-   * its reason otherwise. Nothing times out: against a relay that never answers, call `close()`
-   * when you have waited long enough, and the promise rejects with `'closed'`.
+   * its reason otherwise; when the close itself throws (see `close()`), it rejects with that error,
+   * and the seat is closed all the same. Nothing times out: against a relay that never answers, call
+   * `close()` when you have waited long enough, and the promise rejects with `'closed'`.
+   * When a write made before the call cannot be taken up because `emit.added` or a merge function
+   * throws, the call itself throws and nothing is closed: call it again.
    */
   closeWhenAcked(): Promise<void>;
 };
@@ -319,6 +336,8 @@ export function agentSeat<T extends object>(
   let welcomed = false;
   // permanent states only: each makes the doc hold writes the room will never sequence
   let lostWrites = false;
+  // why, when what was written could not be taken up: `whenAcked()` rejects with it for good
+  let untakenFor: string | undefined;
   let rejectedFor: string | undefined;
   let closed = false;
   // the answer at close: from the session's view, or, closed before the start, from the read
@@ -337,6 +356,8 @@ export function agentSeat<T extends object>(
   // the session's ending, once the seat has one: the first ending stands
   let ended: { status: 'closed' | 'ejected'; reason?: string } | null = null;
   let boot: SessionBoot | undefined;
+  // the start took writes out of the hold and the session has not recorded them yet
+  let heldTaken = false;
 
   let sync: OpSync<T> | undefined;
   let session: MeshSession | undefined;
@@ -354,6 +375,9 @@ export function agentSeat<T extends object>(
     if (session?.hasUnacked()) lostWrites = true; // no echo can arrive for them now
     boot?.end();
     const cleared = status === 'closed' && reason === 'cleared';
+    // asked before the start, and the seat ended before it got to them
+    for (const c of clearAtBoot.splice(0))
+      c.reject(new Error(reason ?? 'closed'));
     for (const c of liveClears.splice(0))
       if (cleared) c.resolve();
       else c.reject(new Error(reason ?? 'closed'));
@@ -368,6 +392,9 @@ export function agentSeat<T extends object>(
     void (session as MeshSession).clear().catch(() => undefined);
   };
 
+  let isBooting = true;
+  const policy = bootPolicy(opt.policy, () => isBooting, reportThrown);
+
   // a write the seat holds is sent only if this build can get it admitted (a memory journal
   // restores nothing, so this judges nothing; it keeps the boot the same as `meshSync`'s)
   const sendable = (env: OpEnvelope): boolean =>
@@ -375,25 +402,59 @@ export function agentSeat<T extends object>(
     env.proto === OP_PROTO_VERSION &&
     env.writer === opt.writer &&
     env.policyVersion === policyVersion &&
-    checkEnvelope(
-      opt.policy,
-      env,
-      { ...opt.ctx, writer: opt.writer },
-      opt.room,
-      { seq: 0, empty: !!env.seed },
-    ) === null;
+    checkEnvelope(policy, env, { ...opt.ctx, writer: opt.writer }, opt.room, {
+      seq: 0,
+      empty: !!env.seed,
+    }) === null;
+
+  // what was written and not taken up is outstanding for good, under the first ending's reason
+  const untaken = (): void => {
+    lostWrites = true;
+    untakenFor ??= ended?.reason ?? ended?.status ?? 'closed';
+  };
+
+  // what a start that goes no further has built
+  const takeDown = (s: MeshSession | undefined): void =>
+    runEvery(
+      () => s?.close(),
+      () => sync?.destroy(),
+    );
+
+  // A raise of the start ends the seat, unless it has ended already: then that ending stands. The
+  // session is let go first, as it never heard of the raise and could answer that all is the room's.
+  const startFailed = (error: unknown, answerClosed: () => void): void => {
+    const s = session;
+    const first = !ended && !closed;
+    if (first) {
+      session = undefined;
+      bootFailure = 'boot';
+      closed = true;
+      lostWrites = true;
+    } else if (heldTaken) untaken();
+    answerClosed();
+    guarded(() =>
+      runEvery(
+        () => {
+          if (first) end('ejected', 'boot');
+        },
+        () => reportThrown(error),
+        () => takeDown(s),
+      ),
+    );
+  };
 
   const start = async (): Promise<void> => {
     const b = sessionBoot(undefined, {}, opt.originPrefix);
     boot = b;
     let read: BootRead | undefined;
     let opened: BootOpen;
-    // closed before the start: answered from the read, and nothing is written
+    // ended before the start is done: with no session to ask, answered from the read
     const answerClosed = (): void => {
-      frozenAcked ??=
-        !lostWrites &&
-        read?.stored != null &&
-        holdsNothingOutstanding(read.stored);
+      if (!session)
+        frozenAcked ??=
+          !lostWrites &&
+          read?.stored != null &&
+          holdsNothingOutstanding(read.stored);
       markBooted();
     };
     try {
@@ -421,8 +482,26 @@ export function agentSeat<T extends object>(
       markBooted();
       return;
     }
+    try {
+      begin(opened, answerClosed);
+    } catch (e: unknown) {
+      startFailed(e, answerClosed);
+    }
+  };
+
+  // It asks the application's code at several steps, and that code can close the seat: after each the
+  // start goes no further, and takes down what it built.
+  const begin = (opened: BootOpen, answerClosed: () => void): void => {
     const journal = opened.journal;
+    heldTaken = true; // until it is known what the hold held, it counts as written
     const held = hold.take();
+    heldTaken = held.length > 0;
+    const stopped = (): void => {
+      if (heldTaken) untaken(); // the session recorded none of them
+      answerClosed();
+      takeDown(session);
+    };
+    if (closed) return stopped();
     const engine = opSync(root as never, {
       writer: opt.writer,
       origin: opened.origin,
@@ -438,6 +517,7 @@ export function agentSeat<T extends object>(
       },
     }) as OpSync<T>;
     sync = engine;
+    if (closed) return stopped();
     judgeIncompatible(journal, sendable);
     const observed = restoreEngine(engine, journal);
     const s = meshSession({
@@ -447,7 +527,7 @@ export function agentSeat<T extends object>(
       sync: engine,
       journal,
       policies: opt.policies,
-      policy: opt.policy,
+      policy,
       ctx: opt.ctx,
       policyVersion,
       schemaVersion: opt.schemaVersion,
@@ -479,8 +559,10 @@ export function agentSeat<T extends object>(
     session = s;
     refresh();
     mintHeld(engine, observed, held, s.recordTogether);
+    isBooting = false;
+    if (ended || closed) return stopped();
+    heldTaken = false;
     markBooted();
-    if (ended) return;
     if (clearAtBoot.length) {
       const asked = clearAtBoot;
       clearAtBoot = [];
@@ -498,7 +580,10 @@ export function agentSeat<T extends object>(
 
   const diverged = (): boolean =>
     lostWrites || rejectedFor !== undefined || closed;
-  const flush = (): void => sync?.flush();
+  // a replica that refused to end at the close still runs: no answer flushes it again
+  const flush = (): void => {
+    if (!closed) sync?.flush();
+  };
 
   // read from the session at each call: after an ending nothing notifies a change
   const acked = (): boolean => {
@@ -514,6 +599,7 @@ export function agentSeat<T extends object>(
     if (rejectedFor !== undefined)
       return Promise.reject(new Error(rejectedFor));
     if (wiped) return Promise.reject(new Error('cleared'));
+    if (untakenFor !== undefined) return Promise.reject(new Error(untakenFor));
     if (session) return session.whenAcked();
     if (bootFailure !== undefined)
       return Promise.reject(new Error(bootFailure));
@@ -527,24 +613,33 @@ export function agentSeat<T extends object>(
     return booted.then(whenAcked);
   };
 
+  // Entered once, also by a close made inside it. Every step runs, then the first raise is thrown.
   const close = (): void => {
     if (closeCalled) return;
     closeCalled = true;
-    flush(); // a write made this tick is part of what the seat wrote
-    if (bootFailure !== undefined) frozenAcked = acked();
-    else if (!session) {
-      if (hold.written()) {
-        frozenAcked = false;
-        lostWrites = true; // the held writes were never recorded
-      }
-      hold.drop();
-      for (const a of clearAtBoot.splice(0)) a.reject(new Error('closed'));
-      boot?.end();
-    }
-    frozen = true;
-    closed = true; // sync is destroyed below: later writes are unwatched, so no more proofs
-    session?.close();
-    sync?.destroy();
+    const held = !session && bootFailure === undefined;
+    runEvery(
+      markRaise(flush, untaken), // a write made this tick is part of what the seat wrote
+      () => {
+        if (bootFailure !== undefined) frozenAcked = acked();
+      },
+      // held writes were never recorded; a hold that cannot be read counts as written
+      markRaise(() => {
+        if (held && hold.written()) untaken();
+      }, untaken),
+      () => {
+        if (!held) return;
+        hold.drop();
+        for (const a of clearAtBoot.splice(0)) a.reject(new Error('closed'));
+        boot?.end();
+      },
+      () => {
+        frozen = true;
+        closed = true; // sync is destroyed below: later writes are unwatched, so no more proofs
+      },
+      () => session?.close(),
+      markRaise(() => sync?.destroy(), untaken),
+    );
   };
 
   return {

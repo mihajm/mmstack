@@ -287,22 +287,26 @@ describe('MeshConflict.reauthor: a raise after the document took the write', () 
     expect(out.shown).toBe('mine');
   });
 
-  it.fails('a watcher raises: the write is never stored or sent with its conflict unanswered', async () => {
+  it('a watcher raises: the write is stored with its answer and sent once, never without it', async () => {
     const out = await reauthorWatched(true);
     expect(out.unanswered).toEqual([]);
+    expect(out.storedOnce).toBe(true);
+    expect(out.sent).toBe(1);
   });
 });
 
 describe('MeshSession.recordTogether: a flush that raises', () => {
-  it('the flush of the group raises, the one after it does not: the write is never stored or sent', async () => {
+  it('the flush of the group raises, the one after it does not: the write is stored, and sent once', async () => {
     const out = await groupRaising(1);
-    expect(out.ordinary).toEqual([]);
+    expect(out.ordinary).toContain('stored');
+    expect(out.ordinary.filter((x) => x === 'sent')).toEqual(['sent']);
     expect(out.raised).toBe('the emit option raised');
     expect(out.unasked).toBe(0);
   });
 
-  it.fails('both flushes raise: the write is never stored or sent by a later flush', async () => {
+  it('both flushes raise: the edit has no number yet, and a later flush sends it once', async () => {
     const out = await groupRaising(2);
-    expect(out.ordinary).toEqual([]);
+    expect(out.ordinary).toContain('stored');
+    expect(out.ordinary.filter((x) => x === 'sent')).toEqual(['sent']);
   });
 });

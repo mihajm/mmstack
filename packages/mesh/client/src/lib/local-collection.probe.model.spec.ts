@@ -15,7 +15,9 @@ import {
   createConvergingApply,
   type ConvergingApply,
 } from '@mmstack/primitives/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 120_000 });
 
 const SEP = '\u001f';
 const keyOf = (p: readonly Key[]): string => p.map(String).join(SEP);

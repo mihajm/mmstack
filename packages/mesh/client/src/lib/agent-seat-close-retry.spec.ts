@@ -1,14 +1,16 @@
 /**
- * Pins that a seat can still be closed after a `close()` that threw. The raise comes from the seat's
- * `emit.added` option: the flush at the start of `close()` asks it about a record the last write
- * added, and a raise there leaves that write pending.
+ * Pins that a seat's `close()` runs all of its steps when one raises, then throws the first raise,
+ * and that what the close could not take up reads outstanding for good. The raise comes from the
+ * seat's `emit.added` option (asked by the closing flush, and before the start by the read of the
+ * writes held since the seat was made) or from the transport's `close()`. Each script also runs
+ * with nothing raising. `closeWhenAcked()` is covered for a raise before its wait and one after it.
  *
- * Not covered: whether the pending write reaches the room when time passes between the two calls,
- * and `closeWhenAcked()`.
+ * Not covered: a write policy that raises, and what becomes of the replica after a `close()` made by
+ * `emit.added` itself outside a close, where the replica refuses to end.
  */
-import { createRelay } from '@mmstack/mesh-protocol';
+import { createRelay, type ServerMsg } from '@mmstack/mesh-protocol';
 import { agentSeat, type AgentSeatOptions } from './agent-seat';
-import { directTransport } from './transport';
+import { directTransport, type MeshTransportFactory } from './transport';
 
 type Doc = { title: string; items: Record<string, { n: number }> };
 const initial = (): Doc => ({ title: 'init', items: {} });
@@ -101,7 +103,299 @@ describe('agentSeat: close() called again', () => {
     expect((await closeTwice(true)).raised).toBe('the emit option raised');
   });
 
-  it.fails('after a close() that threw: the seat is closed, and its last write reads outstanding', async () => {
+  it('after a close() that threw: the seat is closed, and its last write reads outstanding', async () => {
     await expectClosed(await closeTwice(true));
+  });
+});
+
+const failure = (fn: () => unknown): string | undefined => {
+  try {
+    fn();
+    return undefined;
+  } catch (error) {
+    return (error as Error).message;
+  }
+};
+
+/** Runs `fn` with the global `reportError` recording, and returns the messages it was given. */
+const reportedIn = async (fn: () => Promise<void>): Promise<string[]> => {
+  const g = globalThis as { reportError?: (e: unknown) => void };
+  const prev = Object.getOwnPropertyDescriptor(g, 'reportError');
+  const seen: string[] = [];
+  Object.defineProperty(g, 'reportError', {
+    configurable: true,
+    writable: true,
+    value: (e: unknown) => void seen.push((e as Error).message),
+  });
+  try {
+    await fn();
+  } finally {
+    if (prev) Object.defineProperty(g, 'reportError', prev);
+    else delete g.reportError;
+  }
+  return seen;
+};
+
+const RAISE = 'the emit option raised';
+
+/** A seat whose emit option, transport and ending the test steers, and a peer that sees its room. */
+function world() {
+  const relay = createRelay();
+  const on = {
+    /** Run once, by the next call of `emit.added`. */
+    added: undefined as (() => void) | undefined,
+    transportClose: undefined as (() => void) | undefined,
+    eject: undefined as (() => void) | undefined,
+    canWrite: true,
+  };
+  let asked = 0;
+  let deliver: ((m: ServerMsg) => void) | undefined;
+  const base = directTransport(relay, { writer: 'a' });
+  const transport: MeshTransportFactory = () => {
+    const t = base();
+    return {
+      send: (m) => t.send(m),
+      onMessage: (cb) => {
+        deliver = cb;
+        return t.onMessage(cb);
+      },
+      onClose: (cb) => t.onClose(cb),
+      close: () => {
+        t.close();
+        on.transportClose?.();
+      },
+    };
+  };
+  const seat = agentSeat<Doc>(initial(), {
+    room: 'c',
+    writer: 'a',
+    transport,
+    emit: {
+      added: () => {
+        asked++;
+        const run = on.added;
+        on.added = undefined;
+        run?.();
+        return 'whole';
+      },
+    },
+    policy: { canWrite: () => on.canWrite },
+    onEject: () => on.eject?.(),
+  });
+  const peer = agentSeat<Doc>(initial(), {
+    room: 'c',
+    writer: 'b',
+    transport: directTransport(relay, { writer: 'b' }),
+  });
+  const put = (key: string): void =>
+    seat.doc.items.set({ ...seat.snapshot().items, [key]: { n: 1 } });
+  return {
+    seat,
+    on,
+    put,
+    raiseNext: () => {
+      on.added = () => {
+        throw new Error(RAISE);
+      };
+    },
+    push: (m: ServerMsg) => deliver?.(m),
+    /** What the closed seat answers, and whether anything of it still runs. */
+    after: async () => {
+      const status = seat.status();
+      const acked = seat.acked();
+      const waited = await outcome(seat.whenAcked());
+      const stable = seat.stableSnapshot() !== null;
+      peer.write(() => peer.doc.title.set('from-b'));
+      await settle();
+      const received = seat.snapshot().title === 'from-b';
+      const before = asked;
+      put('late');
+      await settle();
+      const watched = asked > before;
+      const sent = Object.keys(peer.snapshot().items);
+      peer.close();
+      return { status, acked, waited, stable, received, watched, sent };
+    },
+  };
+}
+
+const LOST = {
+  status: 'closed',
+  acked: false,
+  waited: 'closed',
+  stable: false,
+  received: false,
+  watched: false,
+  sent: [],
+};
+
+describe('agentSeat: a close completes when a step of it raises', () => {
+  for (const raises of [false, true]) {
+    const name = raises ? 'raises' : 'does not raise (control)';
+
+    it(`the closing flush ${name}: closed, the last write reads outstanding`, async () => {
+      const w = world();
+      await settle();
+      w.put('k');
+      if (raises) w.raiseNext();
+      expect(failure(() => w.seat.close())).toBe(raises ? RAISE : undefined);
+      expect(await w.after()).toEqual(LOST);
+    });
+
+    it(`closed before the start, the read of the held writes ${name}: closed, they read outstanding`, async () => {
+      const w = world();
+      w.put('k');
+      const waiter = outcome(w.seat.whenAcked());
+      if (raises) w.raiseNext();
+      expect(failure(() => w.seat.close())).toBe(raises ? RAISE : undefined);
+      expect(w.seat.status()).toBe('closed');
+      expect(w.seat.acked()).toBe(false);
+      await settle();
+      expect(await waiter).toBe('closed');
+      expect(await w.after()).toEqual(LOST);
+    });
+
+    it(`the transport's close() ${name}: a promise already out rejects, and the raise is reported`, async () => {
+      const w = world();
+      await settle();
+      w.put('k');
+      let waiter = 'pending';
+      void outcome(w.seat.whenAcked()).then((v) => (waiter = v));
+      let wait = 'pending';
+      void outcome(w.seat.closeWhenAcked()).then((v) => (wait = v));
+      if (raises)
+        w.on.transportClose = () => {
+          throw new Error('the transport raised');
+        };
+      let raised: string | undefined;
+      const reported = await reportedIn(async () => {
+        raised = failure(() => w.seat.close());
+        await settle();
+      });
+      expect({ waiter, wait }).toEqual({ waiter: 'closed', wait: 'closed' });
+      expect(raised).toBeUndefined();
+      expect(reported).toEqual(raises ? ['the transport raised'] : []);
+      expect(await w.after()).toMatchObject({ status: 'closed', acked: false });
+    });
+
+    it(`ejected before a close whose flush ${name}: the ending's status and reason stand`, async () => {
+      const w = world();
+      await settle();
+      w.push({ t: 'eject', room: 'c', writer: 'a', reason: 'kicked' });
+      await settle();
+      expect(w.seat.status()).toBe('ejected');
+      expect(w.seat.acked()).toBe(true);
+      w.put('k');
+      if (raises) w.raiseNext();
+      expect(failure(() => w.seat.close())).toBe(raises ? RAISE : undefined);
+      expect(await w.after()).toEqual({
+        ...LOST,
+        status: 'ejected',
+        waited: 'kicked',
+      });
+    });
+
+    it(`cleared before a close whose flush ${name}: the ending's status and reason stand`, async () => {
+      const w = world();
+      await settle();
+      await w.seat.clearOutbox();
+      w.put('k');
+      if (raises) w.raiseNext();
+      expect(failure(() => w.seat.close())).toBe(raises ? RAISE : undefined);
+      expect(await w.after()).toEqual({ ...LOST, waited: 'cleared' });
+    });
+
+    it(`closeWhenAcked(), its first flush ${name}: a raise closes nothing, and a later call sends and closes`, async () => {
+      const w = world();
+      await settle();
+      w.put('k');
+      if (raises) {
+        w.raiseNext();
+        expect(failure(() => w.seat.closeWhenAcked())).toBe(RAISE);
+        expect(w.seat.status()).toBe('live');
+      }
+      expect(await outcome(w.seat.closeWhenAcked())).toBe('resolved');
+      expect(await w.after()).toEqual({
+        ...LOST,
+        acked: true,
+        waited: 'resolved',
+        sent: ['k'],
+      });
+    });
+
+    it(`closeWhenAcked(), the close after its wait ${name}: the promise tells it, and the seat is closed`, async () => {
+      const w = world();
+      await settle();
+      const closing = outcome(w.seat.closeWhenAcked());
+      w.put('k');
+      if (raises) w.raiseNext();
+      expect(await closing).toBe(raises ? RAISE : 'resolved');
+      expect(await w.after()).toEqual(LOST);
+    });
+  }
+
+  it('a close() made by the emit option inside the closing flush does nothing, and the outer one completes', async () => {
+    const w = world();
+    await settle();
+    w.put('k');
+    let inner: string | undefined = 'not called';
+    w.on.added = () => (inner = failure(() => w.seat.close()));
+    expect(failure(() => w.seat.close())).toBeUndefined();
+    expect(inner).toBeUndefined();
+    expect(await w.after()).toEqual(LOST);
+  });
+
+  it('a close() made by onEject inside the closing flush does nothing, and the outer one completes', async () => {
+    const w = world();
+    await settle();
+    w.put('k');
+    w.on.canWrite = false;
+    let inner: string | undefined = 'not called';
+    w.on.eject = () => (inner = failure(() => w.seat.close()));
+    expect(failure(() => w.seat.close())).toBeUndefined();
+    expect(inner).toBeUndefined();
+    expect(await w.after()).toEqual({
+      ...LOST,
+      status: 'ejected',
+      waited: 'can-write',
+    });
+  });
+
+  it('a close() the replica refuses to end in: closed, and the write being taken up reads outstanding', async () => {
+    const w = world();
+    await settle();
+    w.put('k');
+    let inner: string | undefined;
+    w.on.added = () => (inner = failure(() => w.seat.close()));
+    w.seat.acked();
+    expect(inner).toContain('destroy was called by code that is only asked');
+    expect({
+      status: w.seat.status(),
+      acked: w.seat.acked(),
+      waited: await outcome(w.seat.whenAcked()),
+      stable: w.seat.stableSnapshot(),
+    }).toEqual({
+      status: 'closed',
+      acked: false,
+      waited: 'closed',
+      stable: null,
+    });
+  });
+
+  it('after a close() the replica refused to end in, no answer asks the emit option again', async () => {
+    const w = world();
+    await settle();
+    w.put('k');
+    w.on.added = () => void failure(() => w.seat.close());
+    w.seat.acked();
+    w.put('k2');
+    w.raiseNext();
+    const raised = [
+      failure(() => w.seat.acked()),
+      failure(() => void outcome(w.seat.whenAcked())),
+      failure(() => w.seat.stableSnapshot()),
+    ];
+    w.on.added = undefined;
+    expect(raised).toEqual([undefined, undefined, undefined]);
   });
 });

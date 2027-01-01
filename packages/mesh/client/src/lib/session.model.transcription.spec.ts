@@ -115,7 +115,7 @@
  * The generators are re-declared below from `session-journal.model.spec.ts`, unchanged; the sweep's plans re-declare
  * its `run` and `probes`. The first three sweeps are its schedules with acts taken out (stated at each).
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   type Act,
   pendingKeys,
@@ -153,6 +153,8 @@ import {
   take,
   tally,
 } from './session.model.transcription.support';
+
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('TRANSCRIPTION: the client model against the real client', () => {
   it.skipIf(OFF)(

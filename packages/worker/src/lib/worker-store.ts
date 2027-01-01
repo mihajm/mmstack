@@ -29,6 +29,7 @@ import {
   generateId,
   UNKNOWN_FRONTIER,
   type IsWritableKey,
+  type EnvelopeOf,
   type StoreFrontier,
   type StoreKeys,
   type StoreValueOf,
@@ -41,6 +42,7 @@ import {
   WorkerWriteRefusedError,
   type WorkerRef,
 } from './connect-worker';
+import { runEach } from './run-each';
 
 // An injector-free opLog driver (schedules emission off the microtask queue via `createWatch`), so
 // the replica's `opSync` emits without depending on an application tick. Writes force a synchronous
@@ -84,23 +86,25 @@ const UNANSWERED =
 const UNPOSTED = 'the connection dropped before the write was sent';
 const NOT_CONNECTED = 'worker is not connected';
 
-const destroyedError = () => new WorkerAbortError('worker store destroyed');
+type Deferred = {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+  /** Whether a call was handed the promise. */
+  isHanded: boolean;
+};
 
-/**
- * Runs every step even when one raises, then raises the first. A watcher can raise as a signal is
- * set; the rest of a transition must still happen.
- */
-function each(...steps: readonly (() => void)[]): void {
-  let raised: { readonly error: unknown } | undefined;
-  for (const step of steps) {
-    try {
-      step();
-    } catch (error) {
-      raised ??= { error };
-    }
-  }
-  if (raised) throw raised.error;
+function defer(): Deferred {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject, isHanded: false };
 }
+
+const destroyedError = () => new WorkerAbortError('worker store destroyed');
 
 /** A write made on `store` directly that did not end as held by the owner. */
 export type WorkerStoreFailedWrite = {
@@ -123,6 +127,18 @@ export type WorkerStoreWrite<T> = {
    */
   readonly failedWrites: Signal<readonly WorkerStoreFailedWrite[]>;
   /**
+   * How many writes of this replica wait to be sent: those made while the worker is down, or while
+   * the replica waits for a checkpoint. They go out, in order, once the next checkpoint has loaded,
+   * and it reads 0 again; it is 0 all the time while the replica is live. It counts what will be
+   * sent, not calls: edits that leave together are one. A write on `store` is counted from the next
+   * microtask on.
+   *
+   * There is no limit on how many are held. An app that can stay down for long can disable editing
+   * once this passes a number of its choice, or while it is not 0, or keep a queue of its own. After
+   * `destroy()` it keeps the number of writes that were dropped unsent.
+   */
+  readonly heldWrites: Signal<number>;
+  /**
    * Route a write to the OWNER: `recipe` applies optimistically to the store, its diff ships as a
    * stamped op envelope, and the owner folds it in and answers. Edits already made on `store` in the
    * same task leave in the same envelope. Resolves when the owner answers that it holds the write
@@ -140,6 +156,10 @@ export type WorkerStoreWrite<T> = {
    *
    * After a refused or unsent write the replica goes back to the owner's document. A `write()`
    * called inside `recipe` joins this one: one envelope, one promise.
+   *
+   * When `recipe` raises, the call raises the same, the edits of `recipe` are taken back and nothing
+   * is sent; edits made on `store` before the call stay. A `write()` called inside `recipe` takes
+   * back its own edits only, so when `recipe` catches the raise, the rest is still sent.
    */
   write(recipe: (draft: WritableSignalStore<T>) => void): Promise<void>;
 };
@@ -149,10 +169,18 @@ export type WorkerStoreRef<T, W extends boolean = true> = {
    * The live store. For an OWNED subtree it is a full {@link WritableSignalStore}: writes apply
    * optimistically and route to the owner, and other op-log readers (`meshSync`, `persist`) can
    * attach to it. For a PUBLISHED subtree it is a read-only {@link SignalStore} mirror.
+   *
+   * A write made here while the worker is down is held and sent after the next checkpoint. There is
+   * no limit on how many are held; `heldWrites` counts them.
    */
   readonly store: W extends true ? WritableSignalStore<T> : SignalStore<T>;
   /** The replica root value (undefined before hydration). */
   readonly value: Signal<T | undefined>;
+  /**
+   * `'error'` when the published source failed, when the owner holds a value that cannot be sent, or
+   * when the owner's checkpoint could not be loaded; `error` says which. A replica in error keeps the
+   * document it has and is live again with the next checkpoint it can load.
+   */
   readonly status: Signal<ResourceStatus>;
   readonly error: Signal<unknown>;
   readonly isLoading: Signal<boolean>;
@@ -168,7 +196,9 @@ export type WorkerStoreRef<T, W extends boolean = true> = {
    * arriving write it could not take or does not show, or a version gap. The checkpoint then
    * replaces it, so a stamp can also go back. Compare it
    * with the frontier a published derivation carries (`storeFrontierEquals`) to tell whether that
-   * result describes the document this replica shows.
+   * result describes the document this replica shows. Compare it only with a frontier that came over
+   * this replica's own connection: one that was read elsewhere can for a moment be equal while this
+   * replica still shows a write whose refusal is on its way.
    */
   readonly applied: Signal<StoreFrontier>;
   hasValue(): boolean;
@@ -263,11 +293,17 @@ function build<T extends object>(
   const posted = new Set<number>(); // of `unacked`, what was posted on the current connection
   let firstPostedHere: number | undefined; // first own version posted on the current connection
   let flushFailures: WorkerStoreFailedWrite[] | undefined; // set while a write() call flushes
-  let joinable: Promise<void> | undefined; // set while a write() recipe runs
-  let joined = false; // a write() called inside that recipe was handed its promise
+  let running: Deferred | undefined; // the write() whose recipe runs, the innermost one
+  // the last status the host told on this connection, for a published source
+  let told: EnvelopeOf<'store:status'> | undefined;
+  let isUnloadable = false; // the checkpoint that came could not be loaded; until one can
 
   const hasValue = () => hasSnapshot;
   const failedWrites = signal<readonly WorkerStoreFailedWrite[]>([]);
+  const heldWrites = signal(0);
+
+  /** For where the number can change: a write that is posted as it is made never comes here. */
+  const countHeld = (): void => heldWrites.set(unacked.size - posted.size);
 
   const isOwned = () => worker.manifest()?.stores.includes(key) ?? false;
 
@@ -308,41 +344,92 @@ function build<T extends object>(
     !awaitingCheckpoint && isOwned() && untracked(worker.connected);
 
   const shipUnsub = sync.subscribe((env) => {
-    advance(env.origin, env.hlc); // own write stamped: optimistic, same step as the emission
     lastEmitted = env.version;
     unacked.set(env.version, env);
-    if (!canPost()) return;
-    const failed = post(env);
-    if (!failed) return;
-    if (flushFailures) {
-      flushFailures.push(failed); // the write() call sorts it once its flush is done
-      return;
-    }
-    each(rehydrate, () => tellFailed([failed]));
+    const isHeld = !canPost();
+    const failed = isHeld ? undefined : post(env);
+    if (failed && flushFailures) flushFailures.push(failed); // sorted once the write() has flushed
+    runEach([
+      () => {
+        if (failed && !flushFailures)
+          runEach([rehydrate, () => tellFailed([failed])]);
+      },
+      () => {
+        if (isHeld) countHeld();
+      },
+      // own write stamped: optimistic, same step as the emission
+      () => advance(env.origin, env.hlc),
+    ]);
   });
+
+  /** Shows what the host told of the source, or that the replica is live when it told nothing. */
+  const showTold = (): void => {
+    let shown: ResourceStatus = 'resolved';
+    let failure: unknown;
+    switch (told?.status) {
+      case 'error':
+        shown = 'error';
+        failure = told.error
+          ? deserializeError(told.error)
+          : new Error('remote computation error');
+        break;
+      case 'loading':
+      case 'reloading':
+        shown = hasSnapshot ? 'reloading' : 'loading';
+    }
+    runEach([() => error.set(failure), () => status.set(shown)]);
+  };
 
   const onStoreMessage = (msg: WorkerEnvelope): void => {
     if (!('store' in msg) || msg.store !== key) return;
     switch (msg.type) {
       case 'store:checkpoint': {
-        // a local write whose emission is still on the microtask ships now, so the outbox below
-        // holds it: `hydrate` would flush it too, but only after the tail had been collected, and
-        // the owner would then apply a write the replica no longer shows
-        sync.flush();
-        // rebase from the full unacked outbox, not opSync's bounded recent-local ring, so a burst
-        // of writes larger than that ring is never dropped from the local rebase on re-hydrate
-        const replayed = [...unacked.values()].filter(
-          (e) => e.version > (msg.checkpoint.wm?.[sync.origin] ?? 0),
-        );
-        sync.hydrate(msg.checkpoint as Parameters<typeof sync.hydrate>[0], [
-          ...unacked.values(),
-        ]);
+        const before = untracked(root);
+        let replayed: OpEnvelope[] = [];
+        let isLoaded = false;
+        let raised: { readonly error: unknown } | undefined;
+        try {
+          runEach([
+            // a local write whose emission is still on the microtask ships now, so the outbox below
+            // holds it: `hydrate` would flush it too, but only after the tail had been collected,
+            // and the owner would then apply a write the replica no longer shows
+            () => sync.flush(),
+            () => {
+              // rebase from the full unacked outbox, not opSync's bounded recent-local ring, so a
+              // burst of writes larger than that ring is never dropped from the local rebase
+              replayed = [...unacked.values()].filter(
+                (e) => e.version > (msg.checkpoint.wm?.[sync.origin] ?? 0),
+              );
+              sync.hydrate(
+                msg.checkpoint as Parameters<typeof sync.hydrate>[0],
+                [...unacked.values()],
+              );
+              isLoaded = true;
+            },
+          ]);
+        } catch (error) {
+          raised = { error };
+        }
+        // one that was loaded is a new document, also when a watcher raised on it
+        isLoaded ||= !Object.is(untracked(root), before);
+        if (raised && !isLoaded) {
+          const { error: failure } = raised;
+          awaitingCheckpoint = true;
+          isUnloadable = true;
+          runEach([
+            () => applied.set(UNKNOWN_FRONTIER),
+            () => error.set(failure),
+            () => status.set('error'),
+          ]);
+          return;
+        }
         const merged: Record<string, Hlc> = { ...msg.applied };
         // the replayed own tail is in the hydrated value; the owner applies it as it arrives
         for (const e of replayed)
           if (!merged[e.origin] || compareHlc(e.hlc, merged[e.origin]) > 0)
             merged[e.origin] = e.hlc;
         awaitingCheckpoint = false;
+        isUnloadable = false;
         hasSnapshot = true;
         // the held writes go out before any signal is set: a watcher that raises must not keep them
         const failed = canPost()
@@ -351,15 +438,18 @@ function build<T extends object>(
               .sort((a, b) => a.version - b.version)
               .flatMap((env) => post(env) ?? [])
           : [];
-        each(
+        runEach([
           () => applied.set({ instance: msg.instance ?? '', applied: merged }),
-          () => status.set('resolved'),
-          () => error.set(undefined),
+          showTold,
+          countHeld,
           () => {
             if (failed.length > 0) rehydrate();
           },
           () => tellFailed(failed),
-        );
+          () => {
+            if (raised) throw raised.error;
+          },
+        ]);
         return;
       }
       case 'store:answer': {
@@ -376,7 +466,7 @@ function build<T extends object>(
           error: new WorkerWriteRefusedError(msg.refused),
         };
         // the document shows a write the owner will never hold
-        each(rehydrate, () => tellFailed([refused]));
+        runEach([rehydrate, () => tellFailed([refused])]);
         return;
       }
       case 'store:sync': {
@@ -408,28 +498,12 @@ function build<T extends object>(
         return;
       }
       case 'store:status': {
-        switch (msg.status) {
-          case 'error':
-            error.set(
-              msg.error
-                ? deserializeError(msg.error)
-                : new Error('remote computation error'),
-            );
-            status.set('error');
-            return;
-          case 'loading':
-          case 'reloading':
-            error.set(undefined);
-            status.set(hasSnapshot ? 'reloading' : 'loading');
-            return;
-          case 'idle':
-          case 'resolved':
-            error.set(undefined);
-            if (hasSnapshot) status.set('resolved');
-            return;
-          default:
-            return;
-        }
+        told = msg;
+        if (isUnloadable) return;
+        // a settled source says nothing of the value shown while the checkpoint is on its way
+        const isSettled = msg.status === 'resolved' || msg.status === 'idle';
+        if (!awaitingCheckpoint || !isSettled) showTold();
+        return;
       }
     }
   };
@@ -444,8 +518,11 @@ function build<T extends object>(
     });
 
   const subscribe = (): void => {
-    if (hasSnapshot) status.set('reloading');
-    sendSubscribe();
+    sendSubscribe(); // asked for before any signal is set
+    runEach([
+      () => error.set(undefined),
+      () => status.set(hasSnapshot ? 'reloading' : 'loading'),
+    ]);
   };
 
   /** Goes back to the owner's document: nothing compares equal with this replica until it has. */
@@ -453,10 +530,10 @@ function build<T extends object>(
     if (awaitingCheckpoint) return;
     awaitingCheckpoint = true;
     sendSubscribe(); // asked for before any signal is set
-    each(
+    runEach([
       () => applied.set(UNKNOWN_FRONTIER),
       () => status.set('reloading'),
-    );
+    ]);
   };
 
   const unsub = worker._subscribe(onStoreMessage);
@@ -464,6 +541,8 @@ function build<T extends object>(
   if (untracked(worker.connected)) subscribe(); // already up (created post-handshake): _onReady won't fire
   const offDisconnect = worker._onDisconnect(() => {
     awaitingCheckpoint = true;
+    isUnloadable = false;
+    told = undefined;
     for (const [version, p] of writePending) {
       unacked.delete(version);
       p.reject(
@@ -482,12 +561,22 @@ function build<T extends object>(
       }));
     posted.clear();
     firstPostedHere = undefined;
-    each(
+    runEach([
       // the owner generation is gone: nothing this replica shows is comparable until the next checkpoint
       () => applied.set(UNKNOWN_FRONTIER),
+      countHeld, // a `write()` that was held is not any more
       () => list(failed),
-    );
+    ]);
   });
+
+  /** Undoes a recipe that raised: the caller hears that raise, not one of a watcher. */
+  const takeBack = (to: T | undefined): void => {
+    try {
+      root.set(to);
+    } catch {
+      // the document is set by the time a watcher raises
+    }
+  };
 
   const self: WorkerStoreRef<T> = {
     store: s,
@@ -498,6 +587,7 @@ function build<T extends object>(
     connected: worker.connected,
     applied: applied.asReadonly(),
     failedWrites: failedWrites.asReadonly(),
+    heldWrites: heldWrites.asReadonly(),
     hasValue,
     write: (recipe) => {
       if (destroyed) return Promise.reject(destroyedError());
@@ -514,36 +604,37 @@ function build<T extends object>(
         return Promise.reject(
           new Error(`[@mmstack/worker] store is read-only (published): ${key}`),
         );
-      if (joinable) {
-        recipe(s); // called inside a recipe: the outer call flushes, for both
-        joined = true;
-        return joinable;
-      }
-      let settle!: { resolve: () => void; reject: (e: unknown) => void };
-      const promise = new Promise<void>((resolve, reject) => {
-        settle = { resolve, reject };
-      });
-      joinable = promise;
-      joined = false;
+      const outer = running;
+      const own = defer();
+      running = own;
       try {
         recipe(s);
       } catch (thrown) {
-        if (joined) settle.reject(thrown); // the promise is out: it must not stay pending
+        takeBack(base);
+        if (own.isHanded) own.reject(thrown); // it is out: it must not stay pending
         throw thrown;
       } finally {
-        joinable = undefined;
+        running = outer;
       }
+      if (outer) {
+        // called inside a recipe: the outer call flushes, for both
+        if (own.isHanded) outer.promise.then(own.resolve, own.reject);
+        outer.isHanded = true;
+        return outer.promise;
+      }
+      const { promise } = own;
       // the recipe may have destroyed the replica or dropped the connection
       if (destroyed) {
-        settle.reject(destroyedError());
+        own.reject(destroyedError());
         return promise;
       }
       if (!untracked(worker.connected)) {
-        settle.reject(new WorkerCrashedError(NOT_CONNECTED));
+        own.reject(new WorkerCrashedError(NOT_CONNECTED));
         return promise;
       }
 
       const before = lastEmitted;
+      const stamp = sync.lastStamp();
       const failures: WorkerStoreFailedWrite[] = [];
       let unsent: WorkerStoreFailedWrite | undefined;
       flushFailures = failures;
@@ -552,20 +643,21 @@ function build<T extends object>(
         // the promise is for the last write this flush emitted; one before it is a store write
         unsent = failures.find((f) => f.version === lastEmitted);
       } catch (raised) {
-        if (joined) settle.reject(raised);
+        if (sync.lastStamp() === stamp) takeBack(base); // not stamped: it would leave later
+        if (own.isHanded) own.reject(raised);
         throw raised;
       } finally {
         flushFailures = undefined;
-        each(
+        runEach([
           () => {
             if (failures.length > 0) rehydrate();
           },
           () => list(failures.filter((f) => f !== unsent)),
-        );
+        ]);
       }
-      if (lastEmitted === before) settle.resolve(); // no-op recipe: nothing shipped
-      else if (unsent) settle.reject(unsent.error);
-      else writePending.set(lastEmitted, settle);
+      if (lastEmitted === before) own.resolve(); // no-op recipe: nothing shipped
+      else if (unsent) own.reject(unsent.error);
+      else writePending.set(lastEmitted, own);
       return promise;
     },
     destroy: () => {

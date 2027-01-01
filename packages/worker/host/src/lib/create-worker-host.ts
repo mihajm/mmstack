@@ -7,8 +7,8 @@ import {
   type Signal,
   type WritableSignal,
 } from '@angular/core';
-import { createWatch } from '@angular/core/primitives/signals';
 import {
+  compareSiblings,
   createHlcClock,
   frontierEquals,
   OP_PROTO_VERSION,
@@ -16,6 +16,9 @@ import {
   type DiffOpsOptions,
   type OpEnvelope,
   type OpSync,
+  type OpSyncCheckpoint,
+  type RegisterCheckpoint,
+  type SyncSibling,
 } from '@mmstack/primitives/core';
 import {
   generateId,
@@ -23,6 +26,7 @@ import {
   serializeError,
   takeTransferables,
   type HasSchema,
+  type RemoteStatus,
   type StoreFrontier,
   type SignalValueOf,
   type WorkerEnvelope,
@@ -30,6 +34,7 @@ import {
   type WorkerSchema,
 } from '@mmstack/worker/protocol';
 import { microtaskOpLogDriver } from './microtask-driver';
+import { runEach } from './run-each';
 
 /** A named unit of compute a worker exposes (rung 1). `ctx.signal` aborts when the caller cancels. */
 export type WorkerTaskHandler<I = any, O = any> = (
@@ -118,7 +123,12 @@ export type WorkerHost<M extends WorkerSchema = WorkerSchema> = HasSchema<M> & {
    * generation: no frontier of the old one ever equals one of the new.
    */
   readonly frontiers: WorkerHostFrontiers<keyof M['stores']>;
-  /** Serve an additional transport (multi-client / tests). Returns a disconnect handle. */
+  /**
+   * Serve an additional transport (multi-client / tests). Returns a disconnect handle, which tells
+   * the client that the host hung up: its connection ends, and it connects again only when asked to
+   * (`restart()`). A client that says hello on a new transport is served there from then on: its
+   * older one gets no more updates, and its running tasks are aborted.
+   */
   connect(port: WorkerPortLike): () => void;
   /**
    * Apply an AUTHORITATIVE owner correction to an owned store: writes made inside `fn` are stamped
@@ -131,40 +141,80 @@ export type WorkerHost<M extends WorkerSchema = WorkerSchema> = HasSchema<M> & {
    * Synchronously emit any pending owned-store changes to subscribers NOW, instead of waiting for
    * the microtask driver. Makes the mirror deterministic (tests call it before asserting) and is
    * the honest settle point before applying a routed write (phase 4). No-op when nothing is pending.
+   *
+   * Throws when a store comes to hold a value that cannot be sent, once for as long as it holds
+   * one; the other stores are emitted all the same. Each replica of that store then reads
+   * `'error'`, still takes what other clients write, and is brought up to date once the value has
+   * been replaced.
    */
   flush(): void;
   /**
-   * Stop every owned opLog and disconnect every port: the host stops answering, and each running
-   * task's signal aborts (its caller rejects with an `AbortError`).
+   * Stop every owned opLog and disconnect every port: each client is told that the host hung up and
+   * ends its connection, the host stops answering, and each running task's signal aborts (its caller
+   * rejects with an `AbortError`). A client that connects afterwards is told the same.
    */
   dispose(): void;
 };
 
+const HUNG_UP =
+  '[@mmstack/worker] the worker host hung up: it was disposed, or it ended this connection';
+
 type Connection = {
   readonly port: WorkerPortLike;
+  /** Counts the calls of `connect()`: a client's newest connection has the highest. */
+  readonly order: number;
   clientId: string | null;
   /** Its hello named another protocol version: nothing it sends is handled. */
   refused: boolean;
+  /** The host hung up: nothing is posted any more. */
+  isClosed: boolean;
   // per store key, the subscribers on this connection (a replica id, or the client id)
   readonly stores: Map<string, Set<string>>;
+  // the store keys whose checkpoint this connection was told it cannot have yet
+  readonly owed: Set<string>;
   readonly taskRuns: Map<number, AbortController>;
+  /** Ends it, and tells the client. */
+  readonly disconnect: () => void;
+};
+
+type Raised = { readonly error: unknown };
+
+/** What a published source reports beside its value. */
+type SourceStatus = {
+  /** Reads it, for a watch to follow. */
+  readonly track: () => void;
+  readonly message: () => WorkerEnvelope;
+  /** Posts it when it changed; `'unsettled'`: only one that says the value is not final. */
+  readonly tell: (which?: 'unsettled') => void;
 };
 
 type Subtree = {
   readonly read: () => unknown;
   readonly sync: OpSync<any>;
   readonly writable: boolean;
+  readonly status?: SourceStatus;
   /** Re-read the sync core's applied frontier into the store's frontier signal (owned only). */
   readonly syncFrontier: () => void;
   /** Folds one routed write in. `raised` is what the fold threw, for the caller to pass on. */
   readonly take: (env: OpEnvelope) => Taken;
+  /** Forgets what cannot be sent and is not shown any more. */
+  readonly shed: () => void;
 };
 
 type Taken = {
   /** Why the store does not hold the write; absent when it does. */
   readonly refused?: string;
-  readonly raised?: { readonly error: unknown };
+  readonly raised?: Raised;
 };
+
+function raiseOf(run: () => void): Raised | undefined {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    return { error };
+  }
+}
 
 function toRemoteStatus(
   s: ResourceStatus,
@@ -174,9 +224,7 @@ function toRemoteStatus(
     : 'resolved';
 }
 
-// dev-only: catch a non-cloneable store value before postMessage throws a context-free DataCloneError
-function devAssertCloneable(value: unknown, what: string): void {
-  if (!isDevMode()) return;
+function assertCloneable(value: unknown, what: string): void {
   try {
     structuredClone(value);
   } catch (err) {
@@ -187,6 +235,51 @@ function devAssertCloneable(value: unknown, what: string): void {
       { cause: err },
     );
   }
+}
+
+// dev-only: catch a non-cloneable store value before postMessage throws a context-free DataCloneError
+function devAssertCloneable(value: unknown, what: string): void {
+  if (isDevMode()) assertCloneable(value, what);
+}
+
+const isCloneable = (value: unknown): boolean =>
+  !raiseOf(() => structuredClone(value));
+
+/**
+ * The checkpoint without what cannot be sent and is not shown: a write that lost or was replaced,
+ * and the replaced value a write keeps beside its own. No replica can ever have been told of it. A
+ * write that is shown in part (the rest was written over since) stays, with the value that is
+ * shown: without it an older write would come back in its place.
+ */
+function withoutHiddenUncloneable(
+  state: OpSyncCheckpoint,
+  liveAt: OpSync<any>['liveAt'],
+): OpSyncCheckpoint {
+  const shownAt = (path: RegisterCheckpoint['path']): unknown =>
+    path.reduce<any>((at, key) => at?.[key], state.root);
+  const sendable = (
+    path: RegisterCheckpoint['path'],
+    sibling: SyncSibling,
+  ): SyncSibling[] => {
+    const { prev, ...rest } = sibling;
+    const kept = isCloneable(prev) ? sibling : rest;
+    if (isCloneable(sibling.value)) return [kept];
+    const winner = liveAt(path).reduce<SyncSibling | undefined>(
+      (top, other) => (top && compareSiblings(top, other) >= 0 ? top : other),
+      undefined,
+    );
+    const value = winner?.origin === sibling.origin ? shownAt(path) : undefined;
+    return value === undefined ? [] : [{ ...kept, value }];
+  };
+  return {
+    ...state,
+    registers: state.registers.map((register) => ({
+      ...register,
+      siblings: register.siblings.flatMap((sibling) =>
+        sendable(register.path, sibling),
+      ),
+    })),
+  };
 }
 
 function isWorkerGlobal(g: unknown): g is WorkerPortLike {
@@ -247,35 +340,187 @@ export function createWorkerHost<
   const publishedKeys = Object.keys(publishedEntries);
 
   const subtrees = new Map<string, Subtree>();
-  const connections = new Map<Connection, () => void>();
-  const publishedStatus = new Map<string, () => WorkerEnvelope>();
-  const statusWatches: { destroy(): void }[] = [];
+  const connections = new Set<Connection>();
+  let connects = 0;
+  let isDisposed = false;
 
-  const fanout = (store: string, message: WorkerEnvelope) => {
-    for (const conn of Array.from(connections.keys()))
-      if (conn.stores.has(store)) conn.port.postMessage(message);
+  const subscribed = (store: string): Connection[] =>
+    [...connections].filter((conn) => conn.stores.has(store));
+
+  const statusOf = (key: string, status: RemoteStatus): WorkerEnvelope => ({
+    type: 'store:status',
+    store: key,
+    status,
+  });
+
+  /**
+   * Posts the checkpoint of a store. When it cannot be sent, the client is told an error and the
+   * connection is owed one: it is tried again with every write of that store until it can be.
+   */
+  const sendCheckpoint = (conn: Connection, key: string, sub: Subtree) => {
+    const wasOwed = conn.owed.has(key);
+    const post = (): void => {
+      const checkpoint = sub.sync.snapshot();
+      const what = `store '${key}' checkpoint`;
+      // the client reads an error already: it hears of the next one only when that can follow
+      if (conn.owed.has(key)) assertCloneable(checkpoint, what);
+      else devAssertCloneable(checkpoint, what);
+      // the status goes ahead too: the client must not take the value for a settled one
+      const status = conn.owed.has(key)
+        ? statusOf(key, 'reloading')
+        : sub.status?.message();
+      if (status) conn.port.postMessage(status);
+      conn.port.postMessage({
+        type: 'store:checkpoint',
+        store: key,
+        checkpoint,
+        instance: hostId,
+        applied: sub.sync.appliedFrontier(),
+      });
+      const after =
+        sub.status?.message() ??
+        (conn.owed.has(key) ? statusOf(key, 'resolved') : undefined);
+      conn.owed.delete(key);
+      if (after) conn.port.postMessage(after);
+    };
+
+    const failed = raiseOf(post);
+    if (!failed) return;
+    conn.owed.add(key);
+    const still = raiseOf(() => {
+      // while the document shows the value, only a write can mend it
+      assertCloneable(sub.read(), `store '${key}'`);
+      sub.shed();
+      if (conn.owed.has(key)) post();
+    });
+    if (!still) return;
+    if (!wasOwed) tellUnsendable(conn, key, still.error);
+    throw still.error;
+  };
+
+  const tellUnsendable = (conn: Connection, key: string, error: unknown) =>
+    conn.port.postMessage({
+      type: 'store:status',
+      store: key,
+      status: 'error',
+      error: serializeError(error),
+    });
+
+  /**
+   * Posts one envelope to every subscriber, each whatever became of the others. A client that cannot
+   * have it gets a checkpoint in its place, or is told why not.
+   */
+  const fanout = (key: string, sub: Subtree, env: OpEnvelope): void => {
+    const message: WorkerEnvelope = { type: 'store:sync', store: key, env };
+    const isOwn = env.origin === sub.sync.origin;
+    const unsendable = isOwn
+      ? raiseOf(() => devAssertCloneable(env, `store '${key}' update`))
+      : undefined;
+    const to = subscribed(key);
+    // the envelope of a write that replaces such a value still carries it
+    let raised =
+      unsendable && to.length === 0
+        ? raiseOf(() => assertCloneable(sub.read(), `store '${key}'`))
+        : undefined;
+    for (const conn of to) {
+      const wasOwed = conn.owed.has(key);
+      const failed =
+        wasOwed || unsendable || raiseOf(() => conn.port.postMessage(message));
+      if (!failed) continue;
+      const still = raiseOf(() => sendCheckpoint(conn, key, sub));
+      if (!still) continue;
+      if (!wasOwed) raised ??= still;
+      // a client's write is no gap in what the owner wrote, so it can be taken meanwhile
+      else if (!isOwn) raised ??= raiseOf(() => conn.port.postMessage(message));
+    }
+    if (raised) throw raised.error;
+  };
+
+  /** A source that raised can come back with the value it had: no update tells of that. */
+  const payOwed = (key: string): void => {
+    const sub = subtrees.get(key);
+    for (const conn of subscribed(key))
+      if (sub && conn.owed.has(key))
+        raiseOf(() => sendCheckpoint(conn, key, sub)); // it was told why not
   };
 
   const frontiers: Record<string, Signal<StoreFrontier>> = {};
 
   // Owned stores emit before any published derivation does, so a derivation that reads a store and
   // its frontier never ships a value ahead of the frontier it carries (an unstamped owner write).
-  const flushOwned = (): void => {
-    for (const key of storeKeys) subtrees.get(key)?.sync.flush();
-  };
-  const publishedDriver = () => {
+  const flushOwned = (): void =>
+    runEach(storeKeys.map((key) => () => subtrees.get(key)?.sync.flush()));
+  // One watch for the value and the status: a status that says the value is not final goes ahead of
+  // the value, and one that settles it goes after, so a client never takes an old value for settled.
+  const publishedDriver = (key: string, status?: SourceStatus) => {
     const base = microtaskOpLogDriver();
     return (run: () => void) =>
-      base(() => {
-        untracked(flushOwned);
-        run();
-      });
+      base(() =>
+        runEach([
+          () => status?.track(),
+          () => status?.tell('unsettled'),
+          () => untracked(flushOwned),
+          () => {
+            run();
+            status?.tell();
+          },
+          () => payOwed(key),
+        ]),
+      );
+  };
+
+  const sourceStatus = (
+    key: string,
+    src: PublishedSource<any>,
+  ): SourceStatus | undefined => {
+    const { status, error } = src as {
+      status?: Signal<ResourceStatus>;
+      error?: Signal<unknown>;
+    };
+    if (!status) return undefined;
+    let told: ResourceStatus | undefined;
+    let toldError: unknown;
+    const message = (): WorkerEnvelope => {
+      const now = untracked(status);
+      // it goes to one client ahead of the others: whatever follows is news to one of them
+      if (now !== told) told = undefined;
+      const remote = toRemoteStatus(now);
+      const failure =
+        remote === 'error' && error ? untracked(error) : undefined;
+      return {
+        ...statusOf(key, remote),
+        ...(failure === undefined ? {} : { error: serializeError(failure) }),
+      } as WorkerEnvelope;
+    };
+    return {
+      track: () => {
+        if (status() === 'error') error?.();
+      },
+      message,
+      tell: (which) => {
+        const now = untracked(status);
+        const failure = now === 'error' && error ? untracked(error) : undefined;
+        if (now === told && Object.is(failure, toldError)) return;
+        const remote = toRemoteStatus(now);
+        const isSettled = remote === 'resolved' || remote === 'idle';
+        if (which === 'unsettled' && isSettled) return;
+        told = now;
+        toldError = failure;
+        // one that is owed a checkpoint reads an error: it hears anything else with that checkpoint
+        runEach(
+          subscribed(key)
+            .filter((conn) => remote === 'error' || !conn.owed.has(key))
+            .map((conn) => () => conn.port.postMessage(message())),
+        );
+      },
+    };
   };
 
   const observe = (
     key: string,
     src: Signal<unknown>,
     writable: boolean,
+    status?: SourceStatus,
   ): void => {
     let rejected: string | undefined; // why the last routed write was rejected as malformed
     // Each subtree runs the owner's opSync (a real origin + HLC): its batches are real envelopes,
@@ -286,7 +531,7 @@ export function createWorkerHost<
       writer: hostId,
       origin: `${hostId}:${key}`,
       instance: hostId, // the owner generation every envelope and frontier carries
-      driver: writable ? microtaskOpLogDriver() : publishedDriver(),
+      driver: writable ? microtaskOpLogDriver() : publishedDriver(key, status),
       // owned stores only: a published derivation is written by the host's diff, never by an app
       emit: writable ? options.emit : undefined,
       clock: createHlcClock(),
@@ -304,9 +549,13 @@ export function createWorkerHost<
     const syncFrontier = (): void => frontier.set(frontierOf());
     if (writable) frontiers[key] = frontier.asReadonly();
     sync.subscribe((env) => {
-      syncFrontier(); // the stamped write is applied: same step as the emission
-      devAssertCloneable(env, `store '${key}' update`);
-      fanout(key, { type: 'store:sync', store: key, env });
+      runEach([
+        () => status?.tell('unsettled'),
+        () => fanout(key, subtree, env),
+        // the stamped write is applied: same step as the emission, and after the posts, so that a
+        // watcher that raises costs no client the write
+        syncFrontier,
+      ]);
     });
     const take = (env: OpEnvelope): Taken => {
       if (env.origin === sync.origin) return { refused: 'origin' };
@@ -325,13 +574,25 @@ export function createWorkerHost<
       if (holds()) return { raised };
       return { refused: raised ? 'error' : (rejected ?? 'unknown'), raised };
     };
-    subtrees.set(key, {
+    // An owned store reloads what is left of its registers, so that it merges as its replicas will. A
+    // derivation cannot be set, and has no other writer to merge with: it starts over from its value.
+    const shed = (): void => {
+      if (!writable) {
+        sync.seed();
+        return;
+      }
+      sync.hydrate(withoutHiddenUncloneable(sync.snapshot(), sync.liveAt));
+    };
+    const subtree: Subtree = {
       read: () => untracked(src),
       sync,
       writable,
+      status,
       syncFrontier,
       take,
-    });
+      shed,
+    };
+    subtrees.set(key, subtree);
   };
 
   for (const key of storeKeys) observe(key, sources[key], true);
@@ -346,46 +607,7 @@ export function createWorkerHost<
             publishedHost,
           )
         : (entry as PublishedSource<any>);
-    observe(key, src as Signal<unknown>, false);
-    const statusSig = (src as { status?: Signal<ResourceStatus> }).status;
-    const errorSig = (src as { error?: Signal<unknown> }).error;
-    const statusMessage = (s: ResourceStatus): WorkerEnvelope => {
-      const status = toRemoteStatus(s);
-      const error =
-        status === 'error' && errorSig ? untracked(errorSig) : undefined;
-      return error === undefined
-        ? { type: 'store:status', store: key, status }
-        : {
-            type: 'store:status',
-            store: key,
-            status,
-            error: serializeError(error),
-          };
-    };
-    if (statusSig) {
-      publishedStatus.set(key, () => statusMessage(untracked(statusSig)));
-      let scheduled = false;
-      let last: ResourceStatus | null = null;
-      const w = createWatch(
-        () => {
-          const s = statusSig();
-          if (s === last) return;
-          last = s;
-          fanout(key, statusMessage(s));
-        },
-        (watch) => {
-          if (scheduled) return;
-          scheduled = true;
-          queueMicrotask(() => {
-            scheduled = false;
-            watch.run();
-          });
-        },
-        false,
-      );
-      w.notify();
-      statusWatches.push(w);
-    }
+    observe(key, src as Signal<unknown>, false, sourceStatus(key, src));
   }
 
   const runTask = (
@@ -400,6 +622,7 @@ export function createWorkerHost<
       .then(() => handler(input, { signal: ac.signal }))
       .then(
         (value) => {
+          if (conn.isClosed) return; // answered as the host hung up
           if (ac.signal.aborted)
             conn.port.postMessage({ type: 'task:aborted', runId });
           else
@@ -418,6 +641,7 @@ export function createWorkerHost<
             }
         },
         (err) => {
+          if (conn.isClosed) return;
           if (ac.signal.aborted)
             conn.port.postMessage({ type: 'task:aborted', runId });
           else
@@ -431,6 +655,16 @@ export function createWorkerHost<
       .finally(() => {
         if (conn.taskRuns.get(runId) === ac) conn.taskRuns.delete(runId);
       });
+  };
+
+  /**
+   * Stops serving a connection its client left for a newer one. What was posted on it before may
+   * still arrive and is handled, but nobody listens for updates there.
+   */
+  const retire = (conn: Connection): void => {
+    connections.delete(conn);
+    for (const ac of conn.taskRuns.values()) ac.abort();
+    conn.taskRuns.clear();
   };
 
   const handle = (conn: Connection, msg: WorkerEnvelope): void => {
@@ -447,6 +681,11 @@ export function createWorkerHost<
           console.error(text);
           return;
         }
+        // a hello can come late, after the one its client sent on a newer connection
+        for (const older of connections)
+          if (older.clientId === msg.clientId && older.order < conn.order)
+            retire(older);
+        connections.add(conn);
         conn.clientId = msg.clientId;
         conn.port.postMessage({
           type: 'ready',
@@ -464,25 +703,30 @@ export function createWorkerHost<
         const subscribers = conn.stores.get(msg.store) ?? new Set<string>();
         subscribers.add(msg.subscriber ?? msg.clientId);
         conn.stores.set(msg.store, subscribers);
-        if (!sub.writable) flushOwned(); // a derivation's checkpoint never runs ahead of its frontier
-        sub.sync.flush(); // settle any pending owner change into the register state first
-        const checkpoint = sub.sync.snapshot();
-        devAssertCloneable(checkpoint, `store '${msg.store}' checkpoint`);
-        conn.port.postMessage({
-          type: 'store:checkpoint',
-          store: msg.store,
-          checkpoint,
-          instance: hostId,
-          applied: sub.sync.appliedFrontier(),
-        });
-        const currentStatus = publishedStatus.get(msg.store);
-        if (currentStatus) conn.port.postMessage(currentStatus());
+        runEach([
+          // a derivation's checkpoint never runs ahead of its frontier
+          () => {
+            if (!sub.writable) flushOwned();
+          },
+          () => sub.sync.flush(), // settle any pending owner change into the register state first
+          () => {
+            const wasOwed = conn.owed.has(msg.store);
+            const failed = raiseOf(() => sendCheckpoint(conn, msg.store, sub));
+            if (!failed) return;
+            // whoever asks is answered, also when the connection had heard it before
+            if (wasOwed) tellUnsendable(conn, msg.store, failed.error);
+            throw failed.error;
+          },
+        ]);
         return;
       }
       case 'store:unsubscribe': {
         const subscribers = conn.stores.get(msg.store);
         subscribers?.delete(msg.subscriber ?? msg.clientId);
-        if (subscribers?.size === 0) conn.stores.delete(msg.store);
+        if (subscribers?.size === 0) {
+          conn.stores.delete(msg.store);
+          conn.owed.delete(msg.store);
+        }
         return;
       }
       case 'task:run': {
@@ -527,39 +771,55 @@ export function createWorkerHost<
           version: env.version,
           ...(refused === undefined ? {} : { refused }),
         });
-        if (refused === undefined)
-          fanout(msg.store, { type: 'store:sync', store: msg.store, env });
-        // Same synchronous step as the store's fold, and after the posts: a watcher of the frontier
-        // that raises must not cost the writer its answer.
-        let failure = raised;
-        if (sub?.writable)
-          try {
-            sub.syncFrontier();
-          } catch (error) {
-            failure ??= { error };
-          }
-        if (failure) throw failure.error; // the port's error handling still sees it
+        runEach([
+          () => {
+            if (raised) throw raised.error; // the port's error handling still sees it
+          },
+          () => {
+            if (sub && refused === undefined) fanout(msg.store, sub, env);
+          },
+          // Same synchronous step as the store's fold, and after the posts: a watcher of the frontier
+          // that raises must not cost the writer its answer.
+          () => {
+            if (sub?.writable) sub.syncFrontier();
+          },
+        ]);
         return;
       }
     }
   };
 
   const connect = (port: WorkerPortLike): (() => void) => {
+    const disconnect = (): void => {
+      if (conn.isClosed) return;
+      conn.isClosed = true;
+      port.onmessage = null;
+      const running = [...conn.taskRuns.keys()];
+      retire(conn);
+      for (const runId of running)
+        port.postMessage({ type: 'task:aborted', runId });
+      if (!conn.refused)
+        port.postMessage({
+          type: 'fatal',
+          error: serializeError(new Error(HUNG_UP)),
+        });
+    };
     const conn: Connection = {
       port,
+      order: connects++,
       clientId: null,
       refused: false,
+      isClosed: false,
       stores: new Map(),
+      owed: new Set(),
       taskRuns: new Map(),
+      disconnect,
     };
-    const disconnect = (): void => {
-      if (!connections.delete(conn)) return;
-      port.onmessage = null;
-      for (const ac of conn.taskRuns.values()) ac.abort();
-      conn.taskRuns.clear();
+    connections.add(conn);
+    port.onmessage = (ev) => {
+      if (isDisposed) disconnect();
+      else handle(conn, ev.data as WorkerEnvelope);
     };
-    connections.set(conn, disconnect);
-    port.onmessage = (ev) => handle(conn, ev.data as WorkerEnvelope);
     return disconnect;
   };
 
@@ -579,12 +839,24 @@ export function createWorkerHost<
       if (sub?.writable) sub.sync.override(fn);
     },
     flush() {
-      for (const { sync } of subtrees.values()) sync.flush();
+      runEach(
+        [...subtrees.values()].map(
+          ({ sync }) =>
+            () =>
+              sync.flush(),
+        ),
+      );
     },
     dispose() {
-      for (const { sync } of subtrees.values()) sync.destroy();
-      for (const w of statusWatches) w.destroy();
-      for (const disconnect of Array.from(connections.values())) disconnect();
+      isDisposed = true;
+      runEach([
+        ...[...subtrees.values()].map(
+          ({ sync }) =>
+            () =>
+              sync.destroy(),
+        ),
+        ...[...connections].map(({ disconnect }) => disconnect),
+      ]);
     },
   };
 }

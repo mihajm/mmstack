@@ -579,7 +579,9 @@ describe('the owner raises while it takes a write', () => {
       expect(o.host.frontiers.room().applied[env.origin]).toEqual(env.hlc);
       const answers = a.line().down.filter((m) => m.type === 'store:answer');
       expect(answers).toEqual([answerTo(env)]);
+      // the others are told that the owner's own write cannot come, and still get the client's
       expect(b.line().down).toEqual([
+        expect.objectContaining({ type: 'store:status', status: 'error' }),
         { type: 'store:sync', store: 'room', env },
       ]);
       while (a.line().down.length > 0) a.line().deliver('down');
@@ -979,20 +981,26 @@ describe('a client that meets another protocol version', () => {
     },
   );
 
-  scenario('a fatal after ready leaves the connection as it is', async () => {
-    const o = owner();
-    const c = client(() => o.host);
-    const replica = c.replica();
-    await settle(c.line());
-    answer(c.line(), {
-      type: 'fatal',
-      error: serializeError(new Error('late')),
-    });
-    expect(c.worker.connected()).toBe(true);
-    expect(c.line().closed()).toBe(0);
-    expect(c.lines).toHaveLength(1);
-    expectSame(o, replica);
-  });
+  scenario(
+    'a fatal after ready is a host that hangs up: the connection ends and nothing respawns',
+    async () => {
+      const o = owner();
+      const c = client(() => o.host);
+      const replica = c.replica();
+      await settle(c.line());
+      answer(c.line(), {
+        type: 'fatal',
+        error: serializeError(new Error('late')),
+      });
+      expect(c.worker.connected()).toBe(false);
+      expect(c.line().closed()).toBe(1);
+      expect(c.lines).toHaveLength(1);
+      expect(replica.applied()).toEqual(UNKNOWN_FRONTIER);
+      c.worker.restart();
+      await settle(c.line());
+      expectSame(o, replica);
+    },
+  );
 
   scenario('the same version on both ends connects', async () => {
     const o = owner();

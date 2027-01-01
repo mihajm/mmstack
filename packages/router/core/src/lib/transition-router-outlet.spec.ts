@@ -1582,3 +1582,181 @@ describe('view transitions — real router wiring (integration)', () => {
     ).not.toBe('none');
   });
 });
+
+describe('TransitionRouterOutlet: viewTransition as a function', () => {
+  @Component({ selector: 'route-fna', template: `route-A` })
+  class RA {}
+  @Component({ selector: 'route-fnb', template: `route-B` })
+  class RB {
+    constructor() {
+      registerResource(inject(B_REF), { suspends: false });
+    }
+  }
+  @Component({
+    selector: 'fn-host',
+    imports: [TransitionRouterOutlet],
+    template: `<mm-transition-outlet [viewTransition]="setting()" />`,
+  })
+  class FnHost {
+    readonly setting = signal<boolean | string | (() => boolean) | undefined>(
+      undefined,
+    );
+  }
+
+  const flush = async (fixture: { detectChanges: () => void }) => {
+    for (let i = 0; i < 6; i++) {
+      fixture.detectChanges();
+      await Promise.resolve();
+    }
+    fixture.detectChanges();
+  };
+
+  async function setup(
+    setting: boolean | string | (() => boolean) | undefined,
+    api = true,
+  ) {
+    const ref = makeRef('loading');
+    const startViewTransition = vi.fn((cb: () => void) => {
+      cb();
+      return {};
+    });
+    if (api) (document as any).startViewTransition = startViewTransition;
+    const { fixture, container } = await render(FnHost, {
+      providers: [
+        provideRouter([
+          { path: 'a', component: RA },
+          { path: 'b', component: RB },
+          { path: 'i', component: RB, data: { immediateTransition: true } },
+        ]),
+        provideLocationMocks(),
+        { provide: B_REF, useValue: ref },
+      ],
+    });
+    fixture.componentInstance.setting.set(setting);
+    const router = TestBed.inject(Router);
+    const go = async (url: string) => {
+      await router.navigateByUrl(url);
+      await flush(fixture);
+    };
+    const settle = async () => {
+      ref.status.set('resolved');
+      await flush(fixture);
+    };
+    return { fixture, container, ref, startViewTransition, go, settle };
+  }
+
+  afterEach(() => delete (document as any).startViewTransition);
+
+  it('is called once per swap, while the outgoing view is still on screen, and not before', async () => {
+    let outgoingAtCall: boolean | null = null;
+    const decide = vi.fn(() => {
+      outgoingAtCall = document.querySelector('route-fna') !== null;
+      return true;
+    });
+    const s = await setup(decide);
+    await flush(s.fixture);
+    await s.go('/a');
+    await s.go('/b');
+    expect(s.container.querySelector('route-fna')).not.toBeNull();
+    expect(decide).not.toHaveBeenCalled();
+
+    await s.settle();
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(outgoingAtCall).toBe(true);
+    expect(s.startViewTransition).toHaveBeenCalledTimes(1);
+    expect(s.container.querySelector('route-fna')).toBeNull();
+
+    await s.go('/a');
+    expect(decide).toHaveBeenCalledTimes(2);
+  });
+
+  it('an answer of false swaps without a transition, also when enabled app-wide', async () => {
+    const s = await setup(() => false);
+    TestBed.inject(RouterViewTransitions).enabled = true;
+    await s.go('/a');
+    await s.go('/b');
+    await s.settle();
+    expect(s.startViewTransition).not.toHaveBeenCalled();
+    expect(s.container.querySelector('route-fna')).toBeNull();
+    expect(
+      (s.container.querySelector('route-fnb') as HTMLElement).style.display,
+    ).toBe('');
+  });
+
+  it('reads what is true at the swap, and asks again for the next one', async () => {
+    let animate = true;
+    const s = await setup(() => animate);
+    await s.go('/a');
+    await s.go('/b');
+    animate = false;
+    await s.settle();
+    expect(s.startViewTransition).not.toHaveBeenCalled();
+
+    animate = true;
+    await s.go('/a');
+    expect(s.startViewTransition).toHaveBeenCalledTimes(1);
+  });
+
+  it('a signal it reads does not ask again while the transition is starting', async () => {
+    const allowed = signal(true);
+    const decide = vi.fn(() => allowed());
+    const s = await setup(decide);
+    const callbacks: (() => void)[] = [];
+    s.startViewTransition.mockImplementation((cb) => {
+      callbacks.push(cb);
+      return {};
+    });
+    await s.go('/a');
+    await s.go('/b');
+    await s.settle();
+    expect(decide).toHaveBeenCalledTimes(1);
+
+    allowed.set(false);
+    await flush(s.fixture);
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(s.container.querySelector('route-fna')).not.toBeNull();
+
+    callbacks[0]();
+    await flush(s.fixture);
+    expect(s.container.querySelector('route-fna')).toBeNull();
+    expect(decide).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not called when the outlet does not hold', async () => {
+    const decide = vi.fn(() => true);
+    const s = await setup(decide);
+    await s.go('/a');
+    await s.go('/i');
+    expect(s.container.querySelector('route-fna')).toBeNull();
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it('swaps instantly on true where the browser has no view transitions', async () => {
+    const s = await setup(() => true, false);
+    await s.go('/a');
+    await s.go('/b');
+    await s.settle();
+    expect(s.container.querySelector('route-fna')).toBeNull();
+  });
+
+  it.each([
+    { setting: undefined, enabled: false, starts: 0 },
+    { setting: undefined, enabled: true, starts: 1 },
+    { setting: true, enabled: false, starts: 1 },
+    { setting: false, enabled: true, starts: 0 },
+    { setting: '', enabled: false, starts: 1 },
+    { setting: 'true', enabled: false, starts: 1 },
+    { setting: 'false', enabled: true, starts: 0 },
+  ])(
+    'value $setting with the app setting $enabled starts $starts transitions',
+    async ({ setting, enabled, starts }) => {
+      const s = await setup(setting);
+      TestBed.inject(RouterViewTransitions).enabled = enabled;
+      await s.go('/a');
+      await s.go('/b');
+      await s.settle();
+      expect(s.startViewTransition).toHaveBeenCalledTimes(starts);
+      expect(s.container.querySelector('route-fna')).toBeNull();
+    },
+  );
+});

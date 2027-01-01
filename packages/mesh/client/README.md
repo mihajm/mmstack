@@ -268,6 +268,13 @@ reason of any ending that comes first (`'closed'` for `close()`). A crash before
 the outbox as it was, and the next boot continues it and sends what is pending. Called before the
 boot has finished, it clears once the boot is done, or rejects with the boot's reason.
 
+A room keeps an entry for every origin that ever wrote in it, for as long as the room lives, and
+sends them all to each client that joins: about 265 bytes of JSON for each origin, or 110 once the
+room was cut. No release so far drops one. A client without an `outbox` is a new origin at every page
+load, and so is an `'ephemeral'` tab beside the one that holds the outbox; each adds an entry with its
+first write, and none if it only reads. In a room that lives long, give the client an `outbox`: it
+stays one origin over every reload.
+
 A handle runs over memory when it was given no `outbox`, when it is an `'ephemeral'` tab beside
 another tab that holds the outbox, or when the saved outbox could not be read. Called while such a
 handle is live, `clearOutbox()` discards this handle's own writes, resolves, and ends the handle
@@ -426,6 +433,10 @@ reads work as usual. `setAtPath` takes the dot paths a tool-calling model natura
 Reconnection, delta resume, and offline rebase behave exactly as in `meshSync`; the two are shells
 over one session implementation.
 
+Every seat is a new origin, and a room keeps an entry for each origin that ever wrote in it (see
+[Offline and durable outbox](#offline-and-durable-outbox)). Keep one seat open for the work of an
+agent in a room, rather than one for each write.
+
 The seat starts a moment after `agentSeat` returns. It keeps its writes in a journal held in
 memory (a seat has no `outbox`) and opens that journal before it connects. Writes made before the
 start are held and sent once it starts; until then `acked()` reads `false` and `whenAcked()` waits.
@@ -466,7 +477,7 @@ directly. This is the fit when a write should be seen before it lands.
 Room state and the model loop meet at two calls. `stableSnapshot()` returns the document stamped
 with the relay sequence number it is provably the fold of, or `null` before the first welcome,
 while one of the seat's own writes is still in flight, or after the room refuses one of its writes, until the fresh snapshot
-that follows has landed. It returns a value again once that window closes. It stays `null` for
+that follows has landed. It is `null` as well while `isSettled(seat.doc)` reads `false`. It returns a value again once that window closes. It stays `null` for
 good only after the session ends with writes still unacknowledged, after the local policy check
 rejects one of the seat's writes, or after `close()`. A non-null result is byte-stable for its
 seq: rebuilding the room at
@@ -621,6 +632,13 @@ what is pending is not known yet. `whenAcked()` also rejects with `'storage'`, `
 `'cleared'` after `clearOutbox()`, and with `'schema'` when this client's data shape is older than
 the room's. After a storage failure or `clearOutbox()`, `acked()` reads `false`.
 
+Both also wait while the store shows a change that is not sent. A call of the engine that throws
+takes back what it wrote; when it cannot (a comparator calls the two documents equal, or the
+document cannot be read), the change stays on screen until a later call takes it back. Until then
+`acked()` reads `false` and `whenAcked()` waits. A handle has no signal of its own for this: ask the
+store, `isSettled(store)` from `@mmstack/primitives`, or `isSettled(seat.doc)` for a seat. A session
+that ends meanwhile counts it as outstanding.
+
 The same holds for writes made at the edges of a session. A write made after an eject is never
 sent, so it turns `acked()` to `false` and `whenAcked()` rejects with the terminal reason. A write
 the local policy check rejects never reaches the room either, and reads the same way. A write
@@ -647,7 +665,8 @@ A close can throw, and has closed all the same: every step of it runs, then the 
 own code that it asked on the way (`emit.added`, a merge function) reaches the caller of `close()`.
 When a write could not be taken up for it, `acked()` reads `false` and `whenAcked()` rejects, for
 good. Destroying the injector reports the error instead of throwing it. Do not call `close()` from
-`emit.added` or a merge function: the sync engine refuses to be destroyed there.
+`emit.added` or a merge function: the sync engine refuses to be destroyed there, so the call throws
+and the engine goes on over the store. Call `close()` again once that code has returned.
 
 `closeWhenAcked()` does that wait for you: it closes once `whenAcked()`, called at that moment,
 settles, and its promise settles the same way after the close, or rejects with the error the close

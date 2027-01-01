@@ -476,6 +476,78 @@ describe('meshSync: a close completes when a step of it raises', () => {
     expect(raised).toEqual([undefined, undefined]);
   });
 
+  it.each(['close', 'closeWhenAcked', 'the injector'] as const)(
+    'after a close() the replica refused to end in, %s ends it',
+    async (again) => {
+      const w = world();
+      await settle();
+      w.put('k');
+      const inner: (string | undefined)[] = [];
+      w.on.added = () => {
+        inner.push(failure(() => w.mesh.close()));
+        inner.push(failure(() => w.mesh.close()));
+      };
+      void outcome(w.mesh.whenAcked());
+      expect(inner).toHaveLength(2);
+      // both are refused, the second one as well
+      for (const why of inner)
+        expect(String(why)).toContain('destroy was called by code');
+      if (again === 'close')
+        expect(failure(() => w.mesh.close())).toBe(undefined);
+      else if (again === 'closeWhenAcked')
+        expect(await outcome(w.mesh.closeWhenAcked())).toBe('closed');
+      else
+        expect(await reportedIn(async () => w.injector.destroy())).toEqual([]);
+      expect(await w.after()).toEqual(LOST);
+    },
+  );
+
+  it('a close() the replica refuses to end in never reads as if all were in the room', async () => {
+    const w = world();
+    await settle();
+    w.put('k');
+    const seen: boolean[] = [];
+    w.on.transportClose = () => void seen.push(w.mesh.acked());
+    w.on.added = () => void failure(() => w.mesh.close());
+    void outcome(w.mesh.whenAcked());
+    expect(seen).toEqual([false]);
+  });
+
+  it('a watcher that raises as the reads of a boot closed meanwhile are in: the waiter settles', async () => {
+    const disk = mapJournalStore(new Map<string, unknown>());
+    let answer!: () => void;
+    const reads = new Promise<void>((r) => (answer = r));
+    const slow: JournalStore = {
+      ...disk,
+      get: async (key) => {
+        await reads;
+        return disk.get(key);
+      },
+    };
+    const w = world({ outbox: { key: 'k', store: slow, crossTab: 'off' } });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    let waiter = 'pending';
+    void outcome(w.mesh.whenAcked()).then((v) => (waiter = v));
+    w.mesh.close();
+    const watch = createWatch(
+      () => void w.mesh.acked(),
+      () => {
+        throw new Error('the watcher raised');
+      },
+      true,
+    );
+    watch.run();
+    const reported = await reportedIn(async () => {
+      answer();
+      await settle();
+    });
+    watch.destroy();
+    expect({ waiter, reported }).toEqual({
+      waiter: 'resolved',
+      reported: ['the watcher raised'],
+    });
+  });
+
   it('a close() made by the emit option as the boot reads the held writes: closed, they read outstanding', async () => {
     const w = world();
     w.put('k');

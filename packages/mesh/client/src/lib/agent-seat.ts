@@ -180,7 +180,8 @@ export type AgentSeat<T extends object> = {
   /**
    * The current document, stamped with the relay seq it is provably the pure fold of, or null
    * when that cannot be guaranteed: before the first welcome, while one of the seat's own writes
-   * is still unacknowledged, and from a refused write until the snapshot that replaces it lands.
+   * is still unacknowledged, from a refused write until the snapshot that replaces it lands, and
+   * while the document shows a change that is not sent (`isSettled(seat.doc)` reads `false`).
    * It stays null for good once the seat ended with writes outstanding, after an emit-side policy
    * reject, and after `close()`.
    */
@@ -234,8 +235,9 @@ export type AgentSeat<T extends object> = {
    * held. It counts a write made in the same turn as the call. `false` until the seat has started
    * (a moment after it is created),
    * while a write waits for the room, while a conflict is held (until it is discarded or written
-   * again), and for good once a write can no longer land: a write after an eject,
-   * or a write the emit-side policy rejected. After an eject it is `true` exactly when nothing was
+   * again), while the document shows a change that is not sent, as a call that threw could not take
+   * it back (`isSettled(seat.doc)` reads `false` then), and for good once a write can no longer land:
+   * a write after an eject, or a write the emit-side policy rejected. After an eject it is `true` exactly when nothing was
    * outstanding at the ejection and nothing was written since. A close freezes it: it keeps the
    * answer it had at the close, and a write after the close does not change it. After a storage
    * failure or `clearOutbox()` it is `false`. A write the relay refused is listed in `unstored`,
@@ -288,7 +290,8 @@ export type AgentSeat<T extends object> = {
    * When a write could not be taken up for it, `acked()` reads `false` and `whenAcked()` rejects, for
    * good. A second call does nothing, and so does one made while the first runs. Do not call it from
    * `emit.added` or a merge function: the op engine refuses to be destroyed there, so the call
-   * throws and the engine is left running over the replica.
+   * throws and the engine is left running over the replica. Call `close()` again once that code has
+   * returned: it ends the engine.
    */
   close(): void;
   /**
@@ -344,6 +347,8 @@ export function agentSeat<T extends object>(
   // the answer at close: from the session's view, or, closed before the start, from the read
   let frozenAcked: boolean | undefined;
   let closeCalled = false;
+  // the steps of the close run
+  let closing = false;
   // the view keeps what it showed at close
   let frozen = false;
   let bootFailure: string | undefined;
@@ -591,7 +596,11 @@ export function agentSeat<T extends object>(
     if (!session && frozenAcked !== undefined) return frozenAcked;
     flush(); // a write made this tick counts as pending, not as unstamped
     return (
-      !!session && !lostWrites && rejectedFor === undefined && session.acked()
+      !!session &&
+      !lostWrites &&
+      rejectedFor === undefined &&
+      session.acked() &&
+      (!!ended || !!sync?.settled())
     );
   };
 
@@ -614,13 +623,24 @@ export function agentSeat<T extends object>(
     return booted.then(whenAcked);
   };
 
-  // Entered once, also by a close made inside it. Every step runs, then the first raise is thrown.
+  // The steps are entered once, also by a close made inside them. Every one runs, then the first
+  // raise is thrown. The replica refuses to end while it asks the caller something, so a later call
+  // asks it again; one that has ended does nothing.
   const close = (): void => {
-    if (closeCalled) return;
+    if (closeCalled) {
+      if (!closing) sync?.destroy();
+      return;
+    }
     closeCalled = true;
+    closing = true;
     const held = !session && bootFailure === undefined;
     runEvery(
-      markRaise(flush, untaken), // a write made this tick is part of what the seat wrote
+      // a write made this tick is part of what the seat wrote
+      markRaise(() => {
+        flush();
+        // asked by the engine itself, that flush does nothing
+        if (sync?.behind()) untaken();
+      }, untaken),
       () => {
         if (bootFailure !== undefined) frozenAcked = acked();
       },
@@ -640,6 +660,7 @@ export function agentSeat<T extends object>(
       },
       () => session?.close(),
       markRaise(() => sync?.destroy(), untaken),
+      () => (closing = false),
     );
   };
 
@@ -663,7 +684,13 @@ export function agentSeat<T extends object>(
       const pending =
         session.unackedEnvs().length > 0 ||
         (session.hasUnacked() && session.conflicts().length === 0);
-      if (!welcomed || diverged() || pending || session.snapshotOwed())
+      if (
+        !welcomed ||
+        diverged() ||
+        pending ||
+        session.snapshotOwed() ||
+        !sync?.settled()
+      )
         return null;
       return { seq: session.lastSeq(), doc: read() };
     },

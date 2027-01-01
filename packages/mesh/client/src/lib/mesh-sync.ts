@@ -329,9 +329,10 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * being saved and no conflict is held. It counts a store write from the moment the write is made:
    * read in the same turn as the write, it already reads `false`. `false` until the outbox has
    * loaded (what is pending is not known before), while a write waits for the room or for storage,
-   * while a conflict is held (until it is discarded or written again), and for good once a write
-   * can no longer land: a write after an eject, or a write the emit-side policy
-   * rejected. After an eject it is `true` exactly when nothing was outstanding at the ejection
+   * while a conflict is held (until it is discarded or written again), while the store shows a
+   * change that is not sent, as a call that threw could not take it back (`isSettled(store)` reads
+   * `false` then), and for good once a write can no longer land: a write after an eject, or a write
+   * the emit-side policy rejected. After an eject it is `true` exactly when nothing was outstanding at the ejection
    * and nothing was written since. A close freezes it: it keeps the value it had at the close,
    * and a write after the close does not change it. After a storage failure or `clearOutbox()` it
    * is `false`. Writes inside `whenReady` are the local base, not writes of their own. Writes made
@@ -473,7 +474,8 @@ export type MeshSyncRef<T extends object = Record<string, unknown>> = {
    * `whenAcked()` rejects, for good. Destroying the injector reports that error instead of throwing
    * it. A second call does nothing, and so does one made while the first runs. Do not call it from
    * `emit.added` or a merge function: the op engine refuses to be destroyed there, so the call
-   * throws and the engine is left running over the store.
+   * throws and the engine is left running over the store. Call `close()` again once that code has
+   * returned: it ends the engine.
    */
   close(): void;
   /**
@@ -735,6 +737,8 @@ export function meshSync<T extends object>(
   let booting = false;
   let memory = false;
   let appClosed = false;
+  // the steps of the close run
+  let closing = false;
   // ended while its load's reads were out: the waiters are answered from what the reads find
   let loadOut = false;
   let heldWrites = false;
@@ -754,9 +758,12 @@ export function meshSync<T extends object>(
   const acked = computed(() => {
     const s = state();
     if (s.lost !== undefined || s.wiped) return false;
-    // a store write the engine has not taken up yet is outstanding from the moment it is made
+    // a store write the engine has not taken up yet is outstanding from the moment it is made, and
+    // what a call that raised left on the document is not sent at all
     if (s.answer !== null)
-      return s.answer && (s.ended !== null || !sync.behind());
+      return (
+        s.answer && (s.ended !== null || (!sync.behind() && sync.settled()))
+      );
     if (s.ended) return s.closedClean === true;
     if (s.phase !== 'open') return false;
     // before the session, a write into the hold changes the answer
@@ -890,15 +897,18 @@ export function meshSync<T extends object>(
     if (!loadOut) return;
     loadOut = false;
     const { ended } = now();
-    changed({
-      closedClean:
-        ended?.status === 'closed' &&
-        ended.reason === undefined &&
-        !heldWrites &&
-        read !== null &&
-        holdsNothingOutstanding(read),
-    });
-    answerWaiters();
+    runEvery(
+      () =>
+        changed({
+          closedClean:
+            ended?.status === 'closed' &&
+            ended.reason === undefined &&
+            !heldWrites &&
+            read !== null &&
+            holdsNothingOutstanding(read),
+        }),
+      answerWaiters,
+    );
   };
 
   let isBooting = true;
@@ -1211,7 +1221,10 @@ export function meshSync<T extends object>(
     runEvery(
       // a write made this tick reaches the journal, so the close can hand it to storage
       markRaise(() => {
-        if (s) sync.flush();
+        if (!s) return;
+        sync.flush();
+        // asked by the engine itself, that flush does nothing
+        if (sync.behind()) untaken();
       }, untaken),
       refresh,
       () => {
@@ -1228,13 +1241,20 @@ export function meshSync<T extends object>(
         destroyed = true; // also when the replica refuses to end: no answer flushes it again
         sync.destroy();
       }, untaken),
+      () => (closing = false),
     );
   };
 
-  // Entered once, also by a close made inside it. Every step runs, then the first raise is thrown.
+  // The steps are entered once, also by a close made inside them. Every one runs, then the first
+  // raise is thrown. The replica refuses to end while it asks the caller something, so a later call
+  // asks it again; one that has ended does nothing.
   const teardown = (): void => {
-    if (appClosed) return;
+    if (appClosed) {
+      if (started && !closing) untracked(() => sync.destroy());
+      return;
+    }
     appClosed = true;
+    closing = true;
     // `emit` may be asked by a computed (`acked` before the boot), where no signal can be written
     untracked(closeAll);
   };

@@ -4,9 +4,10 @@
  * seat's `emit.added` option (asked by the closing flush, and before the start by the read of the
  * writes held since the seat was made) or from the transport's `close()`. Each script also runs
  * with nothing raising. `closeWhenAcked()` is covered for a raise before its wait and one after it.
+ * A `close()` made by `emit.added` itself outside a close, where the replica refuses to end, can be
+ * made again once the replica is done.
  *
- * Not covered: a write policy that raises, and what becomes of the replica after a `close()` made by
- * `emit.added` itself outside a close, where the replica refuses to end.
+ * Not covered: a write policy that raises.
  */
 import { createRelay, type ServerMsg } from '@mmstack/mesh-protocol';
 import { agentSeat, type AgentSeatOptions } from './agent-seat';
@@ -397,5 +398,39 @@ describe('agentSeat: a close completes when a step of it raises', () => {
     ];
     w.on.added = undefined;
     expect(raised).toEqual([undefined, undefined, undefined]);
+  });
+
+  it.each(['close', 'closeWhenAcked'] as const)(
+    'after a close() the replica refused to end in, %s() ends it',
+    async (again) => {
+      const w = world();
+      await settle();
+      w.put('k');
+      const inner: (string | undefined)[] = [];
+      w.on.added = () => {
+        inner.push(failure(() => w.seat.close()));
+        inner.push(failure(() => w.seat.close()));
+      };
+      w.seat.acked();
+      expect(inner).toHaveLength(2);
+      // both are refused, the second one as well
+      for (const why of inner)
+        expect(String(why)).toContain('destroy was called by code');
+      if (again === 'close')
+        expect(failure(() => w.seat.close())).toBe(undefined);
+      else expect(await outcome(w.seat.closeWhenAcked())).toBe('closed');
+      expect(await w.after()).toEqual(LOST);
+    },
+  );
+
+  it('a close() the replica refuses to end in never reads as if all were in the room', async () => {
+    const w = world();
+    await settle();
+    w.put('k');
+    const seen: boolean[] = [];
+    w.on.transportClose = () => void seen.push(w.seat.acked());
+    w.on.added = () => void failure(() => w.seat.close());
+    w.seat.acked();
+    expect(seen).toEqual([false]);
   });
 });

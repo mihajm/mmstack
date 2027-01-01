@@ -892,6 +892,77 @@ describe('relay.hydrate: what a checkpoint restores', () => {
     expect(state?.ranges).toEqual({ a: [[1, 3]] });
   });
 
+  describe('the maxima a checkpoint stores and one that left them out', () => {
+    /** A room whose origin `b` wrote once and left no trace in what the room holds, then a cut. */
+    const played = (cuts: number) => {
+      let state: RoomState | undefined;
+      const rows: RelayRow[] = [];
+      const opts: RelayOptions = {
+        policy: { verifyCitations: true },
+        onCommit: (_r, _e, s) => void (state = s),
+        onRow: (_r, row, s) => {
+          rows.push(row);
+          state = s;
+        },
+      };
+      const relay = createRelay(opts);
+      const b = peer(relay, 'b');
+      b.hello();
+      b.env([set([], { k: 0 })]);
+      const a = peer(relay, 'a');
+      a.hello();
+      a.env([set([], { k: 1 }, [{ origin: 'b', hlc: { p: 1, l: 0 } }])], {
+        hlc: { p: 5, l: 0 },
+      });
+      for (let i = 0; i < cuts; i++)
+        expect(relay.cut('r', { reason: 'compaction' })).toBe(true);
+      const s = state as RoomState;
+      return {
+        opts,
+        rows,
+        saved: {
+          seq: s.seq,
+          registers: s.checkpoint(),
+          wm: s.wm,
+          ranges: s.ranges,
+          settled: s.settled,
+          schemaVersion: s.schemaVersion,
+          generation: s.generation,
+          empty: s.empty,
+          refused: s.refused,
+        },
+        everMax: s.everMax,
+      };
+    };
+    const MAXIMA = { b: { p: 1, l: 0 }, a: { p: 5, l: 0 } };
+
+    it.each([0, 1, 2])(
+      'saved after %i cuts: the next cut bounds every origin that wrote, stored or not',
+      (cuts) => {
+        for (const stores of [true, false]) {
+          const { opts, rows, saved, everMax } = played(cuts);
+          expect(everMax).toEqual(MAXIMA);
+          rows.length = 0;
+          const relay = createRelay(opts);
+          relay.hydrate('r', stores ? { ...saved, everMax } : saved);
+          expect(relay.cut('r', { reason: 'compaction' })).toBe(true);
+          const [row] = rows as Extract<RelayRow, { kind: 'cut' }>[];
+          expect(row.record.preCutMax).toEqual(MAXIMA);
+        }
+      },
+    );
+
+    it('a stored maximum above everything else that was stored bounds the next cut', () => {
+      const { opts, rows, saved, everMax } = played(0);
+      const { settled: _, ...rest } = saved;
+      const relay = createRelay(opts);
+      relay.hydrate('r', { ...rest, everMax });
+      expect(relay.cut('r', { reason: 'compaction' })).toBe(true);
+      const row = rows.at(-1) as Extract<RelayRow, { kind: 'cut' }>;
+      expect(row.record.preCutMax).toEqual(MAXIMA);
+    });
+  });
+
   it('restores everMax and the schema version, and defaults the schema to 0', () => {
     let state: RoomState | undefined;
     const relay = createRelay({ onCommit: (_r, _e, s) => void (state = s) });

@@ -450,6 +450,69 @@ describe('meshSession: a transport that throws once is a lost connection', () =>
     await settle();
     expect(a.doc()).toEqual(b.doc());
   });
+
+  it('what else it throws as it is given up is reported, and the next connection is live', async () => {
+    const relay = createRelay();
+    let isBad = false;
+    const a = await client(relay, 'a', {
+      transport: (t) => {
+        const unsub = (off: () => void, who: string) => () => {
+          off();
+          if (isBad) throw new Error(`${who} raised`);
+        };
+        return {
+          send: (m) => {
+            if (isBad) throw new Error('send raised');
+            t.send(m);
+          },
+          onMessage: (cb) => unsub(t.onMessage(cb), 'the first unsubscribe'),
+          onClose: (cb) => unsub(t.onClose(cb), 'the second unsubscribe'),
+          close: () => {
+            t.close();
+            if (!isBad) return;
+            isBad = false;
+            throw new Error('close raised');
+          },
+        };
+      },
+    });
+    await a.start();
+    isBad = true;
+    a.doc.title.set('mine');
+    a.sync.flush();
+    await a.live();
+    expect(a.reported).toEqual([
+      'send raised',
+      'the first unsubscribe raised',
+      'the second unsubscribe raised',
+      'close raised',
+    ]);
+    await a.session.whenAcked();
+  });
+
+  it('an unsubscribe that throws as the session ends: reported, and the waiters are answered', async () => {
+    const relay = createRelay();
+    const a = await client(relay, 'a', {
+      transport: (t) => ({
+        ...t,
+        onMessage: (cb) => {
+          const off = t.onMessage(cb);
+          return () => {
+            off();
+            throw new Error('the unsubscribe raised');
+          };
+        },
+      }),
+    });
+    await a.start();
+    a.link.mute = true;
+    a.doc.title.set('mine');
+    a.sync.flush();
+    const waited = a.session.whenAcked().catch((e: Error) => e.message);
+    a.session.close();
+    expect(await waited).toBe('closed');
+    expect(a.reported).toEqual(['the unsubscribe raised']);
+  });
 });
 
 describe('the shells', () => {

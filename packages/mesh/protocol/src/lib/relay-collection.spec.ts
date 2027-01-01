@@ -688,6 +688,8 @@ describe('a restore with its record', () => {
           preCutMax: {},
           firstStamps: { person: at(1), agent: at(2) },
           receipts: { person: [[1, 2]], agent: [[1, 1]] },
+          floor: 0,
+          passing: {},
         },
         everMax: { person: at(3), agent: at(2) },
       }),

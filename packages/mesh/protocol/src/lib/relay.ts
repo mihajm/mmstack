@@ -91,10 +91,10 @@ const stampLte = (a: Hlc, b: Hlc): boolean =>
 
 /**
  * Is the cited `dot` at `path` covered? Two regimes, the cut as boundary. A dot at or below its
- * origin's `preCutMax` was written before the cut: only the frozen seed extent answers for it. A
- * later dot is covered by the extent, by the store's retained state, or by the settled exemption
- * floored at the cited origin's first stamp of this generation (no floor, no exemption). Run on
- * every envelope, fresh or replayed, and by a client against its own installed state.
+ * origin's `preCutMax` was written before the cut: only the frozen seed extent answers for it. A dot
+ * below its origin's first stamp of this generation is pre-cut too. A later dot is covered by the
+ * extent, by the store's retained state, or by the settled exemption (no first stamp, no exemption).
+ * Run on every envelope, fresh or replayed, and by a client against its own installed state.
  */
 export function admits(
   store: RegisterStore,
@@ -106,11 +106,12 @@ export function admits(
   const byExtent = !!ext && stampLte(dot.hlc, ext);
   const pre = ctx.preCutMax[dot.origin];
   if (pre && stampLte(dot.hlc, pre)) return byExtent;
+  const first = ctx.firstStamp(dot.origin);
+  if (first && !stampLte(first, dot.hlc)) return byExtent;
   if (byExtent || store.covers(path, dot)) return true;
   const done = ctx.settled(dot.origin);
   if (!done || !stampLte(dot.hlc, done)) return false;
-  const floor = ctx.firstStamp(dot.origin);
-  return !!floor && stampLte(floor, dot.hlc);
+  return !!first;
 }
 
 /** What the relay needs from a connection — implement over ws, a DO WebSocket, or a test pair. */
@@ -248,6 +249,20 @@ export type RelayOptions = {
     };
     /** Cut when every connected member has declared itself ready (`compact` messages). */
     readonly consensus?: boolean;
+    /**
+     * Drop what the room keeps of an origin with no saved outbox (`passing` in its hello) once
+     * `afterCuts` cuts have passed with no write admitted from it and no write of it left in the
+     * document. What it wrote can live on inside a later write of somebody else, as an item of a
+     * list does. A client that was away for longer, and holds a sent write it had no answer for, loses
+     * every write it holds and is told `'expired'`; a client with a saved outbox is never touched.
+     * An integer of 1 or more; anything else, or absent: nothing is ever dropped.
+     *
+     * A cut is not a unit of time: choose a number no reconnecting tab falls behind by (8 is a good
+     * start; 1 is for tests). Turning it on is one-way for a room: once the room dropped an origin,
+     * a relay of an older release must not serve it, and turning the option off keeps what clients
+     * are told about the writes from before.
+     */
+    readonly origins?: { readonly afterCuts: number };
   };
   /**
    * The durability promise an `onRow` returned for `row` rejected, or `onRow` threw for it: the
@@ -430,9 +445,11 @@ export type RoomSnapshot = {
    * of version ranges per origin, each `[from, to]` of safe integers with `from` from 1 to `to`,
    * and the rest of the record well formed: `seq` a safe integer of 0 or more, `reason` and
    * `policy` known values, `firstStamps` and `preCutMax` one stamp per origin, `extent` one such
-   * record per register path key; journal entries before its `seq` belong to an earlier generation and are not served, and an entry after it
-   * from another generation is an inconsistent checkpoint: hydrate throws. A checkpoint written
-   * when the record still carried its seed is read the same: the seed is ignored.
+   * record per register path key, and where present `floor` 0 or an index below `index`, `passing`
+   * one index up to `index` per origin that has receipts; journal entries before its `seq` belong
+   * to an earlier generation and are not served, and an entry after it from another generation is
+   * an inconsistent checkpoint: hydrate throws. A checkpoint written when the record still carried
+   * its seed is read the same: the seed is ignored.
    *
    * Any other checkpoint, one without the record or written by an older protocol included,
    * restores as a new lineage: a fresh lineage and instance at index 0 with replay base 0, its
@@ -700,6 +717,8 @@ type Member = {
   ejected: boolean;
   /** Declared ready for a consensus cut in the current generation; never persisted. */
   ready: boolean;
+  /** Its origin has no saved outbox. */
+  readonly passing: boolean;
 };
 
 /**
@@ -748,6 +767,10 @@ type Room = {
   /** Stored maxima above what the rest of the checkpoint says of their origin; mostly none. */
   storedMax: Map<string, Hlc>;
   receipts: Map<string, Ranges>;
+  /** Passing origins the room holds receipts of: the generation each was last admitted in. */
+  passing: Map<string, number>;
+  /** The `floor` every welcome carries. */
+  floor: number;
   refused: Map<string, JournaledRefusal>;
   /** A restore row owed by a hydrate: handed to the host before the room's next row or answer. */
   restore?: () => void;
@@ -797,6 +820,7 @@ const isStamp = (h: unknown): boolean =>
 const isReceipts = isRecordOf(isRangeList);
 const isStamps = isRecordOf(isStamp);
 const isExtent = isRecordOf(isStamps);
+const isAges = isRecordOf(isCount);
 const REASONS: readonly unknown[] = [
   'genesis',
   'migration',
@@ -812,7 +836,7 @@ const POLICIES: readonly unknown[] = [
 /**
  * A stored generation record names its lineage only when every part `hydrate` restores from it
  * is well formed: the four generation fields, `seq`, `reason`, `policy`, `extent`, `preCutMax`,
- * `firstStamps` and `receipts`.
+ * `firstStamps` and `receipts`, and `floor` and `passing` where it has them.
  */
 const hasGenerationFields = (g: GenerationState): boolean => {
   const {
@@ -827,6 +851,8 @@ const hasGenerationFields = (g: GenerationState): boolean => {
     preCutMax,
     firstStamps,
     receipts,
+    floor,
+    passing,
   } = g as {
     readonly [field: string]: unknown;
   };
@@ -842,7 +868,15 @@ const hasGenerationFields = (g: GenerationState): boolean => {
     isExtent(extent) &&
     isStamps(preCutMax) &&
     isStamps(firstStamps) &&
-    isReceipts(receipts)
+    isReceipts(receipts) &&
+    (floor === undefined ||
+      (isCount(floor) && (floor === 0 || floor < index))) &&
+    (passing === undefined ||
+      (isAges(passing) &&
+        Object.entries(passing as Record<string, number>).every(
+          ([o, generation]) =>
+            generation <= index && Object.hasOwn(receipts as object, o),
+        )))
   );
 };
 
@@ -885,6 +919,15 @@ export function createRelay(opt: RelayOptions = {}): Relay {
   /** The newest `journalLimit` entries (`slice(-0)` would keep everything: a limit of 0 keeps none). */
   const keepTail = <E>(journal: E[]): E[] =>
     journalLimit > 0 ? journal.slice(-journalLimit) : [];
+  const afterCuts = opt.compaction?.origins?.afterCuts;
+  const originLimit =
+    afterCuts !== undefined && Number.isInteger(afterCuts) && afterCuts >= 1
+      ? afterCuts
+      : undefined;
+  if (afterCuts !== undefined && originLimit === undefined)
+    console.warn(
+      `mesh relay: compaction.origins.afterCuts has to be an integer of 1 or more, and is ${String(afterCuts)}. No origin is dropped.`,
+    );
   const maxOps = opt.limits?.maxOpsPerEnvelope ?? 1024;
   const rate = opt.limits?.maxEnvelopesPerSecond;
   const iceFor = (room: string, origin: string) => {
@@ -912,6 +955,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
         firstStamps: new Map(),
         storedMax: new Map(),
         receipts: new Map(),
+        passing: new Map(),
+        floor: 0,
         refused: new Map(),
         softDue: false,
         journal: [],
@@ -1107,6 +1152,15 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     }
     return out;
   };
+  /** The origins with a trace in registers: a sibling, or a watermark entry. */
+  const tracedIn = (registers: readonly RegisterCheckpoint[]): Set<string> => {
+    const out = new Set<string>();
+    for (const r of registers) {
+      for (const s of r.siblings) out.add(s.origin);
+      for (const origin of Object.keys(r.water)) out.add(origin);
+    }
+    return out;
+  };
 
   const recordOf = (m: ReadonlyMap<string, Hlc>): Record<string, Hlc> =>
     Object.fromEntries(m);
@@ -1130,6 +1184,8 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     preCutMax: room.head.preCutMax,
     firstStamps: recordOf(room.firstStamps),
     receipts: receiptsRecord(room),
+    floor: room.floor,
+    passing: Object.fromEntries(room.passing),
   });
   const stateOf = (room: Room): RoomState => ({
     seq: room.seq,
@@ -1152,24 +1208,48 @@ export function createRelay(opt: RelayOptions = {}): Relay {
       lineage: room.lineage,
       index: room.head.index,
       replayBase: room.head.replayBase,
+      floor: room.floor,
       empty: room.empty,
       schemaVersion: room.schemaVersion,
     }) as const;
-  /** What every snapshot welcome carries besides its registers or seed, read now. */
-  const snapshotOf = (room: Room) =>
-    ({
+  /**
+   * What a snapshot welcome carries besides its registers, whose origins are `inRegisters`; read
+   * now, per origin it is sent to. Of the origins that ever wrote it names the ones somebody can
+   * still ask for: its own receipts, and `preCutMax` of its own and of every origin with a trace in
+   * what it sends.
+   */
+  const snapshotsOf = (room: Room, inRegisters: ReadonlySet<string>) => {
+    const { preCutMax, extent } = room.head;
+    // an origin the extent names can still be cited after its last trace left the registers
+    const traced = new Set(inRegisters);
+    for (const byOrigin of Object.values(extent))
+      for (const origin of Object.keys(byOrigin)) traced.add(origin);
+    const tracedMax = Object.fromEntries(
+      Object.entries(preCutMax).filter(([origin]) => traced.has(origin)),
+    );
+    const shared = {
       mode: 'snapshot',
       wm: wmOf(room),
       index: room.head.index,
       reason: room.head.reason,
       policy: room.head.policy,
-      extent: room.head.extent,
-      preCutMax: room.head.preCutMax,
+      extent,
       firstStamps: recordOf(room.firstStamps),
-      receipts: receiptsRecord(room),
       ranges: rangesRecord(room),
       settled: settledRecord(room),
-    }) as const;
+    } as const;
+    return (origin: string) => {
+      const own = room.receipts.get(origin);
+      return {
+        ...shared,
+        preCutMax:
+          Object.hasOwn(preCutMax, origin) && !traced.has(origin)
+            ? { ...tracedMax, [origin]: preCutMax[origin] }
+            : tracedMax,
+        receipts: own ? { [origin]: own.toJSON() } : {},
+      } as const;
+    };
+  };
   /** The rootedness precondition of a cut that keeps dots: the root register holds a live `set`. */
   const rooted = (registers: RegisterStore): boolean =>
     registers.siblings([]).some((s) => s.kind === 'set');
@@ -1243,8 +1323,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
    * The cut itself, synchronous so no admission falls between capture and boundary: capture the
    * seed, mint the instance, freeze extent and preCutMax, reset registers to the seed (its
    * baselines ride along), clear admission evidence, refusals and readiness; receipts and the
-   * logical sequence carry on. `row` is the migration envelope that is itself the cut row.
-   * Answers the members present at the cut and the cut welcome's document half.
+   * logical sequence carry on, but for the passing origins silent for longer than the limit. `row`
+   * is the migration envelope that is itself the cut row.
+   * Answers the document half of the cut's welcome for each member present at the cut.
    */
   const cutRoom = (
     room: Room,
@@ -1266,6 +1347,23 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     // nothing at or below `preCutMax` can be admitted any more, so the seed keeps live values only
     room.registers.settle(recordOf(preCutMax));
     const seed = room.registers.checkpoint();
+    const index = room.head.index + 1;
+    const inSeed = tracedIn(seed);
+    // an origin admitted in the generation this cut closes is as young as that generation
+    for (const origin of room.passing.keys())
+      if (room.ranges.has(origin)) room.passing.set(origin, room.head.index);
+    if (originLimit !== undefined) {
+      for (const [origin, last] of [...room.passing]) {
+        if (last >= index - originLimit || inSeed.has(origin)) continue;
+        room.receipts.delete(origin);
+        preCutMax.delete(origin);
+        room.passing.delete(origin);
+        // only a room that dropped an origin stops answering for the clients that were away
+        room.floor = Math.max(room.floor, index - originLimit);
+      }
+      // an origin with a stamp and no receipts came from a document the host gave. It stays: its
+      // client can still hold the write that document showed, and nothing would tell it
+    }
     room.ranges.clear();
     room.settled.clear();
     room.firstStamps.clear();
@@ -1273,7 +1371,6 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     room.storedMax.clear();
     for (const m of room.members) m.ready = false;
     room.softDue = false;
-    const index = room.head.index + 1;
     room.head = {
       seq: row ? row.seq : ++room.seq,
       index,
@@ -1284,22 +1381,25 @@ export function createRelay(opt: RelayOptions = {}): Relay {
       preCutMax: recordOf(preCutMax),
     };
     room.journal = row ? [row] : [];
-    const doc = {
-      ...welcomeOf(room),
-      ...snapshotOf(room),
-      seed,
-    } as const;
-    return { audience: [...room.members], doc, seed, dropped };
+    const welcome = welcomeOf(room);
+    const snapshotFor = snapshotsOf(room, inSeed);
+    const docs = new Map(
+      [...room.members].map((m) => [
+        m,
+        { ...welcome, ...snapshotFor(m.origin), seed } as const,
+      ]),
+    );
+    return { docs, seed, dropped };
   };
   /** The re-welcome after a cut: the seed and the record to every member present at the cut. */
   const rewelcome =
     (name: string, room: Room, cut: ReturnType<typeof cutRoom>) => (): void => {
-      for (const member of cut.audience) {
+      for (const [member, doc] of cut.docs) {
         if (!room.members.has(member) || member.ejected) continue;
         deliver(member.socket, {
           t: 'welcome',
           room: name,
-          ...cut.doc,
+          ...doc,
           peers: [...room.presence.values()].map((e) => e.peer),
           members: [...room.members]
             .filter((m) => m !== member)
@@ -1567,6 +1667,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           room.firstStamps.set(origin, h);
         for (const [origin, r] of Object.entries(g.receipts))
           room.receipts.set(origin, createRanges(r));
+        for (const [origin, last] of Object.entries(g.passing ?? {}))
+          room.passing.set(origin, last);
+        room.floor = g.floor ?? 0;
         for (const [origin, h] of Object.entries(snapshot.everMax ?? {})) {
           const last = lastStampOf(room, origin);
           if (!last || !stampLte(h, last)) room.storedMax.set(origin, h);
@@ -1803,6 +1906,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
               origin: msg.origin,
               ejected: false,
               ready: false,
+              passing: msg.passing === true,
             };
             joined.set(msg.room, member);
             room.members.add(member);
@@ -1819,6 +1923,13 @@ export function createRelay(opt: RelayOptions = {}): Relay {
             const doc = { ...welcomeOf(room), rid } as const;
             // only state of the current generation can be caught up without a snapshot
             const current = holds === room.instance;
+            const snapshot = (): WelcomeBody => {
+              const registers = room.registers.checkpoint();
+              return {
+                ...snapshotsOf(room, tracedIn(registers))(msg.origin),
+                registers,
+              };
+            };
             const body: WelcomeBody =
               current && msg.seq === room.seq
                 ? { mode: 'up-to-date' }
@@ -1833,10 +1944,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
                         (e) => e.seq > (msg.seq as number),
                       ),
                     }
-                  : {
-                      ...snapshotOf(room),
-                      registers: room.registers.checkpoint(),
-                    };
+                  : snapshot();
             const answer = queue.hold();
             try {
               opt.onJoin?.(msg.room, ctx, msg.origin);
@@ -1985,8 +2093,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           // A drop that stands for committed state: a duplicate is its version's acknowledgement,
           // a schema drop answers for the room's version, a journaled refusal is its row's verdict
           // (answered again on every resend). It is released behind everything queued ahead of
-          // it, to the member only while it is still in the room, with the room's sequence as of
-          // the reply.
+          // it, with the room's sequence as of the reply, to whoever then holds the origin's seat
+          // on this connection: a client that said hello again in between does not send the write
+          // again, so nothing else would tell it.
           const reply = (reason: 'duplicate' | 'schema' | JournaledRefusal) => {
             const out: ServerMsg = {
               t: 'drop',
@@ -1998,7 +2107,9 @@ export function createRelay(opt: RelayOptions = {}): Relay {
               seq: room.seq,
             };
             return (): void => {
-              if (room.members.has(member)) member.socket.send(out);
+              const seat = joined.get(msg.room);
+              if (seat?.origin === member.origin && room.members.has(seat))
+                seat.socket.send(out);
             };
           };
           const answer = (
@@ -2125,7 +2236,10 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           if (above && !migrates)
             room.schemaVersion = env.schemaVersion as number;
           room.empty = false;
+          const firstOfOrigin = !room.receipts.has(env.origin);
           recordAdmission(room, env);
+          if (!member.passing) room.passing.delete(env.origin);
+          else if (firstOfOrigin) room.passing.set(env.origin, room.head.index);
           let cut: ReturnType<typeof cutRoom> | undefined;
           if (migrates) {
             const minted = createRegisterStore();

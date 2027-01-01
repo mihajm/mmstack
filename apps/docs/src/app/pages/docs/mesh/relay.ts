@@ -116,6 +116,41 @@ import { DocSection } from '../../../layout/doc-section';
         <docs-code [code]="persistence" lang="ts" />
       </docs-section>
 
+      <docs-section title="Forgetting clients that are gone" id="origins">
+        <p>
+          A room keeps a small record of every origin that ever wrote in it,
+          about 180 bytes in each checkpoint after a cut, so that a late write
+          is never taken twice. A client with an outbox is one origin for good.
+          One without gets a new origin with every page load, and those pile up.
+          With <code>compaction.origins</code> the relay drops them at a cut:
+        </p>
+        <docs-code [code]="origins" lang="ts" />
+        <p>
+          An origin with no outbox goes once more than
+          <code>afterCuts</code> cuts have passed since its last write and no
+          write of it stands in the document. The price is paid by a tab with no
+          outbox that was offline for longer than that: it loses the writes it
+          had not heard back about, and what it wrote since, and finds them in
+          <code>unstored()</code> as <code>'expired'</code>. Clients with an
+          outbox are never touched.
+        </p>
+        <ul>
+          <li>
+            A cut is not a unit of time. Choose the number from how often your
+            rooms are cut and how long a tab may be offline.
+          </li>
+          <li>
+            Store <code>state.generation</code> whole. A host that copies it
+            field by field and leaves out <code>floor</code> lets a forgotten
+            write in a second time.
+          </li>
+          <li>
+            It is one-way for a room: once a room dropped an origin, do not
+            serve it with an older relay.
+          </li>
+        </ul>
+      </docs-section>
+
       <docs-section title="Adapters" id="adapters">
         <p>
           The relay is pure over injected sockets, so an adapter is a few lines
@@ -127,6 +162,11 @@ import { DocSection } from '../../../layout/doc-section';
   `,
 })
 export class MeshRelay {
+  protected readonly origins = `const relay = createRelay({
+  policy: { verifyCitations: true }, // cuts need it
+  compaction: { tombstones: { soft: 200, hard: 2000 }, origins: { afterCuts: 8 } },
+});`;
+
   protected readonly create = `import { createRelay } from '@mmstack/mesh-protocol';
 
 const relay = createRelay({

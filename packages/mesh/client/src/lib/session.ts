@@ -110,21 +110,25 @@ export type MeshConflict = {
 
 /**
  * Why an own write was not stored: `'generation'` (written in a room generation a cut or a lost
- * room creation closed), `'schema'` (a data shape older than the room's), `'order'` (a version below
- * this origin's admitted maximum that was never admitted: a second writer on one origin),
+ * room creation closed), `'expired'` (this client has no saved outbox and was away for more cuts than
+ * the room keeps an origin for: the room may or may not have the write), `'schema'` (a data shape
+ * older than the room's), `'order'` (a version below this origin's admitted maximum that was never
+ * admitted: a second writer on one origin),
  * `'compacting'` (a host refused it while this client was declared ready for a cut) or
  * `'incompatible'` (a restored write this client can no longer send).
  */
 export type UnstoredReason =
   | 'generation'
+  | 'expired'
   | 'schema'
   | 'order'
   | 'compacting'
   | 'incompatible';
 
 /**
- * An own write that is not in the room and never will be, listed until the application dismisses it.
- * It is listed once its verdict is stored, and again after a reboot until its dismissal is stored.
+ * An own write that is not in the room and never will be (or, `'expired'`, may be there and is not
+ * sent again), listed until the application dismisses it. It is listed once its verdict is stored,
+ * and again after a reboot until its dismissal is stored.
  */
 export type UnstoredWrite = {
   /** The envelope as it was authored: its values, so the application can offer to write them again. */
@@ -280,6 +284,8 @@ export type MeshSessionOptions<T extends object> = {
    * mints under that origin and takes its emission floors from the journal's state.
    */
   readonly journal: SessionJournal;
+  /** `journal` is held in memory: its origin is gone with this session, and the relay is told so. */
+  readonly passing?: boolean;
   readonly policies?: readonly MergePolicyEntry[];
   readonly policy?: OpPolicy;
   readonly ctx?: Omit<PrincipalCtx, 'writer'>;
@@ -359,6 +365,7 @@ export type MeshSession = {
    * reason stands. While a conflict is held it
    * rejects with `conflict: <cause>` of the oldest one. A write the relay refused rejects the waiters
    * pending when its verdict is stored with `refused: <reason>`; a later call does not wait for it.
+   * `refused: expired` is no answer of the relay: the room may or may not have that write.
    *
    * With a relay whose adapter confirms durability before echoing, acknowledged means
    * stored; against a relay that echoes eagerly it means only "the relay has it".
@@ -419,6 +426,7 @@ const HELD_DIRECTS = 256;
 
 const UNSTORED_REASON: Partial<Record<JournalVerdict, UnstoredReason>> = {
   discarded: 'generation',
+  expired: 'expired',
   schema: 'schema',
   order: 'order',
   compacting: 'compacting',
@@ -592,6 +600,8 @@ export function meshSession<T extends object>(
 
   // what was handed to the current connection, per version and the instance it went into
   const sent = new Set<string>();
+  // the highest version ever handed to a transport: a pending write above it cannot have been taken
+  let maxSent = 0;
   const sentMark = (version: number, inst: string): string =>
     `${version}|${inst}`;
   let installed: Installed | null = null;
@@ -836,6 +846,7 @@ export function meshSession<T extends object>(
       rid,
       ...(named ? { seq: lastSeq, instance: lastInst as string } : {}),
       schemaVersion: opt.schemaVersion,
+      ...(opt.passing ? { passing: true as const } : {}),
     });
   };
 
@@ -928,6 +939,8 @@ export function meshSession<T extends object>(
         ? env
         : { ...env, instance: inst, ...schema };
     sent.add(sentMark(env.version, inst));
+    // before the send, which can throw after the frame left
+    if (env.version > maxSent) maxSent = env.version;
     send(on, { t: 'env', room: opt.room, env: out });
   };
 
@@ -1687,7 +1700,9 @@ export function meshSession<T extends object>(
   /**
    * An install of a welcome of a room that is not empty, as one group: `adopted`; `acked` for every
    * pending write the receipts name; `judged` for every write that will not continue. A snapshot
-   * replaces the store with its registers and replays exactly the writes that continue.
+   * replaces the store with its registers and replays exactly the writes that continue. A passing
+   * client that was away for more cuts than the room answers for expires every pending write, or
+   * none: one that was never sent can stand on one that was.
    */
   const install = (msg: WelcomeMsg): boolean => {
     // so what the op log held is replayed
@@ -1697,6 +1712,16 @@ export function meshSession<T extends object>(
     const snapshot = msg.mode === 'snapshot';
     const registers = snapshot ? takeGeneration(msg) : undefined;
     const receipts = snapshot ? msg.receipts : undefined;
+    const away =
+      snapshot &&
+      opt.passing === true &&
+      !!journalOrigin &&
+      !!s.gen &&
+      s.gen.lineage === msg.lineage &&
+      s.gen.index < (msg.floor ?? 0) &&
+      !Object.hasOwn(msg.receipts, journalOrigin) &&
+      s.entries.some((e) => e.verdict === null && e.env.version <= maxSent);
+    const notStored: JournalVerdict = away ? 'expired' : 'discarded';
     const named = (v: number): boolean =>
       !!receipts && !!journalOrigin && receiptsHold(receipts, journalOrigin, v);
     const acks: JournalRecord[] = [];
@@ -1708,7 +1733,7 @@ export function meshSession<T extends object>(
     const lost = lostParked(s);
     for (const v of lost)
       if (named(v)) acks.push(ackedRec(v, true));
-      else verdicts.push(judged(v, 'discarded'));
+      else verdicts.push(judged(v, notStored));
     if (lost.length) skip = new Set(lost);
     // a pending seed meets a welcome that is not empty: named by the receipts it was admitted (the
     // writes after it go on as ordinary pending writes of its generation); of its own instance and
@@ -1732,7 +1757,7 @@ export function meshSession<T extends object>(
       } else {
         verdicts.push(
           judged(ps.version, 'fenced'),
-          ...unnamed.map((v) => judged(v, 'discarded')),
+          ...unnamed.map((v) => judged(v, notStored)),
         );
         skip = new Set([ps.version, ...unnamed]);
       }
@@ -1756,6 +1781,10 @@ export function meshSession<T extends object>(
     for (const e of tail.keep) {
       const env = e.env;
       const v = env.version;
+      if (away) {
+        verdicts.push(judged(v, 'expired'));
+        continue;
+      }
       // the relay admitted a later write of this origin, or stamped one above it, and never this
       // one: it was refused and the answer was not heard. Replayed, it would hold what the room
       // no longer may

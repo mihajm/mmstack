@@ -109,13 +109,16 @@ import { DocSection } from '../../../layout/doc-section';
           a room generation, or saved by a build that can no longer send it) is
           listed in <code>mesh.unstored()</code> with its envelope, its reason
           and <code>dismiss()</code>. The list is saved with the outbox, so an
-          entry stays until you dismiss it. <code>clearOutbox()</code> discards
-          every write not yet in the room, every conflict and every
-          <code>unstored</code> entry, and ends the session; its promise
-          resolves once the store holds the wipe. On a handle that runs over
-          memory (no outbox, an <code>'ephemeral'</code> tab beside the tab that
-          holds the outbox, or an outbox that could not be read) it resolves
-          without touching a saved outbox the handle never held.
+          entry stays until you dismiss it. One reason says less:
+          <code>'expired'</code> means that this client has no outbox and was
+          away for longer than the relay keeps such a client, so the room may
+          have the write. <code>clearOutbox()</code> discards every write not
+          yet in the room, every conflict and every <code>unstored</code> entry,
+          and ends the session; its promise resolves once the store holds the
+          wipe. On a handle that runs over memory (no outbox, an
+          <code>'ephemeral'</code> tab beside the tab that holds the outbox, or
+          an outbox that could not be read) it resolves without touching a saved
+          outbox the handle never held.
         </p>
         <docs-code [code]="acked" lang="ts" />
       </docs-section>
@@ -264,7 +267,8 @@ meshSync(board, {
   protected readonly acked = `await mesh.whenAcked(); // every edit is the room's, and saved
 
 for (const w of mesh.unstored()) {
-  offerToWriteAgain(w.env, w.reason); // the envelope holds the values
+  if (w.reason === 'expired') askToCheck(w.env); // the document may show it already
+  else offerToWriteAgain(w.env, w.reason); // the envelope holds the values
   w.dismiss();
 }`;
 

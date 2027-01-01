@@ -169,6 +169,9 @@ import {
 import { type FoldFn, createConvergingApply } from '@mmstack/primitives/core';
 import { describe, expect, it } from 'vitest';
 import {
+  FINDINGS,
+  PEER_CHANNEL,
+  run,
   ALL,
   type Gen,
   INITIAL,
@@ -287,6 +290,16 @@ describe('generation cut: the covers oracle on its own', () => {
         ops: [{ path: ['x'], cites: [sib('A', 12), sib('D', 15)] }],
       }),
     ).toHaveLength(2);
+  });
+  it('a dot between the cut and the first write of its origin since is uncovered, however much the origin wrote after', () => {
+    const since: OEnv = {
+      origin: 'A',
+      hlc: { p: 40, l: 0 },
+      ops: [{ path: ['x'], cites: [] }],
+    };
+    const s = oView(seed, pre, [since]);
+    expect(oracleDecide(s, env([sib('A', 14)]))).toBe('conflict');
+    expect(oracleDecide(s, env([sib('A', 40)]))).toBe('apply');
   });
   it('a new-generation dot is covered by the generation registers (sibling or mark); a create with no cites applies', () => {
     const e1: OEnv = {
@@ -636,6 +649,16 @@ describe('generation cut: properties, a short daily sample', () => {
   it('the base configuration over 30 seeds keeps every asserted class clean', () => {
     clean(sweep('base, daily sample', {}, 30, STEPS), ...ALL);
   }, 300_000);
+  // the four seeds where a replay cites a peer's write from before the cut that the room never admitted
+  it.each([78, 374, 508, 574])(
+    'a cite of a write the room never admitted is refused, and nothing else breaks (seed %i)',
+    (seed) => {
+      const open = (c: string) => !PEER_CHANNEL.includes(c) && !FINDINGS.has(c);
+      const w = run(seed, STEPS, { citePeer: true }, open);
+      expect([...w.violations].filter(([c]) => open(c))).toEqual([]);
+    },
+    60_000,
+  );
 });
 
 describe('generation cut: pinned — authority and replay (Q1–Q4)', () => {

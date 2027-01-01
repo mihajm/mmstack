@@ -206,8 +206,10 @@ export type AgentSeat<T extends object> = {
   conflicts(): readonly MeshConflict[];
   /**
    * The seat's writes that are not in the room and never will be, in the order they were made:
-   * refused by the relay or discarded with a room generation. Each entry holds the write, its
-   * reason and `dismiss()`, which removes it.
+   * refused by the relay or discarded with a room generation. One reason says less: `'expired'` is a
+   * write of a seat that was away for more cuts than the room keeps an origin for; it is not sent
+   * again, and the room may or may not have it. Each entry holds the write, its reason and
+   * `dismiss()`, which removes it.
    */
   readonly unstored: Signal<readonly UnstoredWrite[]>;
   /** The room's compaction state as the relay last announced it; undefined before any notice. */
@@ -263,8 +265,9 @@ export type AgentSeat<T extends object> = {
    * seat ends while writes are outstanding or a write can no longer land, and with `'cleared'`
    * after `clearOutbox()`. While a conflict is held it rejects at once with `conflict: <cause>`; a
    * terminal reason wins. A write the relay refused rejects the calls pending when it is answered
-   * with `refused: <reason>`. The barrier to await before handing a result to something that must
-   * contain every edit.
+   * with `refused: <reason>` (`refused: expired` is no answer of the relay: the room may or may not
+   * have that write). The barrier to await before handing a result to something that must contain
+   * every edit.
    *
    * What a transaction keeps back (see `hold`) is waited for too: until the transaction has ended and
    * what it sent is acknowledged; an abort leaves nothing to wait for. So code inside a transaction
@@ -548,6 +551,7 @@ export function agentSeat<T extends object>(
     const s = meshSession({
       room: opt.room,
       writer: opt.writer,
+      passing: true,
       transport: opt.transport,
       sync: engine,
       journal,

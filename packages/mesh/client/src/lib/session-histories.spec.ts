@@ -8,6 +8,7 @@ import {
   histories,
   history,
 } from './testing/session-histories';
+import { originsHistories } from './testing/origins-histories';
 
 describe('meshSession: random histories', () => {
   it('end with one document, every write recorded and answered, every waiter told', async () => {
@@ -21,4 +22,18 @@ describe('meshSession: random histories', () => {
   it('a seed plays the same history again', async () => {
     expect(await history(7)).toEqual(await history(7));
   });
+});
+
+describe('meshSession: random histories of a room that forgets silent origins', () => {
+  it.each([1, 2])(
+    'with a limit of %i no write lands twice and nobody is told a false thing',
+    async (afterCuts) => {
+      const { wrong, counts } = await originsHistories(1, 60, { afterCuts });
+      expect(wrong).toEqual([]);
+      // the histories reach what they are made of
+      for (const what of ['dropped', 'expired', 'expired, and the room had it'])
+        expect(counts[what] ?? 0, what).toBeGreaterThan(0);
+    },
+    60_000,
+  );
 });

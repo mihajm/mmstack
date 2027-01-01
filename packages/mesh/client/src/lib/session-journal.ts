@@ -39,6 +39,7 @@ export type JournalBinding = {
 /** Every terminal verdict an own write can get. */
 export const JOURNAL_VERDICTS = [
   'discarded',
+  'expired',
   'uncovered',
   'citation',
   'epoch-bump',
@@ -62,6 +63,7 @@ const CONFLICT_VERDICTS: readonly JournalVerdict[] = [
 ];
 const UNSTORED_VERDICTS: readonly JournalVerdict[] = [
   'discarded',
+  'expired',
   'schema',
   'order',
   'compacting',

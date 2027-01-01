@@ -49,6 +49,8 @@ const genesisRecord: GenerationState = {
   preCutMax: {},
   firstStamps: {},
   receipts: {},
+  floor: 0,
+  passing: {},
 };
 
 // ─── oracle: the keep rule and the tombstone count over a full scan ─────────────
@@ -487,7 +489,6 @@ describe('relay: the compaction cut', () => {
     expect(wb).toMatchObject({
       index: 1,
       policy: 'replay',
-      receipts: row.record.receipts,
     });
   });
 
@@ -686,6 +687,10 @@ describe('relay: hydrate and the boot assertions', () => {
       extent: s.generation.extent,
       preCutMax: s.generation.preCutMax,
       firstStamps: s.generation.firstStamps,
+    });
+    const back = member(restarted, 'a');
+    back.hello();
+    expect(back.welcomes()[0]).toMatchObject({
       receipts: s.generation.receipts,
     });
   });
@@ -704,6 +709,8 @@ describe('relay: hydrate and the boot assertions', () => {
       preCutMax: {},
       firstStamps: {},
       receipts: {},
+      floor: 0,
+      passing: {},
     } as const;
     const old = { ...env('a', 3, [set(['k'], 1)], 3, 'g0'), seq: 3 };
     expect(() =>

@@ -275,12 +275,13 @@ reason of any ending that comes first (`'closed'` for `close()`). A crash before
 the outbox as it was, and the next boot continues it and sends what is pending. Called before the
 boot has finished, it clears once the boot is done, or rejects with the boot's reason.
 
-A room keeps an entry for every origin that ever wrote in it, for as long as the room lives, and
-sends them all to each client that joins: about 265 bytes of JSON for each origin, or 110 once the
-room was cut. No release so far drops one. A client without an `outbox` is a new origin at every page
-load, and so is an `'ephemeral'` tab beside the one that holds the outbox; each adds an entry with its
-first write, and none if it only reads. In a room that lives long, give the client an `outbox`: it
-stays one origin over every reload.
+A room keeps an entry for every origin that ever wrote in it, unless its relay is told to drop the old
+ones. A client without an `outbox` is a new origin at every page load, and so is an `'ephemeral'` tab
+beside the one that holds the outbox; each adds an entry with its first write, and none if it only
+reads. In a room that lives long, give the client an `outbox`: it stays one origin over every reload.
+For the clients that have none, the relay's `compaction.origins` option drops those that were away for
+long; a write such a client was still waiting on comes back as `'expired'` in `unstored()`. What an
+entry costs and how to choose the number is in the README of `@mmstack/mesh-protocol`.
 
 A handle runs over memory when it was given no `outbox`, when it is an `'ephemeral'` tab beside
 another tab that holds the outbox, or when the saved outbox could not be read. Called while such a
@@ -707,15 +708,20 @@ watch `unstored` for those.
 
 ```ts
 for (const w of mesh.unstored()) {
-  offerToWriteAgain(w.env, w.reason); // the envelope holds the values that were written
+  if (w.reason === 'expired') askToCheck(w.env); // the document may show it already
+  else offerToWriteAgain(w.env, w.reason); // the envelope holds the values that were written
   w.dismiss(); // removes the entry; it stays listed across reboots until this is saved
 }
 ```
 
 Each entry of `unstored` holds the envelope as it was written, its `reason` (`'generation'`,
-`'schema'`, `'order'`, `'compacting'`, or `'incompatible'` for a saved write this build cannot send)
-and `dismiss()`. The list is in the order the writes were made, and it is empty before the outbox
-has loaded.
+`'schema'`, `'order'`, `'compacting'`, `'incompatible'` for a saved write this build cannot send, or
+`'expired'`) and `dismiss()`. `'expired'` is the one that does not say the room lacks the write: this
+client has no outbox and was away for more cuts than the relay keeps such a client for (its
+`compaction.origins` option), so the room may or may not have it. It expires with everything else that
+was waiting, since a later write can depend on it. Look at the document before you offer it again:
+an item it added to a list may be there. `whenAcked()` rejects with `refused: expired` for it.
+The list is in the order the writes were made, and it is empty before the outbox has loaded.
 
 A write the relay turns into a conflict (`citation` or `epoch-bump`, listed in `conflicts`) is
 outstanding until you discard it or write it again. While one is held, `acked()` is `false` and

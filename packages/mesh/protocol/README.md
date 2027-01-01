@@ -344,6 +344,8 @@ event-sourced journal is just `register checkpoint + envelopes`, compacted by re
 `onCommit` fires synchronously after every envelope is sequenced and retained, with the
 envelope and the room's current `RoomState`: `{ seq, instance, empty, checkpoint(), wm, ranges,
 settled, schemaVersion, generation, everMax, refused }`.
+`everMax` is computed from `settled` and the generation: a checkpoint that leaves it out restores
+the same room.
 Append the envelope to your journal and store a checkpoint with it. The state you restore must
 include the room's last commit. `hydrate` takes the room as the checkpoint describes it and keeps
 only journal entries at or below the checkpoint's `seq`, so a commit made after the checkpoint
@@ -465,6 +467,17 @@ nonce, and a client that learns it drops its own unacknowledged tail loudly and 
 snapshot. That is the one place evidence is discarded on purpose, and the reason the fence must
 ride on the envelope: a nonce announced in welcomes alone cannot stop an envelope already in
 flight or a persisted outbox restored after the cut.
+
+**What grows.** Collection bounds what a room keeps per path. What it keeps per origin is not
+collected: `ranges`, `settled`, `receipts` and the generation's stamps hold one entry for every origin
+that ever wrote in the room, and a cut empties some of them and never `receipts` or `preCutMax`. They
+are in every checkpoint and in every snapshot welcome. With the 36-character origins the client mints
+and one write from each, an origin adds about 330 bytes of JSON to a checkpoint and 265 to a snapshot
+welcome; after a cut, about 180 and 110. So a room that a thousand origins wrote in answers a
+newcomer with about 270 kB, or 110 kB after a cut, however small its document is. An origin that only
+reads adds nothing. This release has no way to drop an entry: a write of that origin that comes late
+could not be told from a new one. Keep the number of origins low instead: a client that keeps its
+origin over reloads (an `outbox` in `@mmstack/mesh`) stays one entry for good.
 
 `relay.unload(room)` is the other half of the same contract: it drops a quiescent room from
 memory, so a relay serving thousands of them holds only the ones somebody is in. It refuses a

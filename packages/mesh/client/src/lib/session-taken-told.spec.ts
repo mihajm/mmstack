@@ -1,5 +1,9 @@
-import { createRelay, type Relay } from '@mmstack/mesh-protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createRelay,
+  type Relay,
+  type RoomState,
+} from '@mmstack/mesh-protocol';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   client,
   conflicted,
@@ -221,6 +225,58 @@ describe('meshSession: an install the engine did not take', () => {
     await a.live();
     expect(seen).toEqual([old]);
     expect(a.session.generation()?.instance).toBe(b.session.instance());
+  });
+
+  it('what was delivered before it still fences an older state of the room', async () => {
+    const policy = { verifyCitations: true };
+    let state!: RoomState;
+    const first = createRelay({
+      policy,
+      onCommit: (_r, _e, s) => void (state = s),
+    });
+    let relay = first;
+    const a = await client(() => relay, 'a');
+    await a.start();
+    write(a, 'a');
+    await settle();
+    const { checkpoint, ...older } = state;
+    const saved = { ...older, registers: checkpoint() };
+    const b = await client(first, 'b');
+    await b.start();
+    write(b, 'later');
+    await settle();
+    expect(a.doc().title).toBe('later');
+    // the cut's welcome is not installed, and the host starts again from a checkpoint before `later`
+    a.arm('added');
+    a.doc.items.set({ k: { n: 1 } });
+    relay = createRelay({ policy });
+    relay.hydrate(ROOM, saved);
+    first.cut(ROOM, { reason: 'compaction' });
+    await settle();
+    await vi.waitFor(() => expect(a.reported).toContain('added raised'));
+    await new Promise<void>((r) => setTimeout(r, 150));
+    await settle();
+    expect(a.doc().title).toBe('later');
+  });
+
+  it('of a room created anew: what the old room delivered does not fence the new one', async () => {
+    const policy = { verifyCitations: true, canBump: () => false };
+    let relay = createRelay({ policy });
+    const a = await client(() => relay, 'a');
+    await a.start();
+    for (const title of ['1', '2', '3', '4', '5', '6']) write(a, title);
+    await settle();
+    relay = createRelay({ policy });
+    const b = await client(relay, 'b');
+    await b.start();
+    a.raiseAtInstall('before');
+    a.lose();
+    await vi.waitFor(() => expect(a.reported).toEqual(['the fold raised']));
+    await a.live();
+    // a refused write asks for the room again, whose count is still below the old one's
+    a.sync.override(() => a.doc.title.set('refused'));
+    await settle();
+    expect(a.doc()).toEqual(b.doc());
   });
 
   it('a refused write it left on the document is carried into an empty room, and is no conflict there', async () => {

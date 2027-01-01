@@ -29,7 +29,8 @@
         "exclude": [
           "**/*.browser.spec.ts",
           "**/*.model.spec.ts",
-          "**/*.model.*.spec.ts"
+          "**/*.model.*.spec.ts",
+          "**/*.nightly.spec.ts"
         ]
       }
     },

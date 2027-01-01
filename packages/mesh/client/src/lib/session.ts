@@ -1,4 +1,5 @@
 import { isDevMode } from '@angular/core';
+import { createWatch, type Watch } from '@angular/core/primitives/signals';
 import {
   checkEnvelope,
   createRegisterStore,
@@ -337,6 +338,8 @@ export type MeshSession = {
    * unsaved on storage and no conflict is held. Once the session has ended by an eject or a close, true exactly when nothing was
    * outstanding at the ending and nothing was written since; false after an ending of the journal
    * and from the call of `clear()`. After an ending it reads true exactly when {@link MeshSession.whenAcked} resolves.
+   * It speaks of writes. What the document shows beside them and is not sent (`sync.settled` is false)
+   * is asked of the engine; the waiters wait for that too, and an ending over it counts as outstanding.
    */
   acked(): boolean;
   /**
@@ -605,6 +608,7 @@ export function meshSession<T extends object>(
   // the ending's own step: what it tells is told although the session has closed
   let inEnding = false;
   let waiters: Waiter[] = [];
+  let settling: Watch | null = null;
   // a refusal and the number of the group that holds its verdict
   type Refusal = {
     readonly reason: UnstoredReason;
@@ -737,8 +741,9 @@ export function meshSession<T extends object>(
     const why = reason ?? state;
     ending = { reason: why, always };
     // read before the hook: the shell closes the journal there. A clear begun counts as outstanding
-    if (always || clearing !== null || outstanding())
+    if (always || clearing !== null || outstanding() || !sync.settled())
       ackFailure = new Error(why);
+    settling?.destroy();
     inEnding = true;
     try {
       hooks.onTerminal?.(state, reason);
@@ -1084,7 +1089,26 @@ export function meshSession<T extends object>(
     }
     const [held] = offered();
     if (held) return (w) => w.reject(new Error(`conflict: ${held.cause}`));
-    return outstanding() ? null : (w) => w.resolve();
+    return outstanding() || !sync.settled() ? null : (w) => w.resolve();
+  };
+
+  // no record tells the session that the document shows no more than what is sent: while a waiter
+  // waits for that, the engine is watched
+  const awaitSettled = (): void => {
+    if (ending || settling || !waiters.length || sync.settled()) return;
+    const watch = createWatch(
+      () => void sync.settled(),
+      () =>
+        queueMicrotask(() => {
+          watch.destroy();
+          if (settling !== watch) return;
+          settling = null;
+          step(release);
+        }),
+      true,
+    );
+    settling = watch;
+    watch.run();
   };
 
   const settleWaiters = (): void => {
@@ -1100,7 +1124,7 @@ export function meshSession<T extends object>(
     }
     if (!waiters.length) return;
     const answer = waiterAnswer();
-    if (!answer) return;
+    if (!answer) return awaitSettled();
     const pending = waiters;
     waiters = [];
     for (const w of pending) answer(w);
@@ -1841,6 +1865,7 @@ export function meshSession<T extends object>(
         if (snapshot && !msg.empty) inStore.clear();
         askSnapshot();
         knownEmpty = msg.empty;
+        const delivered = maxSeq;
         if (msg.instance !== heldBefore) {
           // a new generation starts with nobody pressed, and with no traffic of its own yet
           pressed = false;
@@ -1862,6 +1887,8 @@ export function meshSession<T extends object>(
         if (!ok) {
           // the document is the one from before the welcome, and still shows what was refused
           ({ gen, admission, cover } = before);
+          // unless the journal adopted the new room already, whose traffic is counted from nothing
+          if (heldInstance() === heldBefore) maxSeq = delivered;
           for (const v of carriedRefused) inStore.add(v);
           giveUp(t);
           return;
@@ -2037,12 +2064,9 @@ export function meshSession<T extends object>(
     why: 'transport' | 'send' | 'raised',
   ): void => {
     unlisten();
-    try {
-      t?.close();
-    } catch {
-      // the transport has failed already: its close changes nothing
-    }
-    lost(1006, why);
+    reported(() => t?.close());
+    // the reporter can end the session or replace the transport
+    if (t === transport) lost(1006, why);
   };
 
   // application code raised as something of the room came in: the document lacks it, so the room is
@@ -2203,8 +2227,9 @@ export function meshSession<T extends object>(
         if (clearing !== null && !ending) return reject(new Error('cleared'));
         const waiter = { resolve, reject };
         const answer = waiterAnswer();
-        if (answer) answer(waiter);
-        else waiters.push(waiter);
+        if (answer) return answer(waiter);
+        waiters.push(waiter);
+        awaitSettled();
       }),
     unackedEnvs: () => {
       const d = pendingEnvelopes(durable());

@@ -25,7 +25,7 @@ import { mapJournalStore } from './journal-kv';
 export type Doc = {
   title: string;
   other: string;
-  items: Record<string, number>;
+  items: Record<string, number | { n: number }>;
 };
 export const initial = (): Doc => ({ title: 'init', other: 'init', items: {} });
 export const ROOM = 'r';
@@ -44,23 +44,30 @@ export const raisedBy = (fn: () => void): string | undefined => {
     return (error as Error).message;
   }
 };
-const driver = (): OpLogDriver => (run) => {
-  let scheduled = false;
-  const w = createWatch(
-    () => run(),
-    (x) => {
-      if (scheduled) return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
-        x.run();
-      });
-    },
-    false,
-  );
-  w.notify();
-  return { destroy: () => w.destroy() };
-};
+const driver =
+  (raisedAtTick?: (error: unknown) => void): OpLogDriver =>
+  (run) => {
+    let scheduled = false;
+    const w = createWatch(
+      () => run(),
+      (x) => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          try {
+            x.run();
+          } catch (error) {
+            if (!raisedAtTick) throw error;
+            raisedAtTick(error);
+          }
+        });
+      },
+      false,
+    );
+    w.notify();
+    return { destroy: () => w.destroy() };
+  };
 
 export type Raiser =
   | 'added'
@@ -78,6 +85,8 @@ type Options = {
   readonly transport?: (t: MeshTransport) => MeshTransport;
   /** Hears of each own write before the session does. */
   readonly early?: () => void;
+  /** Hears of a raise as the engine takes a write up by itself; without it, that raise is nobody's. */
+  readonly raisedAtTick?: (error: unknown) => void;
 };
 
 export const ends: (() => void)[] = [];
@@ -116,7 +125,7 @@ export async function client(
   const sync = opSync(doc as never, {
     writer: name,
     origin,
-    driver: driver(),
+    driver: driver(opt.raisedAtTick),
     clock: {
       next: () => {
         hit('clock');
@@ -207,11 +216,12 @@ export async function client(
     w.run();
     return w;
   });
-  ends.push(() => {
+  const end = (): void => {
     for (const w of watched) w.destroy();
     session.close();
     sync.destroy();
-  });
+  };
+  ends.push(end);
   const live = async (): Promise<void> => {
     await vi.waitFor(() => expect(session.status()).toBe('live'));
     await settle();
@@ -273,6 +283,7 @@ export async function client(
     written,
     start,
     live,
+    end,
     lose: () => lose(),
   };
 }

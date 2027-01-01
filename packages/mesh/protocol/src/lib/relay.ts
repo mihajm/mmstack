@@ -385,7 +385,10 @@ export type RoomState = {
    * hand it back through {@link RoomSnapshot.generation}.
    */
   readonly generation: GenerationState;
-  /** Per origin, the highest stamp the room ever held: the next cut's `preCutMax`. */
+  /**
+   * Per origin, the highest stamp the room ever held: the next cut's `preCutMax`. It is computed
+   * from `settled` and the generation's `preCutMax`, so a checkpoint may leave it out.
+   */
   readonly everMax: Readonly<Record<string, Hlc>>;
   /** This generation's journaled refusals, by `origin#version`. */
   readonly refused: Readonly<Record<string, JournaledRefusal>>;
@@ -442,7 +445,7 @@ export type RoomSnapshot = {
    * committed state waits for its durability.
    */
   readonly generation?: GenerationState;
-  /** See {@link RoomState.everMax}. */
+  /** See {@link RoomState.everMax}. Stored or left out, the room is the same. */
   readonly everMax?: Readonly<Record<string, Hlc>>;
   /** See {@link RoomState.refused}. */
   readonly refused?: Readonly<Record<string, JournaledRefusal>>;
@@ -742,7 +745,8 @@ type Room = {
   settled: Map<string, Hlc>;
   head: Head;
   firstStamps: Map<string, Hlc>;
-  everMax: Map<string, Hlc>;
+  /** Stored maxima above what the rest of the checkpoint says of their origin; mostly none. */
+  storedMax: Map<string, Hlc>;
   receipts: Map<string, Ranges>;
   refused: Map<string, JournaledRefusal>;
   /** A restore row owed by a hydrate: handed to the host before the room's next row or answer. */
@@ -906,7 +910,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
         settled: new Map(),
         head: GENESIS,
         firstStamps: new Map(),
-        everMax: new Map(),
+        storedMax: new Map(),
         receipts: new Map(),
         refused: new Map(),
         softDue: false,
@@ -1063,6 +1067,18 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     }
     return recordOf(out);
   };
+  /**
+   * Per origin, the highest stamp the room ever held. No count of its own is kept: stamps rise with
+   * versions, so the bound is that stamp.
+   */
+  const everMaxOf = (room: Room): Map<string, Hlc> => {
+    const out = new Map(Object.entries(boundOf(room)));
+    for (const [origin, h] of room.storedMax) {
+      const cur = out.get(origin);
+      if (!cur || !stampLte(h, cur)) out.set(origin, h);
+    }
+    return out;
+  };
   const lastStampOf = (room: Room, origin: string): Hlc | undefined => {
     const done = room.settled.get(origin);
     const pre = Object.hasOwn(room.head.preCutMax, origin)
@@ -1125,7 +1141,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     settled: settledRecord(room),
     schemaVersion: room.schemaVersion,
     generation: generationOf(room),
-    everMax: recordOf(room.everMax),
+    everMax: recordOf(everMaxOf(room)),
     refused: Object.fromEntries(room.refused),
   });
   /** What every welcome carries besides its body, read now. */
@@ -1241,7 +1257,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     const entering = replay
       ? room.registers.compactionSeed()
       : (supplied ?? []);
-    const preCutMax = enteringMax(room.everMax, entering);
+    const preCutMax = enteringMax(everMaxOf(room), entering);
     room.instance = mintId();
     // a supplied seed is a document: the lineage is no longer empty
     if (!replay) room.empty = false;
@@ -1254,7 +1270,7 @@ export function createRelay(opt: RelayOptions = {}): Relay {
     room.settled.clear();
     room.firstStamps.clear();
     room.refused.clear();
-    for (const [origin, h] of preCutMax) room.everMax.set(origin, h);
+    room.storedMax.clear();
     for (const m of room.members) m.ready = false;
     room.softDue = false;
     const index = room.head.index + 1;
@@ -1551,8 +1567,10 @@ export function createRelay(opt: RelayOptions = {}): Relay {
           room.firstStamps.set(origin, h);
         for (const [origin, r] of Object.entries(g.receipts))
           room.receipts.set(origin, createRanges(r));
-        for (const [origin, h] of Object.entries(snapshot.everMax ?? {}))
-          room.everMax.set(origin, h);
+        for (const [origin, h] of Object.entries(snapshot.everMax ?? {})) {
+          const last = lastStampOf(room, origin);
+          if (!last || !stampLte(h, last)) room.storedMax.set(origin, h);
+        }
         for (const [key, why] of Object.entries(snapshot.refused ?? {}))
           room.refused.set(key, why);
         // a checkpoint written before collection ran at the write can hold what no later write
@@ -1589,7 +1607,6 @@ export function createRelay(opt: RelayOptions = {}): Relay {
         const preCutMax = enteringMax(new Map(), room.registers.checkpoint());
         room.registers.settle(recordOf(preCutMax));
         const seed = room.registers.checkpoint();
-        for (const [origin, h] of preCutMax) room.everMax.set(origin, h);
         room.instance = mintId();
         room.lineage = mintId();
         room.head = {

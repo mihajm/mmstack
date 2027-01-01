@@ -4,6 +4,7 @@ export * from './lib/concurrent';
 export * from './lib/debounced';
 export * from './lib/derived';
 export { nestedEffect, type Frame } from './lib/effect';
+export { frameClock, type FrameClock } from './lib/frame-clock';
 export * from './lib/keep-previous';
 export * from './lib/mappers';
 export * from './lib/mutable';
@@ -12,6 +13,7 @@ export { isBrowser, isServer } from './lib/platform';
 export * from './lib/pooled';
 export * from './lib/semantics';
 export * from './lib/sensors';
+export { spring, type SpringOptions, type SpringSignal } from './lib/spring';
 export * from './lib/store/public_api';
 export * from './lib/stored';
 export {

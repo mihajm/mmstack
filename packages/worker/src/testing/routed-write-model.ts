@@ -20,6 +20,11 @@ export type Rules = {
   readonly checkpointAck: 'none' | 'number';
   /** What a version gap at the replica's door starts: a rehydrate, or only a request for a checkpoint. */
   readonly gap: 'rehydrate' | 'ask';
+  /**
+   * What the number of another origin counts. `held`: it is the checkpoint's, also when that is lower,
+   * and a first write above 1 is a gap. `highest`: it never falls, and a first write is no gap.
+   */
+  readonly counts: 'held' | 'highest';
   /** What a checkpoint does to a known `applied` of the same owner generation. */
   readonly checkpointFrontier: 'replace' | 'join';
   /** The owner's door takes any version above its number, or only the next one. */
@@ -49,6 +54,7 @@ export const REPAIRED: Rules = {
   checkpointFrontier: 'replace',
   door: 'above',
   gap: 'rehydrate',
+  counts: 'held',
   whileRehydrating: 'unknown',
   askAgain: false,
   ownRelay: 'rehydrate',
@@ -69,6 +75,7 @@ export const BEFORE: Rules = {
   checkpointFrontier: 'join',
   door: 'above',
   gap: 'ask',
+  counts: 'highest',
   whileRehydrating: 'known',
   askAgain: true,
   ownRelay: 'ignore',
@@ -322,6 +329,7 @@ export function machine(rules: Rules) {
     const replayed = own ? r.buffer.filter((e) => e.v > writerNumber) : [];
     r.shown = [...held];
     for (const e of replayed) r.shown = add(r.shown, dot(WRITER, e.v));
+    if (rules.counts === 'held') r.seen = {};
     if (!own && writerNumber > (r.seen[WRITER] ?? 0))
       r.seen[WRITER] = writerNumber;
     const o = ownerOrigin(gen);
@@ -381,7 +389,7 @@ export function machine(rules: Rules) {
       if (rules.ownDoor === 'rehydrate') rehydrate(r);
       return;
     }
-    const known = r.seen[origin];
+    const known = r.seen[origin] ?? (rules.counts === 'held' ? 0 : undefined);
     if (known !== undefined && v <= known) return;
     if (known !== undefined && v !== known + 1) {
       if (rules.gap === 'rehydrate') rehydrate(r);

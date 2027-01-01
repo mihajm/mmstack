@@ -15,6 +15,9 @@ const isFiniteHlc = (h: unknown): boolean =>
   typeof h === 'object' &&
   Number.isFinite((h as { p?: unknown }).p) &&
   Number.isFinite((h as { l?: unknown }).l);
+/** What a version and an epoch must be: past it a next one is no longer above it. */
+const isCount = (n: unknown): n is number =>
+  Number.isSafeInteger(n) && (n as number) >= 0;
 const hlcAbove = (a: Hlc, b: Hlc): boolean =>
   a.p > b.p || (a.p === b.p && a.l > b.l);
 
@@ -25,8 +28,8 @@ const hlcAbove = (a: Hlc, b: Hlc): boolean =>
  * TWIN of the client's `validateEnvelope` in @mmstack/primitives; the two must stay byte-identical
  * in their accept/reject decisions (a parity property in the mesh client spec pins this). It
  * validates SHAPE, not authority: authority and access control stay in the relay's policy check.
- * A cite is checked for its shape, and a cite of the envelope's own origin above the envelope's
- * own stamp is rejected. A `delete` whose last segment is a number (an array index) is rejected
+ * A version must be a safe integer above 0 and an epoch one of 0 or more. A cite is checked for its
+ * shape, and a cite of the envelope's own origin above the envelope's own stamp is rejected. A `delete` whose last segment is a number (an array index) is rejected
  * `'index-delete'`: a length change travels as a whole-array write. Last, a seed mark: present,
  * it must be `true` on exactly one root `set` that cites nothing at epoch 0, or the envelope is
  * rejected `'seed-shape'`.
@@ -40,7 +43,7 @@ export function validateEnvelope(env: OpEnvelope): string | null {
   if (!isCleanId(env.origin)) return 'origin';
   if (!isCleanId(env.writer)) return 'writer';
   if (!isFiniteHlc(env.hlc)) return 'hlc';
-  if (!Number.isInteger(env.version) || env.version <= 0) return 'version';
+  if (!isCount(env.version) || env.version === 0) return 'version';
   if (
     env.schemaVersion !== undefined &&
     !Number.isSafeInteger(env.schemaVersion)
@@ -70,9 +73,7 @@ export function validateEnvelope(env: OpEnvelope): string | null {
     if (op.path.length === 0 && op.kind !== 'set') return 'root-op';
     if (op.kind === 'delete' && typeof op.path[op.path.length - 1] === 'number')
       return 'index-delete';
-    const epoch = (op as SyncOp).epoch;
-    if (typeof epoch !== 'number' || !Number.isFinite(epoch) || epoch < 0)
-      return 'epoch';
+    if (!isCount((op as SyncOp).epoch)) return 'epoch';
     const cites = (op as SyncOp).cites;
     if (!Array.isArray(cites)) return 'cites';
     for (const c of cites) {

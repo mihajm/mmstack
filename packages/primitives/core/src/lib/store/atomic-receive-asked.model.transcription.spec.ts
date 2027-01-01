@@ -3,7 +3,7 @@ import { createWatch } from '@angular/core/primitives/signals';
 import { TestBed } from '@angular/core/testing';
 import { describe, expect, it } from 'vitest';
 import { derived } from '../derived';
-import { createHlcClock, type Hlc } from './hlc';
+import { compareHlc, createHlcClock, type Hlc } from './hlc';
 import {
   defaultFold,
   OP_PROTO_VERSION,
@@ -1334,7 +1334,7 @@ describe('a write that code which is only asked makes to the document: the real 
     ['the own writes it remembers, when it is given no tail', false],
   ] as const)
     scenario(
-      `the clock observes the stamp of every envelope a hydrate replays from ${whose}`,
+      `the clock observes, once, a stamp as high as every envelope a hydrate replays from ${whose}`,
       BOTH,
       (mode) => {
         const seen: Hlc[] = [];
@@ -1347,7 +1347,9 @@ describe('a write that code which is only asked makes to the document: the real 
         expect(seen).toEqual([]);
         bring('hydrate', r, given ? [...r.sent] : undefined);
         expect(r.sent).toHaveLength(2);
-        for (const env of r.sent) expect(seen).toContainEqual(env.hlc);
+        expect(seen).toHaveLength(1);
+        for (const env of r.sent)
+          expect(compareHlc(seen[0], env.hlc)).toBeGreaterThanOrEqual(0);
       },
     );
 

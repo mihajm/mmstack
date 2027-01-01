@@ -84,7 +84,7 @@
  *    edit at every path,
  *    plain and bumped (the lived run commits it in its boot frontier, which holds nothing, as a held edit does);
  *    then, in a fresh pair, after both runs hold the room's registers (the lived one by a requested snapshot, the
- *    resumed one by its welcome), a fork commit from a frontier opened before that load, a plain write and a
+ *    resumed one by its welcome), a commit in the view its boot opened with, one from a fork opened then, a plain write and a
  *    bump at every path, one kind per pair. Taken at the end of every history and after one step inside it,
  *    including a point at which the next welcome mints a seed. It shows that a crash is invisible to the next
  *    write. It does not show the floors rule is right: both runs fold the same records with the same rules, so a
@@ -156,7 +156,9 @@
  *    one group; a crash falls between groups, never inside one. A load is one step with its submit.
  *  - the opening: the room exists and P has written; in a quarter of the seeds the client then writes one to
  *    three times (with flushes and crashes between) before its first connect; then it connects and installs.
- *  - a fork is a view frontier on the engine's ingest sequence; a boot opens one before `restore`, and every
+ *  - a fork is a view frontier on the engine's ingest sequence, and a load leaves a write the engine held at
+ *    its place in it, so a fork that lives across a snapshot cites what it had seen (a crash ends a fork: E2
+ *    compares none that was open across it); a boot opens one before `restore`, and every
  *    write before the boot's first welcome is minted in it (a held edit).
  *  - no cut and no eviction while a seed is pending, no cut of an empty room; P does not write into an empty
  *    room. That composition is judged in the client model, at its relay, once its floors follow this rule.
@@ -947,18 +949,26 @@ class Engine {
   }
 
   load(regs: Regs): void {
+    const held = this.regs;
+    const arrived = (p: Path, stamp: number, origin: string): number => {
+      const seq = ++this.seq;
+      const was = held
+        .get(p)
+        ?.find((s) => s.origin === origin && s.stamp === stamp);
+      return was?.seq ?? seq;
+    };
     this.regs = new Map();
     for (const [p, sibs] of regs) {
       this.regs.set(
         p,
-        sibs.map((s) => ({ ...s, seq: ++this.seq })),
+        sibs.map((s) => ({ ...s, seq: arrived(p, s.stamp, s.origin) })),
       );
       if (this.cfg.mutant !== 'loadNoObserve')
         for (const s of sibs) this.observe(s.stamp);
     }
     for (const env of this.own) {
       this.observe(env.stamp);
-      this.ingest(env);
+      this.ingest(env, (p) => arrived(p, env.stamp, env.origin));
     }
   }
 
@@ -1036,9 +1046,9 @@ class Engine {
     return env;
   }
 
-  private ingest(env: Env): void {
+  private ingest(env: Env, arrived = (_: Path): number => ++this.seq): void {
     for (const op of env.ops) {
-      const sib: ESib = { ...sibOf(env, op), seq: ++this.seq };
+      const sib: ESib = { ...sibOf(env, op), seq: arrived(op.path) };
       this.regs.set(
         op.path,
         applyOp(this.regs.get(op.path) ?? [], sib, op.cites, this.cfg.mutant),
@@ -2379,24 +2389,27 @@ const e2 = (make: () => World): Violation[] => {
         resumed,
         resumed.write(p, bump),
       );
-  for (const kind of ['fork', 'plain', 'bump'] as const) {
+  for (const kind of ['boot', 'fork', 'plain', 'bump'] as const) {
     const a = make();
     const b = make();
     a.flushAll();
     b.flushAll();
-    const fa = a.fork();
     a.refresh();
+    const fa = a.fork();
     b.crash();
-    const fb = b.fork();
     b.connect();
     b.recv();
+    const fb = b.fork();
+    // the view a boot opens with holds nothing, in the run that lived as in the one that crashed
+    const viewIn = (fork: number): number | 'live' =>
+      kind === 'boot' ? 0 : kind === 'fork' ? fork : 'live';
     for (const p of PATHS)
       compare(
         `${kind} ${p || 'root'}`,
         a,
-        a.write(p, kind === 'bump', kind === 'fork' ? fa : 'live'),
+        a.write(p, kind === 'bump', viewIn(fa)),
         b,
-        b.write(p, kind === 'bump', kind === 'fork' ? fb : 'live'),
+        b.write(p, kind === 'bump', viewIn(fb)),
       );
   }
   return out;
@@ -3091,10 +3104,11 @@ const afterCut = (cfg: Cfg, policy: Policy) => {
   return { w };
 };
 
-const crossCutFork = (cfg: Cfg) => {
+// `boot`: the view the boot opened with, before the journal was loaded, which holds nothing
+const crossCutFork = (cfg: Cfg, view: 'fork' | 'boot' = 'fork') => {
   const { w, carried } = carriedThenReboot(cfg);
   w.cut('replay');
-  const fork = w.fork();
+  const fork = view === 'boot' ? 0 : w.fork();
   w.connect();
   w.settle();
   const stale = w.write('a', false, fork);
@@ -3146,7 +3160,7 @@ const evidenceThenDrop = (cfg: Cfg) => {
   return { w, del, recreate };
 };
 
-const replayedTail = (cfg: Cfg) => {
+const replayedTail = (cfg: Cfg, view: 'fork' | 'boot' = 'fork') => {
   const w = new World(cfg, { canBump: [] });
   w.peer('a', true);
   w.connect();
@@ -3154,7 +3168,7 @@ const replayedTail = (cfg: Cfg) => {
   const carried = w.write('a', false);
   w.flush();
   w.cut('replay');
-  const fork = w.fork();
+  const fork = view === 'boot' ? 0 : w.fork();
   w.connect();
   w.settle();
   const stale = w.write('a', false, fork);
@@ -3580,14 +3594,26 @@ describe('MODEL resume: pinned schedules', () => {
 });
 
 describe('MODEL resume: the rewritten floors rule', () => {
-  it("a replay cut, a fork opened before the new welcome commits at the kept sibling's path: stamped at the sibling's epoch; under the old rule it is 0 and replaces the own sibling at 1", () => {
+  it("a replay cut, a fork opened before the new welcome commits at the kept sibling's path: it cites the sibling it had seen, at its epoch", () => {
     const ok = crossCutFork(CLEAN);
+    const { version, stamp } = ok.carried;
+    expect(ok.stale.ops[0]!.cites).toEqual([
+      expect.objectContaining({ origin: OWN, stamp }),
+    ]);
+    expect(version).toBeLessThan(ok.stale.version);
+    expect(ok.stale.ops[0]!.epoch).toBe(1);
+    expect(ok.w.acks.has(ok.stale.version)).toBe(true);
+    expect(ok.w.violations).toEqual([]);
+  });
+
+  it("a replay cut, a write in the view its boot opened with, at the kept sibling's path: stamped at the sibling's epoch; under the old rule it is 0 and replaces the own sibling at 1", () => {
+    const ok = crossCutFork(CLEAN, 'boot');
     expect(ok.carried.ops[0]!.epoch).toBe(1);
     expect(ok.stale.ops[0]!.cites).toEqual([]);
     expect(ok.stale.ops[0]!.epoch).toBe(1);
     expect(ok.w.acks.has(ok.stale.version)).toBe(true);
     expect(ok.w.violations).toEqual([]);
-    const bad = crossCutFork(M('noEvidence'));
+    const bad = crossCutFork(M('noEvidence'), 'boot');
     expect(bad.stale.ops[0]!.epoch).toBe(0);
     expect(bad.w.acks.has(bad.stale.version)).toBe(true);
     expect(lawsOf(bad.w)).toContain('E1');
@@ -3640,11 +3666,12 @@ describe('MODEL resume: the rewritten floors rule', () => {
   });
 
   it('a pending write of the older generation replayed into the new one counts after that adopted; not counted, a stale fork replaces it below its epoch', () => {
-    const ok = replayedTail(CLEAN);
+    const ok = replayedTail(CLEAN, 'boot');
+    expect(replayedTail(CLEAN).stale.ops[0]!.epoch).toBe(1);
     expect(ok.w.acks.has(ok.carried.version)).toBe(true);
     expect(ok.stale.ops[0]!.epoch).toBe(1);
     expect(ok.w.violations).toEqual([]);
-    const bad = replayedTail(M('replayedNotCounted'));
+    const bad = replayedTail(M('replayedNotCounted'), 'boot');
     expect(bad.stale.ops[0]!.epoch).toBe(0);
     expect(lawsOf(bad.w)).toContain('E1');
   });

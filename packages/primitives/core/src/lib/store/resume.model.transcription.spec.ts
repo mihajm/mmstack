@@ -44,6 +44,9 @@ import {
  *    are `emitOps` inside `commitScope` with a frontier from `captureFrontier`; the boot frontier is
  *    captured before `restore`. A seed is `seed()`. Each call must hand exactly the envelopes it
  *    mints to the subscriber (one per write or seed, none for `restore` or `hydrate`), else 'H.emits'.
+ *    A write in a fork cites, of what is live, exactly what was held as the fork opened and by every
+ *    checkpoint since, else 'H.fork': this suite's own
+ *    check, for the arrival numbers a `hydrate` keeps.
  *  - a snapshot (welcome or requested) is a real checkpoint of the room's live siblings, water `{}`,
  *    wm `{}` (the high-water never travels through it), handed to `hydrate` with the fold's
  *    pending tail (`resume`) as `pending`. The own evidence of an install is `ownEpochs` of that
@@ -133,6 +136,7 @@ type Check =
   | 'E6'
   | 'E7'
   | 'H.emits'
+  | 'H.fork'
   | 'H.valid';
 const lawOf = (c: Check): Law =>
   c.startsWith('H.') ? 'H' : (c.slice(0, 2) as Law);
@@ -213,6 +217,7 @@ type Rec =
     };
 type Stored = { readonly rec: Rec; readonly group: number };
 
+const dotOfSib = (d: Dot): string => `${d.origin}@${hk(d.hlc)}`;
 const named = (
   ds: readonly Dot[],
   s: { readonly origin: string; readonly stamp: Hlc },
@@ -547,6 +552,19 @@ class Client {
     return this.sync.captureFrontier().seq;
   }
 
+  liveDots(path: Path): string[] {
+    return this.sync.liveAt(REAL[path]).map(dotOfSib);
+  }
+
+  heldDots(): Set<string> {
+    const { registers } = this.sync.snapshot();
+    return new Set(
+      registers.flatMap((r) =>
+        r.siblings.map((s) => `${pathOf(r.path)} ${dotOfSib(s)}`),
+      ),
+    );
+  }
+
   holdsRegisters(): boolean {
     return this.sync.liveUnder([]).length > 0;
   }
@@ -760,6 +778,8 @@ class World {
   private engine!: Client;
   private skew = 0;
   private forks: number[] = [];
+  // what was held as each fork opened, and by every checkpoint since: what the fork may still cite
+  private seen = new Map<number, ReadonlySet<string>>();
   private welcomed = false;
   private connected = false;
   private installed = false;
@@ -854,10 +874,14 @@ class World {
         this.room.regs.get(p)?.find((s) => s.origin === OWN),
       ]),
     );
+    const liveBefore = new Map(
+      PATHS.map((p) => [p, this.engine.liveDots(p)] as const),
+    );
     const env = envOf(
       this.engine.stamp(path, bump, kind, frontier, ++this.content, also),
       bump,
     );
+    if (frontier !== 'live') this.checkFork(env, frontier, liveBefore);
     for (const op of env.ops) {
       const mine = ownInRoom.get(op.path);
       if (
@@ -896,7 +920,38 @@ class World {
     return env;
   }
 
+  private checkFork(
+    env: Env,
+    frontier: number,
+    live: ReadonlyMap<Path, readonly string[]>,
+  ): void {
+    const seen = this.seen.get(frontier);
+    for (const op of env.ops) {
+      const want =
+        live.get(op.path)?.filter((d) => seen?.has(`${op.path} ${d}`)) ?? [];
+      const cited = op.cites.map(dotOfSib);
+      if (want.sort().join() !== cited.sort().join())
+        this.fail(
+          'H.fork',
+          `v${env.version} at ${op.path || 'root'} in a fork cites [${cited.join(' ')}], it had seen [${want.join(' ')}] of what is live`,
+        );
+    }
+  }
+
+  private loadIn(regs: Regs, pending: readonly Env[]): void {
+    const before = this.engine.heldDots();
+    this.engine.load(regs, pending);
+    // a write that was replaced, or that a checkpoint drops, arrives anew when a checkpoint brings it back
+    const held = this.engine.heldDots();
+    for (const [at, dots] of this.seen)
+      this.seen.set(
+        at,
+        new Set([...dots].filter((d) => before.has(d) && held.has(d))),
+      );
+  }
+
   fork(): number {
+    this.seen.set(this.engine.frontier(), this.engine.heldDots());
     this.forks.push(this.engine.frontier());
     return this.forks.length - 1;
   }
@@ -1366,6 +1421,7 @@ class World {
       (msg) => this.fail('H.emits', msg),
     );
     this.forks = [this.engine.frontier()];
+    this.seen = new Map([[this.engine.frontier(), new Set<string>()]]);
     this.loaded = null;
     this.bootSnap = null;
     if (f.tail.length === 0 && f.versionHigh > 0)
@@ -1486,7 +1542,7 @@ class World {
         const at = this.log.length;
         this.submit([{ k: 'adopted', gen: w.gen }]);
         this.installed_(w.gen, at);
-        this.engine.load(new Map(), this.fold().resume);
+        this.loadIn(new Map(), this.fold().resume);
       } else {
         if (
           [...f.floors.values()].some((e) => e > 0) ||
@@ -1571,7 +1627,7 @@ class World {
     const after = this.variant === 'evidenceAfterHydrate' && w.regs !== null;
     if (w.regs !== null) {
       if (after) {
-        this.engine.load(
+        this.loadIn(
           w.regs,
           f.resume.filter((e) => !done.has(e.version)),
         );
@@ -1588,7 +1644,7 @@ class World {
     this.installed_(w.gen, at);
     this.installEnd = this.log.length;
     if (w.regs !== null) {
-      if (!after) this.engine.load(w.regs, this.fold().resume);
+      if (!after) this.loadIn(w.regs, this.fold().resume);
       this.loaded = { gen: w.gen.gen, key: regsKey(w.regs) };
       this.loadTs.push(t);
       this.lastSnap = { t, regs: w.regs };
@@ -1628,7 +1684,7 @@ class World {
   }
 
   private onSnapshot(gen: number, regs: Regs, t: number): void {
-    this.engine.load(regs, this.fold().resume);
+    this.loadIn(regs, this.fold().resume);
     this.loaded = { gen, key: regsKey(regs) };
     this.loadTs.push(t);
     this.lastSnap = { t, regs };
@@ -1918,24 +1974,27 @@ const e2 = (make: () => World): Violation[] => {
         resumed,
         resumed.write(p, bump),
       );
-  for (const kind of ['fork', 'plain', 'bump'] as const) {
+  for (const kind of ['boot', 'fork', 'plain', 'bump'] as const) {
     const a = made();
     const b = made();
     a.flushAll();
     b.flushAll();
-    const fa = a.fork();
     a.refresh();
+    const fa = a.fork();
     b.crash();
-    const fb = b.fork();
     b.connect();
     b.recv();
+    const fb = b.fork();
+    // the view a boot opens with holds nothing, in the run that lived as in the one that crashed
+    const viewIn = (fork: number): number | 'live' =>
+      kind === 'boot' ? 0 : kind === 'fork' ? fork : 'live';
     for (const p of PATHS)
       compare(
         `${kind} ${p || 'root'}`,
         a,
-        a.write(p, kind === 'bump', kind === 'fork' ? fa : 'live'),
+        a.write(p, kind === 'bump', viewIn(fa)),
         b,
-        b.write(p, kind === 'bump', kind === 'fork' ? fb : 'live'),
+        b.write(p, kind === 'bump', viewIn(fb)),
       );
   }
   for (const w of worlds)
@@ -2625,10 +2684,10 @@ const afterCut = (policy: Policy) => {
   return { w };
 };
 
-const crossCutFork = () => {
+const crossCutFork = (view: 'fork' | 'boot' = 'fork') => {
   const { w, carried } = carriedThenReboot();
   w.cut('replay');
-  const fork = w.fork();
+  const fork = view === 'boot' ? 0 : w.fork();
   w.connect();
   w.settle();
   const stale = w.write('a', false, fork);
@@ -2995,8 +3054,18 @@ describe('IMPL resume on opSync: pinned schedules (model lines 3463-3580)', () =
 });
 
 describe('IMPL resume on opSync: the rewritten floors rule (model lines 3582-3706)', () => {
-  it("a replay cut, a fork opened before the new welcome commits at the kept sibling's path: stamped at the sibling's epoch", () => {
+  it("a replay cut, a fork opened before the new welcome commits at the kept sibling's path: it cites the sibling it had seen, at its epoch", () => {
     const ok = crossCutFork();
+    expect(ok.stale.ops[0]!.cites).toEqual([
+      { origin: OWN, hlc: ok.carried.stamp },
+    ]);
+    expect(ok.stale.ops[0]!.epoch).toBe(1);
+    expect(ok.w.acks.has(ok.stale.version)).toBe(true);
+    expect(ok.w.violations).toEqual([]);
+  });
+
+  it("a replay cut, a write in the view its boot opened with, at the kept sibling's path: stamped at the sibling's epoch", () => {
+    const ok = crossCutFork('boot');
     expect(ok.carried.ops[0]!.epoch).toBe(1);
     expect(ok.stale.ops[0]!.cites).toEqual([]);
     expect(ok.stale.ops[0]!.epoch).toBe(1);
@@ -3276,12 +3345,14 @@ describe('IMPL resume on opSync: a crash changes the stamps and nothing else (mo
   });
 
   it(
-    "E7's first exception from the registers: over the random sweep and the hunts every excuse the historical search granted is still granted, and none is new",
+    "E7's first exception from the registers: over the random sweep and the hunts none is new, and of those the historical search granted one is not granted: seed 692, a fork commit that carries the epoch of an admitted write a cut then lost, which the second exception covers",
     () => {
       for (const c of [clean().e7, hunts[0]!().e7, hunts[1]!().e7]) {
         expect(c.both).toBeGreaterThan(0);
-        expect([c.historyOnly, c.registersOnly]).toEqual([0, 0]);
+        expect(c.registersOnly).toBe(0);
       }
+      expect(clean().e7.historyOnly).toBe(1);
+      expect(hunts.map((h) => h().e7.historyOnly)).toEqual([0, 0]);
     },
     LONG,
   );

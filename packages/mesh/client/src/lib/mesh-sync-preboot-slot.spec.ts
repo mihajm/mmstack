@@ -374,7 +374,7 @@ describe('meshSync held boot: what a stored journal may hold', () => {
     },
   );
 
-  it('a peer epoch that is not whole, taken by offline writes, does not cost the next boot its outbox', async () => {
+  it('a peer write at an epoch that is not whole is refused by the relay, and costs the next boot of another no outbox', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const relay = createRelay();
     const halving: MeshTransportFactory = () => {
@@ -417,7 +417,7 @@ describe('meshSync held boot: what a stored journal may hold', () => {
       outbox: { key: 'k', store: plainDisk(backing), crossTab: 'off' },
     });
     await settle();
-    expect(a.s().v).toBe(1);
+    expect(a.s().v).toBe(0);
     offline = true;
     a.s.v.set(2);
     TestBed.tick();
@@ -441,7 +441,7 @@ describe('meshSync held boot: what a stored journal may hold', () => {
     expect(b.mesh.health().droppedOfflineWrites).toBeUndefined();
     const late = tab('wz', directTransport(relay, { writer: 'wz' }));
     await settle();
-    for (const x of [b, peer, late]) {
+    for (const x of [b, late]) {
       expect(x.s().v).toBe(2);
       expect(x.s().title).toBe('offline');
     }

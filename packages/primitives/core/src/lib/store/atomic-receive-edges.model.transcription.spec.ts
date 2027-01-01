@@ -1025,14 +1025,19 @@ describe('the queue of own writes, the clock and the end of a step: the real opS
   );
 
   scenario(
-    'a hydrate from an older checkpoint does not lower a number',
+    'a hydrate from an older checkpoint takes the number down with the state, and a second delivery is taken',
     BOTH,
     (mode) => {
       const r = replica(mode, EMPTY);
+      const turn = replica(mode, EMPTY);
+      for (const env of [R1, R2]) turn.sync.receive(env);
       r.sync.receive(R1);
       r.sync.receive(R2);
       r.sync.hydrate(checkpoint(R1));
+      expect(r.sync.watermark()['r']).toBe(1);
+      r.sync.receive(R2);
       expect(r.sync.watermark()['r']).toBe(2);
+      expect(r.sync.liveUnder([])).toEqual(turn.sync.liveUnder([]));
     },
   );
 

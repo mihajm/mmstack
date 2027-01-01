@@ -59,8 +59,10 @@ vi.setConfig({ testTimeout: 300_000 });
 //       The clock is part of the state.
 //   A2  the number says an envelope of another origin is held exactly when the registers hold
 //       it, wherever it did before the call. After a call that did not raise as well (`clean
-//       A2`), with one exception that is counted: a hydrate from a checkpoint that lacks what
-//       the replica held leaves the number over an envelope no register holds (known, and not mended here).
+//       A2`), also a hydrate from a checkpoint that lacks what the replica held: the number of
+//       another origin falls to the checkpoint's, so a second delivery is taken. One exception is
+//       counted: a checkpoint with a hole in it, whose own number covers a write it lacks, brings
+//       that number along (known, and not mended here).
 //   A3  the document shows what the registers fold to, wherever it did before.
 //   A4  delivering again, clean, ends in the state of a twin that never met a raise.
 //   A5  every subscriber has heard what the twin's has.
@@ -285,6 +287,8 @@ type Seen = {
   waiting: Waiting[];
   gaps: string[];
   gapRaised: Set<Env>;
+  /** How often a hydrate wrote the numbers of its checkpoint. */
+  renumbered: number;
   /** Envelopes the gap callback's doing had covered before the receive went on. */
   refusedCovered: Set<Env>;
   lastSet: Map<string, Written | 'replica'>;
@@ -429,8 +433,8 @@ type Rules = {
   /** Where the checkpoint has no register the old document stays. */
   readonly keepsOldDoc?: boolean;
   readonly appliedStays?: boolean;
-  /** The numbers are the checkpoint's, not the higher of both. */
-  readonly numbersReplaced?: boolean;
+  /** The numbers of other origins are the higher of both, not the checkpoint's. */
+  readonly numbersKept?: boolean;
   // rule 2
   readonly askedMayCall?: boolean;
   readonly askedFlushRuns?: boolean;
@@ -539,7 +543,7 @@ const MARK_AT_END = without('MARK_AT_END', { markAtEnd: true });
 const BUSY_AT_END = without('BUSY_AT_END', { busyAtEnd: true });
 const KEEPS_OLD_DOC = without('KEEPS_OLD_DOC', { keepsOldDoc: true });
 const APPLIED_STAYS = without('APPLIED_STAYS', { appliedStays: true });
-const NUMBERS_REPLACED = without('NUMBERS_REPLACED', { numbersReplaced: true });
+const NUMBERS_KEPT = without('NUMBERS_KEPT', { numbersKept: true });
 const THIRD_COMMITS = without('THIRD_COMMITS', { third: 'commit' });
 const THIRD_UNDOES_ONLY = without('THIRD_UNDOES_ONLY', { third: 'undoOnly' });
 // rule 2
@@ -1373,9 +1377,11 @@ const load = (
     .filter((e) => e.version > (wm.get(e.origin) ?? 0))
     .sort((a, b) => a.version - b.version);
   const number = (): void => {
-    for (const [o, v] of wm)
-      if (rules.numbersReplaced && o !== r.me) r.numbers.set(o, v);
-      else raise(r.numbers, o, v, null);
+    r.seen.renumbered++;
+    if (!rules.numbersKept)
+      for (const o of [...r.numbers.keys()])
+        if (o !== r.me) r.numbers.delete(o);
+    for (const [o, v] of wm) raise(r.numbers, o, v, null);
     for (const e of tail) raise(r.numbers, e.origin, e.version, null);
   };
   const was = r.inStep;
@@ -1964,9 +1970,9 @@ const OWN_PATH: ReadonlySet<Kind> = new Set<Kind>([
 type Run = (r: Replica, w: World, rules: Rules, upTo: UpTo) => void;
 
 /**
- * The checks after a call that did not raise. `before` is the replica as it was. `behind`: the
- * call is a hydrate, whose checkpoint may lack what the replica held; the number then stays
- * over an envelope no register holds, which is counted and not a failure.
+ * The checks after a call that did not raise. `before` is the replica as it was. `wm`: the call is
+ * a hydrate, and these are its checkpoint's numbers. A number over an envelope no register holds is
+ * counted there, and is a failure unless the checkpoint itself covers what it lacks.
  */
 function judgeClean(
   t: Tally,
@@ -1975,15 +1981,17 @@ function judgeClean(
   label: () => string,
   before: Replica,
   pool: readonly Env[],
-  behind: boolean,
+  wm: Checkpoint['wm'] | undefined,
   after?: (r: Replica) => string | undefined,
 ): void {
   t.cleans++;
   const say = (): string => `${rules.name} ${label()} clean`;
   for (const e of pool) {
     if (e.origin === r.me || !sound(before, e) || sound(r, e)) continue;
-    if (behind && covers(r, e)) t.behind++;
-    else fail(t, 'clean A2', () => `${say()}: ${e.id}`);
+    if (!covers(r, e) && !holds(r, e)) continue; // neither held nor claimed
+    if (wm && covers(r, e)) t.behind++;
+    if ((new Map(wm).get(e.origin) ?? 0) >= e.version) continue;
+    fail(t, 'clean A2', () => `${say()}: ${e.id}`);
   }
   const rest = atRest(r, rules);
   const wrong = after?.(r);
@@ -2120,6 +2128,7 @@ const fresh = (
       waiting: [],
       gaps: [],
       gapRaised: new Set(),
+      renumbered: 0,
       refusedCovered: new Set(),
       lastSet: new Map(),
       steps: 0,
@@ -2272,7 +2281,7 @@ function sweepReceive(
               label,
               build(),
               [...prefix, env],
-              false,
+              undefined,
             );
             for (const throwAt of raiseSets(probe.calls, pairs)) {
               const first = judge(
@@ -2310,11 +2319,10 @@ const peerOf = (envs: readonly Env[], name = 'q'): Replica => {
 
 /**
  * After a clean hydrate, against a replica of another name that took the checkpoint's
- * envelopes (`fed`) one by one and then what this replica told. `was`: the replica before.
+ * envelopes (`fed`) one by one and then what this replica told.
  */
 const asPeer = (
   r: Replica,
-  was: Replica,
   state: Checkpoint,
   fed: readonly Env[],
 ): string | undefined => {
@@ -2323,15 +2331,11 @@ const asPeer = (
     return 'not the registers of a peer that heard the same';
   if (r.numbers.get(r.me) !== q.numbers.get(r.me))
     return 'not the own number a peer has';
-  // every other number is the higher of what it was and what the checkpoint says
+  // every other number is what the checkpoint says
   const wm = new Map(state.wm);
   for (const o of new Set([...r.numbers.keys(), ...wm.keys()]))
-    if (
-      o !== r.me &&
-      (r.numbers.get(o) ?? 0) !==
-        Math.max(was.numbers.get(o) ?? 0, wm.get(o) ?? 0)
-    )
-      return `not the higher number of ${o}`;
+    if (o !== r.me && (r.numbers.get(o) ?? 0) !== (wm.get(o) ?? 0))
+      return `not the checkpoint's number of ${o}`;
   // the document is the checkpoint's, and what the registers fold to
   const shown: Record<string, number> = { ...state.doc };
   for (const [path, c] of r.cells) {
@@ -2385,8 +2389,15 @@ function sweepHydrate(
               const clean = build();
               op(clean, probe, rules, 'all');
               const was = build();
-              judgeClean(out.tally, rules, clean, label, was, envs, true, (r) =>
-                asPeer(r, was, state, fed),
+              judgeClean(
+                out.tally,
+                rules,
+                clean,
+                label,
+                was,
+                envs,
+                state.wm,
+                (r) => asPeer(r, state, fed),
               );
               for (const throwAt of raiseSets(probe.calls, pairs)) {
                 const first = judge(
@@ -2948,7 +2959,11 @@ function inTurnRaised(rules: Rules, from: number, runs: number): Engine {
     const inner = w.hook;
     let fell = false;
     const high = new Map<string, number>();
+    let renumbered = 0;
     w.hook = (i, kind, hint) => {
+      // a hydrate takes a number down with the state that held it
+      if (renumbered !== r.seen.renumbered) high.clear();
+      renumbered = r.seen.renumbered;
       for (const [o, v] of r.numbers) {
         if (v < (high.get(o) ?? 0)) fell = true;
         high.set(o, v);
@@ -3218,7 +3233,7 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
         cleans: 1_728,
         raises: 19_392,
         seconds: 0,
-        behind: 432,
+        behind: 0,
         kinds: ALL_KINDS.filter((k) => k !== 'gap'),
         labeled: {
           'the checkpoint holds an own write': 576,
@@ -3234,7 +3249,7 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
       cleans: 1_728,
       raises: 192_768,
       seconds: 4_032,
-      behind: 432,
+      behind: 0,
       kinds: ALL_KINDS.filter((k) => k !== 'gap'),
       labeled: {
         'the checkpoint holds an own write': 576,
@@ -3253,7 +3268,7 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
           cleans: 1_728,
           raises: 192_768,
           seconds: 4_032,
-          behind: 432,
+          behind: 0,
           kinds: ALL_KINDS.filter((k) => k !== 'gap'),
           labeled: {
             'the checkpoint holds an own write': 576,
@@ -3273,7 +3288,7 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
           cleans: 42_336,
           raises: 490_464,
           seconds: 0,
-          behind: 20_808,
+          behind: 1_728,
           kinds: ALL_KINDS.filter((k) => k !== 'gap'),
           labeled: {
             'the checkpoint holds an own write': 14_112,
@@ -3450,12 +3465,21 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
     says(receive2(MARK_AT_END, SETTINGS), 'clean own', 'send told from inside');
   });
 
-  it('a checkpoint that is behind leaves a number over an envelope no register holds, and that is counted', () => {
-    // known: the replica held a1, the checkpoint does not, the number stays
+  it('a checkpoint that is behind takes the number down with the envelope, so a second delivery is taken', () => {
     const [a1] = FOUR;
     const r = prepared([a1], SETTINGS[0]);
     hydrate(r, snapshot(peerOf([], 'p')), world(), RULES);
-    expect([covers(r, a1), holds(r, a1)]).toEqual([true, false]);
+    expect([covers(r, a1), holds(r, a1)]).toEqual([false, false]);
+    receive(r, a1, world(), RULES);
+    expect([covers(r, a1), holds(r, a1)]).toEqual([true, true]);
+
+    const kept = prepared([a1], SETTINGS[0]);
+    hydrate(kept, snapshot(peerOf([], 'p')), world(), NUMBERS_KEPT);
+    receive(kept, a1, world(), NUMBERS_KEPT);
+    expect([covers(kept, a1), holds(kept, a1)]).toEqual([true, false]);
+    const t = sweepHydrate(NUMBERS_KEPT, 1, false).tally;
+    expect(t.behind).toBe(432);
+    expect(broken(t)).toEqual(['clean A2', 'clean peer']);
     // a receive never does that
     expect(sweepReceive(RULES, 2, false).tally.behind).toBe(0);
   });
@@ -3616,7 +3640,7 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
     const e = inTurn(RULES, 1, 150_000);
     expect(e.witness).toEqual([]);
     // `nested`: the runs in which told code did something from inside a call
-    expect([e.runs, e.nested, e.found]).toEqual([150_000, 48_458, {}]);
+    expect([e.runs, e.nested, e.found]).toEqual([150_000, 48_574, {}]);
   });
 
   it('told code that calls back, with one raise somewhere: one tick leaves nothing', () => {
@@ -3703,8 +3727,6 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
     );
     // a subscriber's raise takes the waiting writes with it
     check(RAISE_DROPS_QUEUE, [], ['own'], 'did not hear every own write once');
-    // a hydrate that takes the checkpoint's numbers for lower ones
-    check(NUMBERS_REPLACED, [], ['a number fell']);
     // the number before the fold: a raise leaves an envelope covered that nobody holds
     check(NUMBER_FIRST, [], ['own'], 'is covered and not held after a raise');
     // what a raise leaves set
@@ -4041,12 +4063,11 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
     const [a1, , , b1] = FOUR;
     const fed = [a1, b1];
     const state = snapshot(peerOf(fed, 'p'));
-    const was = prepared([a1], SETTINGS[0]);
     const against = (spoil: (r: Replica) => void): string | undefined => {
       const r = prepared([a1], SETTINGS[0]);
       hydrate(r, state, world(), RULES);
       spoil(r);
-      return asPeer(r, was, state, fed);
+      return asPeer(r, state, fed);
     };
     expect(against(() => undefined)).toBe(undefined);
     expect(against((r) => r.cells.delete('x'))).toBe(
@@ -4056,7 +4077,7 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
       'not the own number a peer has',
     );
     expect(against((r) => r.numbers.set('a', 9))).toBe(
-      'not the higher number of a',
+      "not the checkpoint's number of a",
     );
     expect(against((r) => (r.doc = { ...r.doc, y: 5 }))).toBe(
       'not the document of the checkpoint and the registers',
@@ -4081,13 +4102,13 @@ describe('receive and hydrate, whole or not at all: told code and asked code', (
       ['y', 0],
       ['z', 5],
     ]);
-    // a number is never lowered
+    // a number falls with the state that held it
     const number = (rules: Rules): number | undefined => {
       const r = prepared([a1, a2], SETTINGS[0]);
       hydrate(r, snapshot(peerOf([a1], 'p')), world(), rules);
       return r.numbers.get('a');
     };
-    expect([number(RULES), number(NUMBERS_REPLACED)]).toEqual([2, 1]);
+    expect([number(RULES), number(NUMBERS_KEPT)]).toEqual([1, 2]);
     // what came with the checkpoint arrived before what comes after it
     const r = fresh(false, 0);
     hydrate(r, snapshot(peerOf([a1], 'p')), world(), RULES);

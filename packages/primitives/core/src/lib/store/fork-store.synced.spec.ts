@@ -264,11 +264,41 @@ describe('syncedFork: a checkpoint is loaded while the fork is open', () => {
     expect(afterLoad(() => undefined)).toEqual({ x: 1, writers: ['me'] });
   });
 
-  // The frontier counts arrivals, and a load makes everything arrive again: the commit then cites
-  // nothing. A frontier would have to name the writes it saw for this to hold.
-  it.fails('a hydrate with what the fork already saw: the commit still replaces that value', () => {
+  it('a hydrate with what the fork already saw: the commit still replaces that value', () => {
     expect(
       afterLoad(({ me, peer }) => me.sync.hydrate(peer.sync.snapshot())),
+    ).toEqual({ x: 1, writers: ['me'] });
+  });
+
+  it('a hydrate with a write the fork has not seen: both stay, and the fold decides', () => {
+    const { writers } = afterLoad(({ me, peer }) => {
+      peer.sync.override(() => peer.doc['x'].set(10));
+      me.sync.hydrate(peer.sync.snapshot());
+    });
+    expect(writers).toEqual(['me', 'peer']);
+  });
+
+  it('a hydrate inside the commit: what the fork saw is still replaced', () => {
+    const { me, peer, exchange } = pair({ x: 0, y: 0 });
+    peer.sync.override(() => peer.doc['x'].set(9));
+    exchange();
+    const seen = me.sync.captureFrontier();
+    me.sync.commitScope(seen, () => {
+      me.sync.hydrate(peer.sync.snapshot());
+      me.doc['x'].set(1);
+    });
+    expect(untracked(me.doc)['x']).toBe(1);
+    expect(writersAt(me.sync, 'x')).toEqual(['me']);
+  });
+
+  it('two hydrates: what the fork saw is still replaced', () => {
+    const load = ({ me, peer }: ReturnType<typeof pair>) =>
+      me.sync.hydrate(peer.sync.snapshot());
+    expect(
+      afterLoad((r) => {
+        load(r);
+        load(r);
+      }),
     ).toEqual({ x: 1, writers: ['me'] });
   });
 

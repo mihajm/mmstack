@@ -204,6 +204,9 @@ const isFiniteHlc = (h: unknown): boolean =>
   typeof h === 'object' &&
   Number.isFinite((h as { p?: unknown }).p) &&
   Number.isFinite((h as { l?: unknown }).l);
+/** What a version and an epoch must be: past it a next one is no longer above it. */
+const isCount = (n: unknown): n is number =>
+  Number.isSafeInteger(n) && (n as number) >= 0;
 const hlcAbove = (a: Hlc, b: Hlc): boolean =>
   a.p > b.p || (a.p === b.p && a.l > b.l);
 
@@ -246,8 +249,9 @@ function opShapeFault(op: unknown): OpShapeFault | null {
  * the envelope (no clock, no local state), so every replica accepts or rejects a given envelope
  * identically. This validates SHAPE, not authority: it closes malformed input (control characters
  * in an id or path segment that could forge a path-key separator, a path segment that is neither a
- * string nor a non-negative integer, a non-integer version, a schema version that is not a safe
- * integer (`'schema-version'`), an unknown op kind, a negative epoch,
+ * string nor a non-negative integer, a version that is not a safe integer above 0, a schema version
+ * that is not a safe integer (`'schema-version'`), an unknown op kind, an epoch that is not a safe
+ * integer of 0 or more (`'epoch'`),
  * a malformed cite, a cite of the envelope's own origin above the envelope's own stamp, a root
  * delete, a `delete` whose last segment is an array index (`'index-delete'`: a length change
  * travels as a whole-array write), two ops racing on one path). Last, a seed mark: present, it must
@@ -264,7 +268,7 @@ export function validateEnvelope(env: OpEnvelope): string | null {
   if (!isCleanId(env.origin)) return 'origin';
   if (!isCleanId(env.writer)) return 'writer';
   if (!isFiniteHlc(env.hlc)) return 'hlc';
-  if (!Number.isInteger(env.version) || env.version <= 0) return 'version';
+  if (!isCount(env.version) || env.version === 0) return 'version';
   // a seed or a migration carries it on the wire, though this type does not name it
   const schemaVersion = (env as { readonly schemaVersion?: unknown })
     .schemaVersion;
@@ -277,9 +281,7 @@ export function validateEnvelope(env: OpEnvelope): string | null {
     if (fault) return fault;
     if (op.kind === 'delete' && typeof op.path[op.path.length - 1] === 'number')
       return 'index-delete';
-    const epoch = (op as SyncOp).epoch;
-    if (typeof epoch !== 'number' || !Number.isFinite(epoch) || epoch < 0)
-      return 'epoch';
+    if (!isCount((op as SyncOp).epoch)) return 'epoch';
     const cites = (op as SyncOp).cites;
     if (!Array.isArray(cites)) return 'cites';
     for (const c of cites) {
@@ -949,8 +951,9 @@ export type LiveRegister = {
 /**
  * The highest HLC this replica has applied from each origin: what it has observed, as a version
  * vector. A sibling whose `hlc` is at or below the vector's entry for its origin was observed by
- * this replica (one writer per origin, applied in that writer's order). Monotone: maintained on
- * every ingest and checkpoint load, never lowered by pruning or reset.
+ * this replica (one writer per origin, applied in that writer's order). Maintained on every ingest
+ * and checkpoint load, and never lowered by pruning or a `reset()`. Only {@link OpSync.hydrate}
+ * lowers an entry, where the checkpoint it loads lacks writes of that origin the replica held.
  */
 export type AppliedFrontier = Readonly<Record<string, Hlc>>;
 
@@ -1037,7 +1040,9 @@ export type ConvergingApply = {
   load(registers: readonly RegisterCheckpoint[]): StoreOp[];
   /**
    * Effect-preserving garbage collection, the twin of the relay's `settle`. `settled[o]` is the
-   * stamp at or below which nothing new from origin `o` can arrive. Drops covered siblings and
+   * stamp at or below which nothing new from origin `o` can arrive, a second delivery of an
+   * envelope included: this interface keeps no version numbers, so one that comes again after a
+   * settle would show a superseded value ({@link OpSync.receive} drops it first). Drops covered siblings and
    * watermarks at or below it; never a live tombstone. With `paths`, only the registers at those
    * paths are visited: a replica collects where a write landed.
    */
@@ -1107,7 +1112,11 @@ export function createConvergingApply(opt?: {
    */
   emissionFloor?: (path: readonly Key[]) => number;
 }): ConvergingApply {
-  const { reversible: _internal, ...apply } = createReversibleApply(opt);
+  const {
+    reversible: _reversible,
+    forget: _forget,
+    ...apply
+  } = createReversibleApply(opt);
   return apply;
 }
 
@@ -1119,6 +1128,8 @@ type ReversibleApply = ConvergingApply & {
    * not cover a later write.
    */
   reversible<R>(write: () => R): { readonly value: R; undo(): void };
+  /** Drops what was observed of these origins: the state that held it is about to be replaced. */
+  forget(origins: Iterable<string>): void;
 };
 
 function createReversibleApply(
@@ -1126,8 +1137,19 @@ function createReversibleApply(
 ): ReversibleApply {
   // set while a reversible write runs: how to take back each change so far, oldest first
   let changes: (() => void)[] | undefined;
-  const put = <K, V>(map: Map<K, V>, key: K, value: V): void => {
-    if (changes) {
+  // set once such a write swapped the maps: undoing the swap undoes what is put in the new ones
+  let isSwapped = false;
+  // the maps such a swap replaced: a write they held already keeps its place in the arrivals
+  let replaced:
+    | { readonly registers: typeof registers; readonly seqs: typeof seqs }
+    | undefined;
+  const put = <K, V>(
+    map: Map<K, V>,
+    key: K,
+    value: V,
+    isUndoneBySwap = false,
+  ): void => {
+    if (changes && !(isSwapped && isUndoneBySwap)) {
       const had = map.has(key);
       const was = map.get(key) as V;
       changes.push(() => {
@@ -1166,15 +1188,24 @@ function createReversibleApply(
   let ingestSeq = 0;
   let seqs = new Map<string, Map<string, number>>();
   // per-origin highest HLC applied: the observation vector (survives reset — knowledge, not state)
-  const applied = new Map<string, Hlc>();
+  let applied = new Map<string, Hlc>();
   const observeApplied = (origin: string, hlc: Hlc): void => {
     const cur = applied.get(origin);
-    if (!cur || compareHlc(hlc, cur) > 0) put(applied, origin, hlc);
+    if (!cur || compareHlc(hlc, cur) > 0) put(applied, origin, hlc, true);
   };
-  const setSeq = (key: string, origin: string, seq: number): void => {
+  const setSeq = (
+    key: string,
+    { origin, hlc }: Pick<SyncSibling, 'origin' | 'hlc'>,
+    arrived: number,
+  ): void => {
+    const was = replaced?.registers.get(key)?.siblings.get(origin);
+    const seq =
+      was && compareHlc(was.hlc, hlc) === 0
+        ? (replaced?.seqs.get(key)?.get(origin) ?? arrived)
+        : arrived;
     let sm = seqs.get(key);
-    if (!sm) put(seqs, key, (sm = new Map()));
-    put(sm, origin, seq);
+    if (!sm) put(seqs, key, (sm = new Map()), true);
+    put(sm, origin, seq, true);
   };
   const policies = compilePolicies(opt?.policies ?? []);
   const customFolds = (opt?.folds ?? []).map((e) => ({
@@ -1228,7 +1259,7 @@ function createReversibleApply(
     let reg = registers.get(key);
     if (!reg) {
       reg = { path, siblings: new Map(), water: new Map(), sig: '' };
-      put(registers, key, reg);
+      put(registers, key, reg, true);
     }
     return reg;
   };
@@ -1271,7 +1302,7 @@ function createReversibleApply(
     const live = liveOf(reg);
     const sig = sigOf(live);
     if (sig === reg.sig) return false;
-    if (changes) {
+    if (changes && !isSwapped) {
       const { sig: sigBefore, result } = reg;
       changes.push(() => {
         reg.sig = sigBefore;
@@ -1558,7 +1589,7 @@ function createReversibleApply(
             continue;
           const cur = reg.water.get(c.origin);
           if (!cur || compareHlc(c.hlc, cur) > 0)
-            put(reg.water, c.origin, c.hlc);
+            put(reg.water, c.origin, c.hlc, true);
         }
         const best = reg.siblings.get(env.origin);
         if (!best || compareHlc(env.hlc, best.hlc) > 0) {
@@ -1576,8 +1607,8 @@ function createReversibleApply(
           if (op.kind === 'set' && Object.hasOwn(op, 'prev')) {
             sib.prev = op.prev;
           }
-          put(reg.siblings, env.origin, sib);
-          setSeq(key, env.origin, seq);
+          put(reg.siblings, env.origin, sib, true);
+          setSeq(key, env, seq);
         }
 
         if (o?.local && (sop.epoch ?? 0) > 0) {
@@ -1610,7 +1641,8 @@ function createReversibleApply(
       ): number => {
         let e = holder ? heldFloor(path) : (floors.get(key) ?? 0);
         for (const s of live) if (s.epoch > e) e = s.epoch;
-        return e + bump;
+        // a checkpoint or a persisted floor may hold what no envelope may carry
+        return Math.min(Math.ceil(e), Number.MAX_SAFE_INTEGER) + bump;
       };
       for (const op of ops) {
         const key = keyOf(op.path);
@@ -1707,14 +1739,14 @@ function createReversibleApply(
           observeApplied(s.origin, s.hlc);
           const cur = reg.siblings.get(s.origin);
           if (!cur || compareHlc(s.hlc, cur.hlc) > 0) {
-            put(reg.siblings, s.origin, retained(s));
-            setSeq(key, s.origin, seq);
+            put(reg.siblings, s.origin, retained(s), true);
+            setSeq(key, s, seq);
           }
         }
         for (const [o, h] of Object.entries(r.water)) {
           observeApplied(o, h); // a cited write was applied by the room this state came from
           const cur = reg.water.get(o);
-          if (!cur || compareHlc(h, cur) > 0) put(reg.water, o, h);
+          if (!cur || compareHlc(h, cur) > 0) put(reg.water, o, h, true);
         }
         if (opt?.origin) {
           const own = reg.siblings.get(opt.origin);
@@ -1783,10 +1815,13 @@ function createReversibleApply(
     },
     reset: () => {
       if (changes) {
-        const before = { registers, seqs };
+        const before = { registers, seqs, applied };
         changes.push(() => {
-          ({ registers, seqs } = before);
+          ({ registers, seqs, applied } = before);
         });
+        applied = new Map(applied);
+        isSwapped = true;
+        replaced = { registers, seqs };
       }
       registers = new Map();
       seqs = new Map();
@@ -1805,6 +1840,17 @@ function createReversibleApply(
         throw e;
       } finally {
         changes = undefined;
+        isSwapped = false;
+        replaced = undefined;
+      }
+    },
+    forget: (origins) => {
+      for (const o of origins) {
+        const map = applied;
+        const hlc = map.get(o);
+        if (!hlc) continue;
+        changes?.push(() => map.set(o, hlc));
+        map.delete(o);
       }
     },
   };
@@ -1935,7 +1981,13 @@ export type OpSyncOptions = {
    * `DiffOpsOptions`). `arrays` defaults to `'unit'` here (an `opLog` alone defaults to `'index'`).
    */
   readonly emit?: DiffOpsOptions;
-  /** A version gap from a known origin (missed envelopes) — the resync hook. */
+  /**
+   * Writes of an origin are missing: `expected` is the first of them, `got` the version that came.
+   * The hook to ask a peer for its state. The first write of an origin counts from version 1, so
+   * one that comes in at a higher number is told too. The envelope is taken after the hook returns,
+   * unless the hook took it or loaded a checkpoint that covers it; a checkpoint that lacks still
+   * more is told once more. `override` and `commitScope` throw when they are called from it.
+   */
   readonly onGap?: (origin: string, expected: number, got: number) => void;
   /**
    * A received envelope rejected as malformed by {@link validateEnvelope}, or one of another
@@ -1947,8 +1999,8 @@ export type OpSyncOptions = {
    * Called at every stamp, once for each path stamped, and never cached: a write's epoch at a path
    * is the highest of this number and the epochs of the live siblings it observed there, plus one
    * for a bump. Given, the instance keeps no floors of its own: {@link OpSync.floors} is empty, and
-   * `restore` ignores its floors argument. It must return a finite number that is not negative,
-   * the epochs an envelope may carry, and must not throw: any other value throws a `TypeError`
+   * `restore` ignores its floors argument. It must return a finite number that is not negative
+   * (an epoch is a whole number, so a fraction is rounded up), and must not throw: any other value throws a `TypeError`
    * from the call that takes the write up. That write stays in the store, pending: the next
    * `flush()` stamps it again, and until that works every call that takes it up first throws too.
    * Only a write that an `override` or a `commitScope` ends with is taken back instead.
@@ -2182,8 +2234,16 @@ export type OpSync<T = unknown> = {
    * sibling's register see that write" questions, which relay order can never answer.
    */
   appliedFrontier(): AppliedFrontier;
-  /** Per-origin latest versions — the handshake watermark. */
+  /**
+   * Per-origin latest versions, the handshake watermark. The number of another origin falls when
+   * `hydrate` loads a checkpoint that lacks writes this replica held; its own never does.
+   */
   watermark(): Record<string, number>;
+  /**
+   * The latest version of one origin, or 0 when none is known: {@link OpSync.watermark} at that
+   * origin, without building the whole record. For code that asks at every write. A pure read.
+   */
+  versionOf(origin: string): number;
   /**
    * The full checkpoint (root + register state + watermark), for answering a peer's hello. It
    * leaves out this replica's emission floors (see {@link OpSyncCheckpoint}). Pending local
@@ -2210,8 +2270,12 @@ export type OpSync<T = unknown> = {
    * its root, load its register state, and fold its watermark. Local envelopes the checkpoint
    * doesn't cover (per its watermark) are re-applied on top, so writes made before hydration
    * are never silently lost; the next emitted version continues past the folded watermark and
-   * past every re-applied envelope's version. Pass `pending` (a durable outbox) to rebase from it
-   * instead of the bounded in-memory recent ring, so an offline burst larger than that ring is not
+   * past every re-applied envelope's version. A write of another origin the checkpoint lacks goes
+   * with the state that held it, and {@link OpSync.watermark} and {@link OpSync.appliedFrontier}
+   * stop claiming it: a second delivery is taken, and the next write of that origin tells `onGap`.
+   * A checkpoint that lacks a write below its own number is taken at that number. An entry of `wm`
+   * that is not a safe integer of 0 or more is left out. Pass `pending` (a durable outbox) to rebase
+   * from it instead of the bounded in-memory recent ring, so an offline burst larger than that ring is not
    * dropped from the rebase. One of another protocol makes the call throw with nothing taken, unless
    * the checkpoint covers it. The clock observes every loaded stamp, the re-applied envelopes
    * included, so the next local write is stamped after all of them.
@@ -2247,7 +2311,10 @@ export type OpSync<T = unknown> = {
    * above the tail. When the tail cannot be read (a getter on it throws) or the step fails (the
    * clock, a fold or the document's `equal` throws, or the document does not take the values),
    * nothing of the tail was taken and the replica ends, as by `destroy()`: what waits to be told is
-   * told, and the call throws. A tail whose versions leave no safe integer for one more write is
+   * told, and the call throws. A pending edit the restored document has no place for, as an item
+   * past the end of an array that is shorter now, is not shown: it goes out as a write of its own,
+   * and shows once its place exists. When it cannot be stamped, the call throws and names it; the
+   * tail is in then. A tail whose versions leave no safe integer for one more write is
    * refused: the call throws, nothing of it was taken, and the replica lives. So is a call made
    * while an `override` or a `commitScope` is open, also by a subscriber that is told in it.
    */
@@ -2561,6 +2628,8 @@ export function opSync<T extends object>(
     /** The first raise of a subscriber told of it, whichever call told that subscriber. */
     raised?: Raised;
   };
+  // subscribers being called, one inside another
+  let tellings = 0;
   const isUntold = (q: Queued): boolean => !q.to || q.called < q.to.length;
   // own envelopes whose telling has not ended, oldest first
   const queue = signal<readonly Queued[]>([]);
@@ -2577,6 +2646,8 @@ export function opSync<T extends object>(
   let scopes: readonly Scope<T>[] = [];
   // every scope with an open body, also while its conditions are set aside
   let openScopes = 0;
+  // `onGap` runs inside the receive that found the gap, before the envelope is taken
+  let gapsTold = 0;
   // goes up as the registers take a change: what raised after that stands
   let changesHeld = 0;
   let left: Left<T> | undefined;
@@ -2663,10 +2734,13 @@ export function opSync<T extends object>(
       if (began && !hasEnded && queued.some((q) => q.raised)) return;
       const to = (next.to ??= [...subscribers]);
       while (next.called < to.length) {
+        tellings++;
         try {
           to[next.called++](next.env, next.ctx);
         } catch (error) {
           next.raised ??= { error };
+        } finally {
+          tellings--;
         }
       }
       if (!began) continue;
@@ -2766,17 +2840,23 @@ export function opSync<T extends object>(
   };
 
   /** The envelope of an own write, under the next number and stamp. Nothing is written yet. */
-  const mint = (ops: readonly SyncOp[], seed = false): OpEnvelope => ({
-    proto: OP_PROTO_VERSION,
-    instance: instance ?? '',
-    origin,
-    writer: opt.writer,
-    version: nextVersion(),
-    hlc: ask(() => clock.next()),
-    policyVersion: opt.policyVersion ?? 0,
-    ops,
-    ...(seed ? { seed: true } : {}),
-  });
+  const mint = (ops: readonly SyncOp[], seed = false): OpEnvelope => {
+    if (tellings >= TAKE_UP_LIMIT)
+      throw new Error(
+        `[@mmstack/primitives] a subscriber writes, and makes a call that tells the write, each time it is told of one: ${TAKE_UP_LIMIT} tellings were under way inside one another, so this write was not taken. An edit of the document stays pending. Let the subscriber write only when there is something to change, or leave the \`flush()\` to the app.`,
+      );
+    return {
+      proto: OP_PROTO_VERSION,
+      instance: instance ?? '',
+      origin,
+      writer: opt.writer,
+      version: nextVersion(),
+      hlc: ask(() => clock.next()),
+      policyVersion: opt.policyVersion ?? 0,
+      ops,
+      ...(seed ? { seed: true } : {}),
+    };
+  };
 
   /** The registers hold the envelope: from here on the write is taken up. */
   const takeNumber = (env: OpEnvelope): void => {
@@ -3446,10 +3526,10 @@ export function opSync<T extends object>(
   };
 
   /** Stamps every own write before the step: what comes in was not seen by whoever made them. */
-  const open = (stamps: readonly Hlc[]): void => {
+  const open = (highest?: Hlc): void => {
     takeUpAll();
     guarded('incoming', () => {
-      for (const hlc of stamps) ask(() => clock.observe(hlc));
+      if (highest) ask(() => clock.observe(highest));
     });
     takeUpAll();
   };
@@ -3587,6 +3667,10 @@ export function opSync<T extends object>(
       return;
     }
     refuseIfAsked(method);
+    if (gapsTold)
+      throw new Error(
+        `[@mmstack/primitives] ${method} was called from \`onGap\`, while the envelope that told the gap is being received: nobody could be told of what the scope writes. Nothing was written, and the envelope is not taken unless the hook catches this. Ask for what is missing in \`onGap\`, and open the scope once \`receive\` has returned.`,
+      );
     refuseIfStopped();
     refuseOverLeft(method);
     try {
@@ -3644,6 +3728,24 @@ export function opSync<T extends object>(
     };
   };
 
+  /**
+   * Takes up edits that were pending and that the restored document has no place for (an index past
+   * the end of an array): no diff finds them any more, and the registers show one once its place is
+   * there.
+   */
+  const sendUnplaced = (ops: readonly StoreOp[]): void => {
+    const pre = log.baseline();
+    try {
+      emitLocal(ops, pre, pre, 'emission');
+    } catch (cause) {
+      const places = ops.map(({ path }) => JSON.stringify(path)).join(', ');
+      throw new Error(
+        `[@mmstack/primitives] the tail was restored, but an edit that was pending is lost, at ${places}: the restored document has no place for it, and it could not be sent (${String(cause)}). Make it again if it is still wanted.`,
+        { cause },
+      );
+    }
+  };
+
   const restoreTail: OpSync<T>['restore'] = (...handed) => {
     let tail: ReturnType<typeof readTail>;
     try {
@@ -3660,6 +3762,7 @@ export function opSync<T extends object>(
       );
 
     let took = false;
+    let unplaced: readonly StoreOp[] = [];
     try {
       ask(() => {
         if (clockHigh) clock.observe(clockHigh); // an acked, dropped tail still moved the clock
@@ -3676,7 +3779,14 @@ export function opSync<T extends object>(
           if (!deltas.length) return undefined;
           const pre = log.baseline();
           const base = applyOps(pre, deltas);
-          return { next: withWritesSince(base, pre, now), base };
+          let next = base;
+          if (!Object.is(pre, now))
+            unplaced = changesBetween(pre, now).filter((op) => {
+              const without = next;
+              next = applyOps(without, [op]);
+              return Object.is(next, without);
+            });
+          return { next, base };
         },
         () => {
           took = true;
@@ -3689,6 +3799,7 @@ export function opSync<T extends object>(
       if (took) throw error;
       end({ error });
     }
+    if (unplaced.length) sendUnplaced(unplaced);
 
     // an outbox written under another protocol folds differently: it is dropped, loudly, and only
     // now, so that a write of the hook goes out above the tail
@@ -3749,15 +3860,23 @@ export function opSync<T extends object>(
       const covered = (): boolean => (versions.get(from) ?? -1) >= version;
       if (covered()) return; // duplicate: idempotent
       take(() => {
-        const known = versions.get(from);
-        if (known !== undefined && version !== known + 1) {
-          opt.onGap?.(from, known + 1, version);
+        // told again only when the hook loaded a checkpoint that lacks still more
+        for (let told = Infinity; ;) {
+          const held = versions.get(from) ?? 0;
+          if (version === held + 1 || held >= told) break;
+          told = held;
+          gapsTold++;
+          try {
+            opt.onGap?.(from, held + 1, version);
+          } finally {
+            gapsTold--;
+          }
           // the gap callback may have ended it, stopped the scope or taken this
           if (hasEnded) return;
           refuseIfStopped();
           if (covered()) return;
         }
-        open([hlc]);
+        open(hlc);
         guarded('incoming', () =>
           step(
             () => conv.ingest(head),
@@ -3836,6 +3955,7 @@ export function opSync<T extends object>(
         fn,
       ),
     watermark: () => Object.fromEntries(versions),
+    versionOf: (o) => versions.get(o) ?? 0,
     settle: (settled, paths) => {
       if (hasEnded) return;
       refuseIfAsked('settle');
@@ -3897,12 +4017,18 @@ export function opSync<T extends object>(
       }
 
       const read = readHanded(() => {
-        const numbers = new Map(Object.entries(state.wm ?? {}));
-        const stamps: Hlc[] = [];
-        const keep = ({ p, l }: Hlc): Hlc => ({ p, l });
+        // an entry that is no version claims nothing
+        const numbers = new Map(
+          Object.entries(state.wm ?? {}).filter(([, v]) => isCount(v)),
+        );
+        let highest: Hlc | undefined;
+        const keep = ({ p, l }: Hlc): void => {
+          const hlc = { p, l };
+          if (!highest || compareHlc(hlc, highest) > 0) highest = hlc;
+        };
         for (const r of state.registers ?? []) {
-          for (const s of r.siblings) stamps.push(keep(s.hlc));
-          for (const h of Object.values(r.water)) stamps.push(keep(h));
+          for (const s of r.siblings) keep(s.hlc);
+          for (const h of Object.values(r.water)) keep(h);
         }
         const uncovered = (envs: readonly OpEnvelope[]): OpEnvelope[] =>
           envs.filter((env) => env.version > (numbers.get(env.origin) ?? 0));
@@ -3916,13 +4042,12 @@ export function opSync<T extends object>(
           );
         }
         // like receive: local stamps must sort after every write this state carries
-        for (const env of given ?? uncovered(recentLocal))
-          stamps.push(keep(env.hlc));
-        return { numbers, stamps, uncovered, given };
+        for (const env of given ?? uncovered(recentLocal)) keep(env.hlc);
+        return { numbers, highest, uncovered, given };
       });
 
       take(() => {
-        open(read.stamps);
+        open(read.highest);
         const replayed = ask(() => {
           const once = new Map<string, OpEnvelope>();
           for (const e of [
@@ -3934,10 +4059,19 @@ export function opSync<T extends object>(
           }
           return [...once.values()].sort((a, b) => a.version - b.version);
         });
+        const numbers = new Map(read.numbers);
+        for (const { origin: o, version } of replayed)
+          numbers.set(o, Math.max(numbers.get(o) ?? 0, version));
+        // the state that goes held writes of these that the new one lacks. The own number stays:
+        // the next write is counted from it
+        const fallen = [...versions]
+          .filter(([o, v]) => o !== origin && v > (numbers.get(o) ?? 0))
+          .map(([o]) => o);
         guarded('incoming', () =>
           step(
             () => {
               conv.reset();
+              conv.forget(fallen);
               // parity: the root is what THIS fold derives from the loaded registers, whatever fold
               // wrote the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
               const deltas = conv.load(state.registers ?? []);
@@ -3953,11 +4087,9 @@ export function opSync<T extends object>(
             },
             () => {
               setLeft(undefined);
-              const raise = (o: string, v: number): void => {
+              for (const o of fallen) versions.delete(o);
+              for (const [o, v] of numbers)
                 versions.set(o, Math.max(versions.get(o) ?? 0, v));
-              };
-              for (const e of replayed) raise(e.origin, e.version);
-              for (const [o, v] of read.numbers) raise(o, v);
             },
           ),
         );
@@ -4011,7 +4143,8 @@ export function opSync<T extends object>(
  * that was taken: see {@link SyncedFork}. A transaction that aborts puts the edits back, and what
  * the fork had observed with them. A commit replaces the committer's OWN earlier write at the same
  * path even when the fork did not observe it (one live write per writer per path); writes by other
- * writers stay concurrent. After `commit()` the base shows what the registers hold, the same value
+ * writers stay concurrent. A checkpoint loaded meanwhile (`hydrate`) changes nothing of what the fork
+ * observed: a write it had seen is still replaced, one the checkpoint brings is not. After `commit()` the base shows what the registers hold, the same value
  * every peer shows (a store that agreed with its registers, seeded or hydrated, agrees after; a
  * value no register knows stays); a synchronous read inside the commit sees the raw staged value
  * until the commit's scope flushes. Pass the same `store` and `sync`
@@ -4021,7 +4154,7 @@ export function opSync<T extends object>(
 export function syncedFork<T extends Record<string, any>>(
   sync: Pick<
     OpSync,
-    'origin' | 'captureFrontier' | 'commitScope' | 'watermark'
+    'origin' | 'captureFrontier' | 'commitScope' | 'versionOf'
   >,
   store: WritableSignalStore<T>,
   opt?: ForkStoreOptions<T>,
@@ -4035,7 +4168,7 @@ export function syncedFork<T extends Record<string, any>>(
   return createFork(store, opt, {
     commit: (body) =>
       sync.commitScope(untracked(frontier) ?? sync.captureFrontier(), body),
-    stamped: () => sync.watermark()[sync.origin] ?? 0,
+    stamped: () => sync.versionOf(sync.origin),
     observe: () => set(sync.captureFrontier()),
     forget: () => set(undefined),
   });

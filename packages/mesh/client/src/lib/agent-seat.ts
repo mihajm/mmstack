@@ -693,7 +693,7 @@ export function agentSeat<T extends object>(
           captureFrontier: () => (sync ? sync.captureFrontier() : { seq: 0 }),
           commitScope: (frontier, fn) =>
             sync ? sync.commitScope(frontier, fn) : fn(),
-          watermark: () => sync?.watermark() ?? {},
+          versionOf: (o) => sync?.versionOf(o) ?? 0,
         },
         doc,
         forkOpt,

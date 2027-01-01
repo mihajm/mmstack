@@ -589,6 +589,9 @@ class Plain {
     this.regs.load(from.regs);
     const covered = from.numbers.get(this.origin) ?? 0;
     for (const env of this.sent) if (env.version > covered) this.regs.take(env);
+    // the state that held the writes of others is gone, and so is the claim to have them
+    for (const o of [...this.numbers.keys()])
+      if (o !== this.origin) this.numbers.delete(o);
     for (const [o, n] of from.numbers)
       this.numbers.set(o, Math.max(this.numbers.get(o) ?? 0, n));
     this.settled = this.regs.document();

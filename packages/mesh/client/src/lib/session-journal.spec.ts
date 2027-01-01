@@ -875,14 +875,16 @@ describe('session journal validators', () => {
     expect(isJournalRecord(v)).toBe(false);
   });
 
-  it('accepts any finite epoch that is not negative, as the wire does, and floorAt gives it back', () => {
+  it('accepts a floor of any finite epoch that is not negative, and floorAt gives it back; a write only at an epoch the wire takes', () => {
     const s = last([
       born,
       adopted('i', [{ path: ['a'], epoch: 0.5 }]),
-      write(1, 'b', 1.5),
+      write(1, 'b', 1),
     ]);
     expect(floorAt(s, ['a'])).toBe(0.5);
-    expect(floorAt(s, ['b'])).toBe(1.5);
+    expect(floorAt(s, ['b'])).toBe(1);
+    expect(isJournalRecord(write(1, 'b', 1))).toBe(true);
+    expect(isJournalRecord(write(1, 'b', 1.5))).toBe(false);
     const settled = {
       ...(roundTrip(s) as Record<string, unknown>),
       settled: [{ path: ['c'], epoch: 2.25 }],

@@ -1450,7 +1450,7 @@ export function meshSync<T extends object>(
             started ? sync.captureFrontier() : { seq: 0 },
           commitScope: (frontier, fn) =>
             started ? sync.commitScope(frontier, fn) : fn(),
-          watermark: () => (started ? sync.watermark() : {}),
+          versionOf: (o) => (started ? sync.versionOf(o) : 0),
         },
         source as unknown as WritableSignalStore<T & Record<string, any>>,
         forkOpt,

@@ -462,17 +462,21 @@ describe('opSync with an emissionFloor: a number that is not an epoch never reac
   );
 
   it.each([
-    ['a whole number', 2],
-    ['a fraction', 1.5],
-  ])('a holder number that is %s is the floor', (_d, n) => {
-    const x = bare(() => n);
-    x.s.set({ v: 'a' });
-    x.sync.flush();
-    expect(x.out.map((e) => [validateEnvelope(e), e.ops[0].epoch])).toEqual([
-      [null, n],
-    ]);
-    x.sync.destroy();
-  });
+    ['a whole number', 2, 2],
+    ['a fraction', 1.5, 2],
+    ['past the last safe integer', 2 ** 60, Number.MAX_SAFE_INTEGER],
+  ])(
+    'a holder number that is %s is the floor: %s goes out as %s',
+    (_d, n, epoch) => {
+      const x = bare(() => n);
+      x.s.set({ v: 'a' });
+      x.sync.flush();
+      expect(x.out.map((e) => [validateEnvelope(e), e.ops[0].epoch])).toEqual([
+        [null, epoch],
+      ]);
+      x.sync.destroy();
+    },
+  );
 });
 
 describe('opSync.restore: where the high-water goes', () => {

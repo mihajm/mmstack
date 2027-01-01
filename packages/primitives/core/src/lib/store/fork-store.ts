@@ -1,6 +1,5 @@
 import {
   computed,
-  isDevMode,
   type Signal,
   signal,
   untracked,
@@ -13,9 +12,15 @@ import {
 } from '../concurrent/active-transaction';
 import type { RecordOptions } from '../concurrent/transaction';
 import { toWritable } from '../to-writable';
+import { arrayStarts } from './fork-arrays';
+import type { ArrayRoad } from './array-writes';
 import {
+  ABSENT,
+  fieldOf,
+  holdsAt,
   mergeSlot,
   narrowed,
+  sameSlot,
   shown,
   takenBack,
   written,
@@ -24,9 +29,12 @@ import {
 import { STORE_SHARED_OPTIONS } from './internals';
 import { diffOps, type StoreOp } from './op-log';
 import type { UnwrapOpaque } from './opaque';
-import { structEq } from './predicates';
+import { isRecord, structEq } from './predicates';
 import { toStore, type toStoreOptions } from './store';
 import type { WritableSignalStore } from './types';
+
+// Read in place, not by `isDevMode()`: only so a production build drops what stands behind it.
+declare const ngDevMode: boolean | undefined;
 
 /**
  * A 3-way merge of a forked value against a changed base: given the common `ancestor` (the base as
@@ -68,7 +76,8 @@ export type ForkStrategy<T> = 'fine' | 'coarse' | ReconcileFn<T>;
  *  - A write is compared with what the fork showed, key by key through plain records. Each
  *    difference is one edit; a write of what the fork already shows is none.
  *  - An array is one value. A changed array is an edit of the whole array, so a commit writes the
- *    whole array, also over a row that was changed in the base meanwhile, and nothing says so.
+ *    whole array, also over a row that was changed in the base meanwhile, and nothing says so. Only
+ *    `syncedFork` lays what the fork changed in it into the array as it is by then.
  *  - The order of keys is no edit. A record the base holds shows its keys in the base's order and
  *    the fork's new keys after them.
  *
@@ -157,6 +166,8 @@ type Draft<V> = {
   value(isFresh: boolean): V;
   write(showed: V, wrote: V): void;
   clear(): void;
+  /** Whether it holds an edit at a path or around it. */
+  holdsAt(path: readonly (string | number)[]): boolean;
   /** Keeps what it shows and gives up what the base shows by itself. */
   narrow(): void;
 };
@@ -183,6 +194,7 @@ const editsOver = <V>(base: Signal<V>): Draft<V> => {
     write: (showed, wrote) =>
       keep(edits, written(untracked(edits), showed, wrote)),
     clear: () => keep(edits, undefined),
+    holdsAt: (path) => holdsAt(untracked(edits), path),
     narrow: () =>
       untracked(() =>
         keep(
@@ -193,6 +205,12 @@ const editsOver = <V>(base: Signal<V>): Draft<V> => {
   };
 };
 
+const slotAt = (root: unknown, path: readonly (string | number)[]): unknown =>
+  path.reduce<unknown>(
+    (at, key) => (isRecord(at) ? fieldOf(at, String(key)) : ABSENT),
+    root,
+  );
+
 /** The fork's own value while the base stands still, and the strategy's answer once it moved. */
 const mergedOver = <V>(base: Signal<V>, merge: ReconcileFn<V>): Draft<V> => {
   // a new object for each change of the base: a base may change and hold the same value again
@@ -202,18 +220,23 @@ const mergedOver = <V>(base: Signal<V>, merge: ReconcileFn<V>): Draft<V> => {
     return { at, mine: at.value };
   };
   const held = signal(fresh());
+  const value = (isFresh: boolean): V => {
+    const { at, mine } = held();
+    const theirs = now();
+    if (isFresh) return theirs.value;
+    return at === theirs ? mine : merge(at.value, mine, theirs.value);
+  };
   return {
-    value: (isFresh) => {
-      const { at, mine } = held();
-      const theirs = now();
-      if (isFresh) return theirs.value;
-      return at === theirs ? mine : merge(at.value, mine, theirs.value);
-    },
+    value,
     write: (showed, wrote) => {
       if (!Object.is(showed, wrote))
         keep(held, { at: untracked(now), mine: wrote });
     },
     clear: () => keep(held, fresh()),
+    holdsAt: (path) =>
+      untracked(
+        () => !sameSlot(slotAt(value(false), path), slotAt(base(), path)),
+      ),
     narrow: () => undefined,
   };
 };
@@ -228,6 +251,13 @@ export type ForkSeat = {
   observe(): void;
   /** A commit was taken: what the fork had observed is over, and the next one observes first. */
   forget(): void;
+  /**
+   * Runs a write of the base, and hands back what `read` gave as the base had taken it: before what
+   * open transactions hold is shown on it again. Without it nothing is held.
+   */
+  readonly written?: (<R>(write: () => void, read: () => R) => R) | undefined;
+  /** Where the arrays the fork writes are looked up. Without it a commit writes them as they are. */
+  readonly arrays?: ArrayRoad | undefined;
 };
 
 const NOT_TAKEN =
@@ -244,7 +274,7 @@ export function createFork<T extends Record<string, any>>(
     typeof (base as { mutate?: unknown }).mutate === 'function';
   let strategy = opt?.strategy ?? (mutableBase ? 'coarse' : 'fine');
   if (mutableBase && strategy === 'fine') {
-    if (isDevMode())
+    if (typeof ngDevMode === 'undefined' || ngDevMode)
       console.warn(
         "[fork] strategy 'fine' relies on reference-identity change detection, but the base is a " +
           "mutable store (in-place mutation keeps the same reference) — falling back to 'coarse'.",
@@ -264,6 +294,18 @@ export function createFork<T extends Record<string, any>>(
             : (strategy as unknown as ReconcileFn<Value>),
         );
 
+  const arrays =
+    seat?.arrays && arrayStarts(seat.arrays, (path) => draft.holdsAt(path));
+  const clear = (): void => {
+    draft.clear();
+    arrays?.clear();
+  };
+  /** What a commit writes: what is staged, with the arrays folded into what the base shows. */
+  const committed = (before: Value): Value => {
+    const value = untracked(staged);
+    return arrays ? arrays.resolve(before, value) : value;
+  };
+
   // While a commit's call runs, others are told of it and may read or write the fork. Whether the
   // edits are still the fork's is then for the replica's number to say.
   let underway: { readonly from: number } | undefined;
@@ -273,7 +315,7 @@ export function createFork<T extends Record<string, any>>(
   const settle = (): void => {
     if (!isTaken()) return;
     underway = undefined;
-    draft.clear();
+    clear();
     seat?.forget();
   };
 
@@ -281,7 +323,9 @@ export function createFork<T extends Record<string, any>>(
     computed(() => draft.value(isTaken())),
     (wrote) => {
       settle();
-      draft.write(untracked(staged), wrote);
+      const showed = untracked(staged);
+      arrays?.wrote(untracked(source), showed, wrote);
+      draft.write(showed, wrote);
     },
     undefined,
     { pure: false },
@@ -293,10 +337,17 @@ export function createFork<T extends Record<string, any>>(
     ...opt,
   }) as unknown as WritableSignalStore<T>;
 
+  const written =
+    seat?.written ??
+    (<R>(write: () => void, read: () => R): R => {
+      write();
+      return read();
+    });
   /** Sets the base to what the fork shows, and throws when it does not show that then. */
   const flush = (before: Value, value: Value): void => {
-    base.set(value);
-    if (structEq(untracked(source), value)) return;
+    const write = (): void => base.set(value);
+    const read = (): Value => untracked(source);
+    if (structEq(written(write, read), value)) return;
     // what a synced store took of it must not go out
     if (seat) base.set(before);
     throw new Error(NOT_TAKEN);
@@ -311,7 +362,7 @@ export function createFork<T extends Record<string, any>>(
       to.commit(() => {
         const from = to.stamped();
         const before = untracked(source);
-        const value = untracked(staged);
+        const value = committed(before);
         flush(before, value);
         if (!structEq(before, value)) {
           own = underway = { from };
@@ -319,7 +370,7 @@ export function createFork<T extends Record<string, any>>(
         }
         // nothing to send: no number will tell, and others may write the fork before the call ends
         isDone = true;
-        draft.clear();
+        clear();
       });
       isDone = true;
     } catch (error) {
@@ -328,7 +379,7 @@ export function createFork<T extends Record<string, any>>(
     }
     if (own && underway === own) {
       underway = undefined;
-      if (isDone) draft.clear();
+      if (isDone) clear();
     }
     if (isDone)
       try {
@@ -345,19 +396,23 @@ export function createFork<T extends Record<string, any>>(
     commit: () => {
       if (seat) return commitTo(seat);
       flush(untracked(source), untracked(staged));
-      draft.clear();
+      clear();
     },
     discard: () => {
       settle();
       seat?.observe();
-      draft.clear();
+      clear();
     },
     rebase: () => {
       settle();
       seat?.observe();
       draft.narrow();
+      arrays?.rebased(untracked(source));
     },
-    ops: () => diffOps(untracked(source), untracked(staged)),
+    ops: () => {
+      const before = untracked(source);
+      return diffOps(before, committed(before));
+    },
   };
 }
 

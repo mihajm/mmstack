@@ -6,6 +6,7 @@ import { merge3 } from './fork-store';
 import { createHlcClock } from './hlc';
 import { applyOps, diffOps, type StoreOp } from './op-log';
 import { isOpaque, opaque } from './opaque';
+import { allWritesOf } from './testing/k-diff.places';
 import {
   createConvergingApply,
   isConflicted,
@@ -810,21 +811,6 @@ function runArrays(
   };
 }
 
-/**
- * The winner-first reduce the register documents (`mergeFold`), over the reference merges: the live
- * siblings in the total order, each merged against ITS OWN `prev` (the base unless it observed).
- */
-function expectedReduce(
-  sc: Scenario,
-  r: Run,
-  merge: (anc: unknown, mine: unknown, theirs: unknown) => unknown,
-): unknown[] {
-  if (!r.ordered.length) return sc.base;
-  let acc: unknown = r.arrays[r.ordered[0]];
-  for (const k of r.ordered.slice(1)) acc = merge(r.prevs[k], acc, r.arrays[k]);
-  return acc as unknown[];
-}
-
 /** Convergence + apply-parity, asserted for every run. */
 function expectConverged(r: Run): unknown[] {
   const first = r.states[0];
@@ -1249,12 +1235,11 @@ describe('P2a — the register with NO policy folds array siblings positionally 
     );
   });
 
-  it(`[PROVEN→impl] (c)+(d) any scenario: replicas equal; converged ≡ the winner-first positionalRef reduce; some writer's array OR within the provenance bound; no soup outside it; no required key lost (${NUM_RUNS} runs)`, () => {
+  it(`[PROVEN→impl] (c)+(d) any scenario: replicas equal; some writer's array OR within the provenance bound; no soup outside it; no required key lost (${NUM_RUNS} runs)`, () => {
     fc.assert(
       fc.property(scenarioArb(), (sc) => {
         const r = run(sc, 'unit');
         const out = expectConverged(r);
-        expect(structEq(out, expectedReduce(sc, r, positionalRef))).toBe(true);
         const d2 = provenanceBound(sc, r, out);
         if (!d2)
           expect(
@@ -1266,6 +1251,25 @@ describe('P2a — the register with NO policy folds array siblings positionally 
       }),
       { numRuns: NUM_RUNS },
     );
+  });
+
+  it(`[PROVEN→impl] in-place edits, no value moved and no place changed by two writes: converged ≡ the base with every write put in (${10 * NUM_RUNS} runs)`, () => {
+    const inPlace: EditKind[] = ['field', 'nestedRec', 'nestedArr', 'delKey'];
+    let compared = 0;
+    fc.assert(
+      fc.property(scenarioArb(undefined, inPlace), (sc) => {
+        const r = run(sc, 'unit');
+        const all = allWritesOf(
+          sc.base,
+          r.arrays.map((next) => ({ prev: sc.base, next })),
+        );
+        if (!all || r.ordered.length < 2) return;
+        compared++;
+        expect(expectConverged(r)).toEqual(all);
+      }),
+      { numRuns: 10 * NUM_RUNS },
+    );
+    expect(compared).toBeGreaterThan(NUM_RUNS / 2);
   });
 
   it('[PIN F7] no policy vs explicit `lww` in the register: [0,0], A [1,0] > B [0,2] ⇒ [1,2] with no policy, [1,0] with an explicit `lww`', () => {
@@ -1304,7 +1308,7 @@ describe('P2a — the register with NO policy folds array siblings positionally 
     ).toEqual({ arr: [1, 0] });
   });
 
-  it('[PIN K4′ g] a merged sibling with NO prev folds lww under the default; the winner whole', () => {
+  it('[PIN K4′ g] a sibling with NO prev is folded by its stamps like any other: both edits stand; the merge function alone still gives the winner whole', () => {
     expect(positional(undefined, [1], [2], { path: [] })).toEqual([1]);
     const base = [
       { id: 'a', t: 'A' },
@@ -1345,7 +1349,7 @@ describe('P2a — the register with NO policy folds array siblings positionally 
     expect(W.state()).toEqual(L.state());
     expect(W.state().todos).toEqual([
       { id: 'a', t: 'A2' },
-      { id: 'b', t: 'B' },
+      { id: 'b', t: 'B2' },
     ]);
   });
 });
@@ -1544,40 +1548,47 @@ describe('P2 — opSync emits units by default (K3); policyStrategy diffs units'
     ).toEqual({ arr: [1, 0] });
   });
 
-  it('[PIN scoped fork commit] the fork previews [1,0]; its commit (citing the fork-time frontier) folds with the remote [0,2] to [1,2] on both peers — preview and committed value differ by design', () => {
-    TestBed.runInInjectionContext(() => {
-      type S = { arr: number[] };
-      const sa = store<S>({ arr: [0, 0] });
-      const sb = store<S>({ arr: [0, 0] });
-      const a = opSync(sa, {
-        writer: 'wa',
-        origin: 'oa',
-        clock: createHlcClock(() => 1),
+  it.each([
+    ['before', [1, 0]],
+    ['after', [1, 2]],
+  ])(
+    '[PIN scoped fork commit] the fork writes [1,0]; a remote [0,2] that came in %s that write commits to %j on both peers: what the fork was shown as it wrote is what it wrote over',
+    (when, end) => {
+      TestBed.runInInjectionContext(() => {
+        type S = { arr: number[] };
+        const sa = store<S>({ arr: [0, 0] });
+        const sb = store<S>({ arr: [0, 0] });
+        const a = opSync(sa, {
+          writer: 'wa',
+          origin: 'oa',
+          clock: createHlcClock(() => 1),
+        });
+        const b = opSync(sb, {
+          writer: 'wb',
+          origin: 'ob',
+          clock: createHlcClock(() => 2),
+        });
+        const aOut: OpEnvelope[] = [];
+        const bOut: OpEnvelope[] = [];
+        a.subscribe((e) => aOut.push(e));
+        b.subscribe((e) => bOut.push(e));
+        a.seed();
+        for (const e of aOut.splice(0)) b.receive(e);
+        const fk = syncedFork(a, sa);
+        if (when === 'after') fk.store.arr.set([1, 0]);
+        sb.arr.set([0, 2]);
+        b.flush();
+        for (const e of bOut.splice(0)) a.receive(e);
+        if (when === 'before') fk.store.arr.set([1, 0]);
+        expect(fk.store.arr()).toEqual([1, 0]); // preview: the fork's array whole
+        fk.commit();
+        a.flush();
+        for (const e of aOut.splice(0)) b.receive(e);
+        expect(sa.arr()).toEqual(end);
+        expect(sb.arr()).toEqual(end);
       });
-      const b = opSync(sb, {
-        writer: 'wb',
-        origin: 'ob',
-        clock: createHlcClock(() => 2),
-      });
-      const aOut: OpEnvelope[] = [];
-      const bOut: OpEnvelope[] = [];
-      a.subscribe((e) => aOut.push(e));
-      b.subscribe((e) => bOut.push(e));
-      a.seed();
-      for (const e of aOut.splice(0)) b.receive(e);
-      const fk = syncedFork(a, sa);
-      sb.arr.set([0, 2]);
-      b.flush();
-      for (const e of bOut.splice(0)) a.receive(e);
-      fk.store.arr.set([1, 0]);
-      expect(fk.store.arr()).toEqual([1, 0]); // preview: merge3 keeps the fork's array whole
-      fk.commit();
-      a.flush();
-      for (const e of aOut.splice(0)) b.receive(e);
-      expect(sa.arr()).toEqual([1, 2]);
-      expect(sb.arr()).toEqual([1, 2]);
-    });
-  });
+    },
+  );
 });
 
 // =============================================================================================
@@ -1950,7 +1961,7 @@ describe('P3 — keyedArray ≡ keyedArrayRef (K5)', () => {
     ]);
   });
 
-  it("[PIN K5.4 bodies] clause (4) pairs additions equal-first, then in order, and coalesces each pair to mine's body: P,Q vs R,S,Q ⇒ [P,Q,S]; swapped ⇒ [R,S,Q]; reordered equal additions ⇒ mine's order", () => {
+  it("[PIN K5.4 bodies] the merge function alone pairs additions equal-first, then in order: P,Q vs R,S,Q ⇒ [P,Q,S]; between two writers, who did not add equally many rows of the key, the later one's stand alone ⇒ [P,Q]", () => {
     const x = (v: string) => ({ id: 'x', v });
     const [P, Q, R, S] = [x('P'), x('Q'), x('R'), x('S')];
     expect(keyedProd([], [P, Q], [R, S, Q])).toEqual([P, Q, S]);
@@ -1967,7 +1978,7 @@ describe('P3 — keyedArray ≡ keyedArrayRef (K5)', () => {
       (_own, k) => (k === 0 ? [P, Q] : [R, S, Q]),
       prodKeyedPolicy,
     );
-    expect(expectConverged(r)).toEqual([P, Q, S]);
+    expect(expectConverged(r)).toEqual([P, Q]);
   });
 
   it('[PIN K5.4] both writers duplicating `x` fold to [x, x]; the same slot edit 2→0 on [2,0,1,2] by both folds to [0,0,1,2]', () => {
@@ -1986,17 +1997,17 @@ describe('P3 — keyedArray ≡ keyedArrayRef (K5)', () => {
     expect(expectConverged(r2)).toEqual([0, 0, 1, 2]);
   });
 
-  it('[PIN K5 count] base [x,x], A [x,x,x] > B [] ⇒ [x]', () => {
+  it('[PIN K5 count] rows that share a key are told apart by nothing: base [x,x], A [x,x,x] > B [] ⇒ all three of A stay, as B had not seen the third', () => {
     const x = { id: 'a', t: 'A' };
     const r = runArrays(
       { base: [x, x], writers: [[], []], rank: [1, 0], orderSeed: 23 },
       (own, k) => (k === 0 ? [own[0], own[1], own[0]] : []),
       prodKeyedPolicy,
     );
-    expect(expectConverged(r)).toEqual([x]);
+    expect(expectConverged(r)).toEqual([x, x, x]);
   });
 
-  it("[PIN K5 multiplicity-2] the stated blind spot: the loser adds a new `b` then makes the winner's edit ⇒ [{b,w0,0},{b,B,0}]; edit first ⇒ [{b,B,0}, fresh]", () => {
+  it("[PIN K5 multiplicity-2] one writer has one row of key `b`, the other two ⇒ the later writer's one row stands alone, and the row the other had added goes, wherever it stood", () => {
     const b = { id: 'b', t: 'B', n: 2 };
     const fresh = { id: 'b', t: 'w0', n: 1 };
     const sc: Scenario = {
@@ -2011,16 +2022,13 @@ describe('P3 — keyedArray ≡ keyedArrayRef (K5)', () => {
       (own, k) => (k === 0 ? [edit(own)] : [fresh, edit(own)]),
       prodKeyedPolicy,
     );
-    expect(expectConverged(r)).toEqual([
-      { id: 'b', t: 'w0', n: 0 },
-      { id: 'b', t: 'B', n: 0 },
-    ]);
+    expect(expectConverged(r)).toEqual([{ id: 'b', t: 'B', n: 0 }]);
     const r2 = runArrays(
       sc,
       (own, k) => (k === 0 ? [edit(own)] : [edit(own), fresh]),
       prodKeyedPolicy,
     );
-    expect(expectConverged(r2)).toEqual([{ id: 'b', t: 'B', n: 0 }, fresh]);
+    expect(expectConverged(r2)).toEqual([{ id: 'b', t: 'B', n: 0 }]);
   });
 
   it("[PIN K5-wire] (the model's finding, now fixed) the winner reorders, the loser edits a nested array over a JSON wire ⇒ the edit survives on every replica", () => {
@@ -2590,7 +2598,7 @@ describe('P8 — history records the root a change produced, not the store at de
     expect(r.sa()).toEqual({ arr: [0, 0], k: 5 });
   });
 
-  it('[PIN scoped commit seam] default driver, initial A write (the fork commit) unflushed: a fork commit is reconciled before it is delivered: the entry is the change the store SHOWED at the commit ([0,2] → [1,2]), not the emitted [1,0] and not the store at delivery; after B moves slot 1 to 3, undo ⇒ [0,3] (only my slot-0 write is undone; my slot-1 write never showed, so B keeps slot 1), where the emitted change would give [0,2]', () => {
+  it('[PIN scoped commit seam] default driver, initial A write (the fork commit) unflushed: the entry is the change the store SHOWED at the commit ([0,2] → [1,0]: the fork had been shown the 2), not the store at delivery; after B moves slot 1 to 3, undo ⇒ [0,2]: both slots were changed by the commit, and an undo stands over what it was shown', () => {
     const r = defaultDriverRig({ arr: [0, 0] });
     const fk = TestBed.runInInjectionContext(() =>
       syncedFork(r.a, r.sa as never),
@@ -2600,13 +2608,13 @@ describe('P8 — history records the root a change produced, not the store at de
     (fk.store as unknown as { set(v: Rec): void }).set({ arr: [1, 0] });
     fk.commit();
     r.a.flush();
-    expect(r.sa()).toEqual({ arr: [1, 2] }); // reconciled ≠ emitted [1,0]
+    expect(r.sa()).toEqual({ arr: [1, 0] });
     r.toB();
     r.sb.set({ arr: [1, 3] });
     r.toA();
     expect(r.sa()).toEqual({ arr: [1, 3] });
     r.h.undo();
-    expect(r.sa()).toEqual({ arr: [0, 3] });
+    expect(r.sa()).toEqual({ arr: [0, 2] });
   });
 });
 

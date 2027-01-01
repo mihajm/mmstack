@@ -576,7 +576,7 @@ export type LRec = {
   readonly key: string;
   readonly origin: string;
   readonly hlc: OStamp;
-  /** The sibling identity the op must have become (the register keeps `prev` on a set only). */
+  /** The sibling identity the op must have become (the register keeps `prev` on a set only, and `st` where the op has one). */
   readonly sib: string;
   done?: 'superseded' | 'replaced' | 'dropped' | 'reset';
 };
@@ -638,6 +638,7 @@ export function lAck(l: Ledger, env: OpEnvelope): void {
         ...(op.kind === 'set' && Object.hasOwn(op, 'prev')
           ? { prev: op.prev }
           : {}),
+        ...(sop.st ? { st: sop.st } : {}),
       }),
     };
     const cited = marks.get(env.origin);

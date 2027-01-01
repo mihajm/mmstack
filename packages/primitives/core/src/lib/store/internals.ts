@@ -37,6 +37,16 @@ export const STORE_SYNC_ROOTS: unique symbol = Symbol(
   '@mmstack/primitives::store/STORE_SYNC_ROOTS',
 );
 
+/** @internal How a fork of a synced store asks its replica about arrays. */
+export const ARRAY_ROAD: unique symbol = Symbol(
+  '@mmstack/primitives::store/ARRAY_ROAD',
+);
+
+/** @internal What a synced store shows as it takes a write, before what is held is shown on it. */
+export const WRITTEN_AS: unique symbol = Symbol(
+  '@mmstack/primitives::store/WRITTEN_AS',
+);
+
 /** @internal How `opSync` puts a store under the hold it was given. */
 export const HOLD_JOIN: unique symbol = Symbol(
   '@mmstack/primitives::store/HOLD_JOIN',

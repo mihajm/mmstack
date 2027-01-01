@@ -6,7 +6,7 @@ import {
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { store } from './store';
-import { OP_PROTO_VERSION } from './store/op-sync';
+import { OP_PROTO_VERSION, type OpSyncCheckpoint } from './store/op-sync';
 import { MESSAGE_BUS, MessageBus, tabSync } from './tab-sync';
 
 // The join-lane protocol fence: hydration ingests register STATE, so a version mismatch on the
@@ -114,5 +114,36 @@ describe('tabSync (store mode) — join-lane protocol fence', () => {
     a.routes.set(['mine']);
     await settle(10);
     expect(a().routes).toEqual(['mine']);
+  });
+
+  it('the stamps of an array reach a tab, and a tab that joins later, as they were written', async () => {
+    const st = { base: 'n', origins: ['z'], seen: [[0, 1, 0]] };
+    const a = tab();
+    await settle(60);
+    const seen: RawMsg[] = [];
+    const peer = rawPeer((msg) => seen.push(msg));
+    peer.post({
+      t: 'env',
+      env: {
+        proto: OP_PROTO_VERSION,
+        instance: '',
+        origin: 'b',
+        writer: 'b',
+        version: 1,
+        hlc: { p: 5, l: 0 },
+        policyVersion: 0,
+        ops: [
+          { kind: 'set', path: ['routes'], next: [], cites: [], epoch: 0, st },
+        ],
+      },
+    });
+    await settle(10);
+    peer.post({ t: 'hello', proto: OP_PROTO_VERSION, from: 'late', wm: {} });
+    await settle(30);
+    const answer = seen.find((m) => m.t === 'state') as unknown as {
+      state: OpSyncCheckpoint<State>;
+    };
+    expect(answer.state.registers.map((r) => r.siblings[0].st)).toEqual([st]);
+    expect(a().routes).toEqual([]);
   });
 });

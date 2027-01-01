@@ -40,6 +40,7 @@ export {
 export {
   MESH_DIRECT_VERSION,
   MESH_PROTO_VERSION,
+  type ArrayStamps,
   type ClientCompactMsg,
   type ClientDirectMsg,
   type ClientEnvMsg,

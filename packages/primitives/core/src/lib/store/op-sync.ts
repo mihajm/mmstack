@@ -2,18 +2,56 @@ import {
   computed,
   inject,
   Injector,
-  isDevMode,
   signal,
   type Signal,
   untracked,
   type WritableSignal,
 } from '@angular/core';
-import { recordWrite } from '../concurrent/active-transaction';
+import {
+  recordWrite,
+  writeOutsideTransactions,
+} from '../concurrent/active-transaction';
+import { supersedeOwner } from '../concurrent/transaction';
 import { getSignalEquality } from '../get-signal-equality';
+import {
+  type ArrayPolicy,
+  type ArrayStamps,
+  type ArrayView,
+  faultOf,
+  foldArrays,
+  isPlainArray,
+  nameOf,
+  type LaidOver,
+  meet,
+  type Met,
+  metIn,
+  isRowUnmet,
+  writeStamps,
+  addLostRows,
+  type LostRows,
+  stampArray,
+} from './array-stamps';
+import {
+  type ArrayCommit,
+  type ArrayNow,
+  type ArrayRoad,
+  type ArrayStart,
+  commitOver,
+  isOtherGeneration,
+  metAlone,
+  ownDot,
+  stampsOver,
+  shownNow,
+  viewFor,
+  writeOver,
+  writeUnder,
+} from './array-writes';
+import { mergeSlot } from './fork-edits';
 import {
   createFork,
   merge3,
   type Fork,
+  type ForkSeat,
   type ForkStoreOptions,
 } from './fork-store';
 import {
@@ -36,13 +74,15 @@ import {
   type StoreOp,
 } from './op-log';
 import { adviseOnHold, isKeptByAnother } from './hold-advice';
-import { HOLD_JOIN } from './internals';
+import { ARRAY_ROAD, HOLD_JOIN, isStore, WRITTEN_AS } from './internals';
 import { declareSync } from './is-settled';
-import { isOpaque } from './opaque';
-import { isRecord, structEq } from './predicates';
+import { hasControlChar, isCleanId, isRecord, structEq } from './predicates';
 import type { TransactionHold } from './transaction-hold';
 import type { Hidden, Seat, ViewAt } from './txn-hold-document';
 import type { WritableSignalStore } from './types';
+
+// Read in place, not by `isDevMode()`: only so a production build drops what stands behind it.
+declare const ngDevMode: boolean | undefined;
 
 /**
  * Wire protocol version. Version 2 ops carry `cites` + `epoch` (the dot-citation register).
@@ -74,8 +114,14 @@ import type { WritableSignalStore } from './types';
  * segment is a number is refused (`index-delete`). A v6 and a v7 replica holding the same
  * registers can materialize different arrays; the register format is unchanged, so a v6
  * checkpoint still loads, and what sits under a register is re-materialized under the v7 rule.
+ *
+ * Version 8 changes the FOLD of an array, and adds a field for it: arrays written at the same time
+ * fold by which write put each row and field there, which a write carries in `st`
+ * ({@link ArrayStamps}). A write without `st` is folded as before. A v7 replica would drop the field
+ * from its registers and fold them to another array, so the fence moves; a register without `st` is
+ * valid, so a v7 checkpoint still loads.
  */
-export const OP_PROTO_VERSION = 7;
+export const OP_PROTO_VERSION = 8;
 
 type Key = string | number;
 
@@ -102,11 +148,13 @@ export type DotFrontier = { readonly seq: number };
  * `epoch` is the op's precedence term: stamped at emission as the max of the cited dots'
  * epochs and the writer's own prior epoch at this path (monotone per writer per path), +1
  * for an authority-bumped write. `prev` (on the underlying op) stays purely an inversion
- * hint for undo/rebase and plays no role in convergence.
+ * hint for undo/rebase and plays no role in convergence. `st` is there only where the write was
+ * made at the path of an array, see {@link ArrayStamps}.
  */
 export type SyncOp = StoreOp & {
   readonly cites: readonly Dot[];
   readonly epoch: number;
+  readonly st?: ArrayStamps;
 };
 
 /**
@@ -197,12 +245,6 @@ const conflictOf = (
   ...(ancestor === undefined ? {} : { ancestor }),
 });
 
-const hasControlChar = (s: string): boolean => {
-  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) < 0x20) return true;
-  return false;
-};
-const isCleanId = (v: unknown): v is string =>
-  typeof v === 'string' && v.length > 0 && !hasControlChar(v);
 const isFiniteHlc = (h: unknown): boolean =>
   !!h &&
   typeof h === 'object' &&
@@ -258,7 +300,8 @@ function opShapeFault(op: unknown): OpShapeFault | null {
  * integer of 0 or more (`'epoch'`),
  * a malformed cite, a cite of the envelope's own origin above the envelope's own stamp, a root
  * delete, a `delete` whose last segment is an array index (`'index-delete'`: a length change
- * travels as a whole-array write), two ops racing on one path). Last, a seed mark: present, it must
+ * travels as a whole-array write), stamps of an array (`st`) that name no origin, write or place there
+ * is (a reason that begins with `'stamps'`), two ops racing on one path). Last, a seed mark: present, it must
  * be `true` on exactly one root `set` that cites nothing at epoch 0, or the envelope is rejected
  * `'seed-shape'`. Authority and access control stay at the relay; direct peer-to-peer rooms are
  * trust-full for authority, so this shape check is a peer's only line against a malformed neighbor.
@@ -300,6 +343,8 @@ export function validateEnvelope(env: OpEnvelope): string | null {
       if ((c as Dot).origin === env.origin && hlcAbove((c as Dot).hlc, env.hlc))
         return 'cites';
     }
+    const stampsFault = faultOf(op as SyncOp, env.hlc);
+    if (stampsFault) return stampsFault;
     // one op per path per envelope: a dot is (origin, hlc), so two ops on one path in one envelope
     // would share a dot and break the register's per-origin bookkeeping. Segments with control
     // characters are already rejected above, so this join is unambiguous.
@@ -535,7 +580,7 @@ const neverRaising = (
     try {
       return identity(item);
     } catch (error) {
-      if (isDevMode() && !isWarned) {
+      if ((typeof ngDevMode === 'undefined' || ngDevMode) && !isWarned) {
         isWarned = true;
         console.warn(
           '[@mmstack/primitives] the identity given to `keyedArray` raised on an item. That item is treated as one with no key: it is told by its value. Return `undefined` for an item that has none.',
@@ -546,10 +591,35 @@ const neverRaising = (
     }
   };
 };
-// what tells the rows apart, by the merge function made for it
-const identities = new WeakMap<MergeFn, (item: unknown) => unknown>();
+type RowPolicy = {
+  readonly identity: (item: unknown) => unknown;
+  readonly item?: MergeFn | undefined;
+};
+// what tells the rows apart, and what merges one, by the merge function made for it
+const rowPolicies = new WeakMap<MergeFn, RowPolicy>();
 const identityOf = (merge: MergeFn | undefined) =>
-  merge && identities.get(merge);
+  merge && rowPolicies.get(merge)?.identity;
+
+/** How the stamps of an array under this merge function fold, undefined where they are not used. */
+const arrayPolicyOf = (
+  given: MergeFn | undefined,
+  path: readonly Key[],
+): ArrayPolicy | undefined => {
+  const fn = given ?? positional;
+  const rows = rowPolicies.get(fn);
+  if (!rows && fn !== positional && fn !== mergeThree) return undefined;
+  const bound =
+    (f: MergeFn): ArrayPolicy['merge'] =>
+    (a, m, t) =>
+      f(a, m, t, { path });
+  const item = rows?.item;
+  return {
+    identity: rows?.identity,
+    // field by field is what the stamps do by themselves, and better
+    item: item && item !== mergeThree ? bound(item) : undefined,
+    merge: bound(fn),
+  };
+};
 
 /**
  * Identity-aware array merge: reconciles two concurrent versions of an array item-wise by a
@@ -559,14 +629,16 @@ const identityOf = (merge: MergeFn | undefined) =>
  * removal). Item ORDER follows `mine` (the total-order winner), with `theirs`-only items
  * appended.
  *
- * Duplicate identities (one key on several items) correspond by VALUE, per side against the
- * ancestor: an occurrence equal to an ancestor occurrence is that occurrence; the remaining ones
- * pair in order up to the smaller count; surplus ancestor occurrences were removed, surplus new
- * ones are additions. Additions of one identity on both sides pair the same way (equal first,
- * then in order) and fold to ONE item each (mine's), so two writers duplicating an item give two
- * copies, not three; the longer side's surplus stay additions. At unequal counts with nothing
- * equal, in-order pairing can merge an edit onto another occurrence: give such items distinct
- * identities.
+ * Items that share a key cannot be told apart, so give each a key of its own. Where two people edit
+ * the list at the same time and both have equally many items of a key, those pair in order. Where they
+ * do not, the items of the one who changed them last stand and the other's go, also one just added.
+ * Items with no key (`undefined`) share one. In an undo, a plain fork and a merge of values, which know
+ * no writers, an item equal to one in the ancestor is that one, the rest pair in order, and what one
+ * side has more of is an addition.
+ *
+ * An `item` function gets the item as it was before the other side's last write, not before its first, so
+ * one that adds up counts too low where a side wrote the list again after it had counted. For an exact
+ * counter keep a field per writer and add them up when read.
  *
  * Arrays still TRAVEL as whole-value sets. For a list whose elements move and edit concurrently,
  * model it as a keyed container (a record of elements ordered by `posBetween`), the
@@ -650,9 +722,14 @@ export function keyedArray(
     }
     return out;
   };
-  identities.set(merge, keyOf);
+  rowPolicies.set(merge, { identity: keyOf, item: opt?.item });
   return merge;
 }
+
+const withoutStamps = (op: StoreOp & { readonly st?: unknown }): StoreOp => {
+  const { st: _st, ...kept } = op;
+  return kept;
+};
 
 type CompiledPolicy = {
   readonly segments: readonly string[];
@@ -744,6 +821,8 @@ export type SyncSibling = {
   readonly origin: string;
   readonly hlc: Hlc;
   readonly epoch: number;
+  /** The `st` of the op, whatever its kind; absent where the op had none. */
+  readonly st?: ArrayStamps;
 };
 
 /**
@@ -790,9 +869,17 @@ export type FoldPolicyEntry = {
  * `prev`; loading it drops the field, so the next checkpoint no longer carries it.
  */
 const retained = (s: SyncSibling): SyncSibling => {
-  if (s.kind === 'set' || !Object.hasOwn(s, 'prev')) return s;
-  const { prev: _dropped, ...rest } = s;
-  return rest;
+  const isPrevKept = s.kind === 'set' || !Object.hasOwn(s, 'prev');
+  // nobody has checked a stored checkpoint: a fold may not meet stamps it cannot read
+  const { kind, value: next, epoch, st } = s;
+  const isSound = !st || faultOf({ kind, next, epoch, st }, s.hlc) === null;
+  if (isPrevKept && isSound) return s;
+  const { prev, st: _st, ...rest } = s;
+  return {
+    ...rest,
+    ...(isPrevKept && Object.hasOwn(s, 'prev') ? { prev } : {}),
+    ...(isSound && st ? { st } : {}),
+  };
 };
 
 const kindClass = (k: SyncSibling['kind']): number => (k === 'clear' ? 0 : 1);
@@ -863,9 +950,6 @@ const mergeFold = (merge: MergeFn): FoldFn => {
     return { kind: 'set', value: acc };
   };
 };
-
-const isPlainArray = (v: unknown): v is unknown[] =>
-  Array.isArray(v) && !isOpaque(v);
 
 /** A canonical array index as a property key (`'length'` and `'01'` are not). */
 const INDEX_KEY = /^(?:0|[1-9]\d*)$/;
@@ -975,6 +1059,8 @@ export type RegisterCheckpoint = {
   readonly water: Readonly<Record<string, Hlc>>;
   /** The relay's epoch baseline at this path (wire twin of `RegisterCheckpoint.epoch`); the fold ignores it. */
   readonly epoch?: number;
+  /** The name of an array no write holds, as it was before the first index write in it. */
+  readonly base?: string;
 };
 
 /** One register's live siblings, as {@link ConvergingApply.liveUnder} reports them. */
@@ -1034,7 +1120,8 @@ export type ConvergingApply = {
    * live descendant register (the observed-remove half of a subtree replace), so a concurrent
    * descendant edit this replica never saw stays live and survives the replace. Pass `frontier` to
    * cite only the siblings observed as of that point (a fork committing what it saw when it forked),
-   * so mid-flight writes stay concurrent instead of being superseded.
+   * so mid-flight writes stay concurrent instead of being superseded. An op that loses to an override
+   * the frontier does not cover gets no clears.
    */
   stamp(
     ops: readonly StoreOp[],
@@ -1126,6 +1213,10 @@ type PathReg = {
   sig: string;
   /** the last fold result: what the store currently materializes for this path. */
   result?: FoldResult;
+  /** of an array that folds by its stamps: the result with who put what there. */
+  view?: ArrayView;
+  /** see `RegisterCheckpoint.base`. */
+  base?: string;
 };
 
 /**
@@ -1161,13 +1252,85 @@ export function createConvergingApply(opt?: {
     reversible: _reversible,
     forget: _forget,
     epochAt: _epochAt,
+    arrayAt: _arrayAt,
+    commitAt: _commitAt,
+    isKnown: _isKnown,
+    resolve: _resolve,
+    keepLost: _keepLost,
+    metAt: _metAt,
     ...apply
   } = createReversibleApply(opt);
   return apply;
 }
 
+/** The rows that lists have lost, by the list's path key. */
+type LostByList = Map<string, LostRows>;
+type StampOptions = NonNullable<Parameters<ConvergingApply['stamp']>[1]> & {
+  /** The document before the ops, for what no register holds. */
+  from?: unknown;
+  /** Under a frontier: the last write of each origin that had been taken as it was captured. */
+  taken?: AppliedFrontier | undefined;
+  /** The ops are the settled document with their authors' changes in it, whatever these had met. */
+  isSettled?: boolean;
+  /** What such an author may have put back. */
+  lost?: LostByList;
+  /** Writes of arrays that are folded with all that is live there, by the path's key. */
+  arrays?: ReadonlyMap<string, ArrayCommit> | undefined;
+};
 /** A {@link ConvergingApply} whose register writes can be taken back. Not in the public api. */
-type ReversibleApply = ConvergingApply & {
+type ReversibleApply = Omit<ConvergingApply, 'stamp' | 'ingest'> & {
+  /** `root`: the document as it was before these writes. */
+  ingest(
+    env: OpEnvelope,
+    opt?: Parameters<ConvergingApply['ingest']>[1] & { root?: unknown },
+  ): StoreOp[];
+  stamp(ops: readonly StoreOp[], opt?: StampOptions): SyncOp[];
+  /** What is shown at the path of an array, `shown` where no register holds it. */
+  arrayAt(path: readonly Key[], shown: unknown): ArrayNow | undefined;
+  /** What somebody had met of the array shown at a path; see `StampOptions.taken`. */
+  metAt(
+    path: readonly Key[],
+    conditions: OpConditions,
+    view: ArrayView,
+    taken: AppliedFrontier | undefined,
+  ): Met;
+  /**
+   * What the commit of a fork writes there, where the document shows `shown`: undefined when that is
+   * nothing. Beneath an override the fork had not met it is the fork's own array.
+   */
+  commitAt(
+    path: readonly Key[],
+    start: ArrayStart,
+    value: unknown,
+    shown: unknown,
+    /** The same without what no register was given yet: a held write, or a pending one. */
+    settled: unknown,
+    bump: boolean,
+    cuts: number,
+    /** Takes in the rows that were there as the fork began and are not any more. */
+    lost?: LostByList,
+  ): ArrayCommit | undefined;
+  /**
+   * The same writes as somebody makes them who had not met all that is live at an array: what they
+   * had not met is folded in, and a write that leaves nothing to say is left out.
+   */
+  resolve(
+    ops: readonly StoreOp[],
+    opt: Omit<StampOptions, 'from'>,
+    from: unknown,
+  ): {
+    readonly ops: readonly StoreOp[];
+    readonly arrays: ReadonlyMap<string, ArrayCommit> | undefined;
+  };
+  /** Runs `write`, and keeps the rows that the lists at, above and below `paths` lose by it. */
+  keepLost<R>(
+    lost: LostByList,
+    paths: readonly (readonly Key[])[],
+    root: unknown,
+    write: () => R,
+  ): R;
+  /** Whether the write of `s` at a path is held, or was written over by one that is held. */
+  isKnown(path: readonly Key[], s: Dot): boolean;
   /**
    * Runs `write` and hands back what it returned with an `undo` for everything it changed. A raise
    * undoes it first. The ingest counter is the one thing kept: a frontier captured meanwhile must
@@ -1180,6 +1343,20 @@ type ReversibleApply = ConvergingApply & {
   epochAt(path: readonly Key[], origin: string, seq: number): number;
 };
 
+const NAMES_KEPT = 16;
+const FORGOTTEN: ArrayName = { name: '', since: -1 };
+/** A name the array at a path had. Undefined: not known. `isCut`: nor whether it was another array before. */
+type ArrayName = {
+  readonly name: string | undefined;
+  readonly since: number;
+  readonly isCut?: boolean;
+};
+/** A write at a place in an array. `prev` is undefined where it replaced nothing. */
+type Placed = { readonly seq: number; readonly prev: unknown };
+const PLACED_KEPT = 8;
+// how many writes that went from the registers keep their place in the arrivals
+const GONE_KEPT = 1024;
+
 function createReversibleApply(
   opt?: Parameters<typeof createConvergingApply>[0],
 ): ReversibleApply {
@@ -1189,7 +1366,11 @@ function createReversibleApply(
   let isSwapped = false;
   // the maps such a swap replaced: a write they held already keeps its place in the arrivals
   let replaced:
-    | { readonly registers: typeof registers; readonly seqs: typeof seqs }
+    | {
+        readonly registers: typeof registers;
+        readonly seqs: typeof seqs;
+        readonly placed: typeof placed;
+      }
     | undefined;
   const put = <K, V>(
     map: Map<K, V>,
@@ -1209,6 +1390,7 @@ function createReversibleApply(
   };
 
   let registers = new Map<string, PathReg>();
+  const self = opt?.origin ?? '';
   const holder = opt?.emissionFloor;
   // a number that is not a valid epoch must fail here, at its source, never reach an envelope
   const heldFloor = (path: readonly Key[]): number => {
@@ -1234,26 +1416,74 @@ function createReversibleApply(
   // captureFrontier() reads the counter in O(1); a frontier-scoped stamp cites only siblings at or
   // below the captured seq. Side-mapped so the public sibling/checkpoint shapes stay unchanged.
   let ingestSeq = 0;
-  let seqs = new Map<string, Map<string, number>>();
-  // per-origin highest HLC applied: the observation vector (survives reset — knowledge, not state)
-  let applied = new Map<string, Hlc>();
-  const observeApplied = (origin: string, hlc: Hlc): void => {
-    const cur = applied.get(origin);
-    if (!cur || compareHlc(hlc, cur) > 0) put(applied, origin, hlc, true);
+  // the last names of the array at a path, the latest first, each with when it came. An author can have
+  // seen one before a checkpoint was loaded, so these stay
+  const namesAt = new Map<string, readonly ArrayName[]>();
+  const nameAt = (
+    key: string,
+    name: string | undefined,
+    isCut = name === undefined,
+  ): void => {
+    const names = namesAt.get(key) ?? [];
+    if (names.length && names[0].name === name) return;
+    // of what is left out only this is known: it was another one
+    const older =
+      names.length < NAMES_KEPT ? names : [...names.slice(0, -2), FORGOTTEN];
+    put(namesAt, key, [{ name, since: ingestSeq, isCut }, ...older]);
   };
-  const setSeq = (
+  let seqs = new Map<string, Map<string, number>>();
+  // the last writes at a place in an array, the oldest first: when each came, and what it replaced
+  let placed = new Map<string, readonly Placed[]>();
+  // the arrivals of writes the registers hold no more: a state that is loaded can bring one again
+  const gone = new Map<string, { readonly hlc: Hlc; readonly seq: number }>();
+  const goneKey = (key: string, origin: string): string =>
+    key + SEP + SEP + origin;
+  const isOlder = (a: Hlc | undefined, b: Hlc | undefined): boolean =>
+    !!b && (!a || compareHlc(a, b) < 0);
+  const keepGone = (
     key: string,
     { origin, hlc }: Pick<SyncSibling, 'origin' | 'hlc'>,
+    seq: number | undefined,
+  ): void => {
+    const id = goneKey(key, origin);
+    if (seq === undefined || isOlder(hlc, gone.get(id)?.hlc)) return;
+    gone.delete(id);
+    gone.set(id, { hlc, seq });
+    if (gone.size > GONE_KEPT) gone.delete(gone.keys().next().value as string);
+  };
+  // per-origin highest HLC applied: the observation vector (survives reset — knowledge, not state)
+  let applied = new Map<string, Hlc>();
+  const keepLater = (
+    clocks: Map<string, Hlc>,
+    origin: string,
+    hlc: Hlc,
+  ): void => {
+    const cur = clocks.get(origin);
+    if (!cur || compareHlc(hlc, cur) > 0) put(clocks, origin, hlc, true);
+  };
+  const setSeq = (
+    { path }: PathReg,
+    { origin, hlc }: SyncSibling,
+    prev: unknown,
     arrived: number,
   ): void => {
-    const was = replaced?.registers.get(key)?.siblings.get(origin);
+    const key = keyOf(path);
+    const held = replaced?.registers.get(key)?.siblings.get(origin);
+    const before = [
+      held && { hlc: held.hlc, seq: replaced?.seqs.get(key)?.get(origin) },
+      gone.get(goneKey(key, origin)),
+    ];
+    // who was there for a later write of its author at this path was there for this one
     const seq =
-      was && compareHlc(was.hlc, hlc) === 0
-        ? (replaced?.seqs.get(key)?.get(origin) ?? arrived)
-        : arrived;
+      before.find((b) => b && compareHlc(b.hlc, hlc) >= 0)?.seq ?? arrived;
     let sm = seqs.get(key);
     if (!sm) put(seqs, key, (sm = new Map()), true);
     put(sm, origin, seq, true);
+    if (!path.some((k) => typeof k === 'number')) return;
+    const had = placed.get(key) ?? replaced?.placed.get(key) ?? [];
+    const isNew = seq === arrived || !had.length;
+    const all = isNew ? [...had, { seq, prev }] : had;
+    put(placed, key, all.slice(-PLACED_KEPT), true);
   };
   const policies = compilePolicies(opt?.policies ?? []);
   const customFolds = (opt?.folds ?? []).map((e) => ({
@@ -1277,6 +1507,30 @@ function createReversibleApply(
     if (merge === lww || merge === replace) return defaultFold;
     if (merge === preserve) return preserveFold;
     return mergeFold(merge);
+  };
+
+  const arrayPolicyAt = (path: readonly Key[]): ArrayPolicy | undefined =>
+    customFoldAt(path)
+      ? undefined
+      : arrayPolicyOf(policyFor(policies, path), path);
+
+  /** The arrays that are live together, when the winner is one that folds by its stamps. */
+  const arraysOf = (
+    path: readonly Key[],
+    live: readonly SyncSibling[],
+  ): ArrayView | undefined => {
+    if (!live.some((s) => isPlainArray(s.value))) return undefined;
+    const winner = maxSibling(live);
+    if (!isPlainArray(winner.value)) return undefined;
+    const policy = arrayPolicyAt(path);
+    if (!policy) return undefined;
+    const sides = live.filter(
+      (s) => s.epoch === winner.epoch && isPlainArray(s.value),
+    );
+    return foldArrays(
+      sides.sort((a, b) => compareSiblings(b, a)),
+      policy,
+    );
   };
 
   // dev-only, once per path: a plain local write is not reconciled, so a custom fold that changes a
@@ -1310,6 +1564,43 @@ function createReversibleApply(
       put(registers, key, reg, true);
     }
     return reg;
+  };
+
+  // each index write asks for it, and it takes a walk of the whole list
+  const namesAbove = new WeakMap<object, string>();
+  /** Names an array that came with what holds it, by what it was without the index writes in it. */
+  const nameFromAbove = (path: readonly Key[]): void => {
+    const value = fromAbove(path, undefined);
+    if (!isPlainArray(value)) return;
+    const name = namesAbove.get(value) ?? nameOf(value);
+    namesAbove.set(value, name);
+    nameAt(keyOf(path), name);
+  };
+
+  /**
+   * Keeps the name of each array an index write goes into while no write holds it: afterwards the value
+   * that is shown has the write in it, and somebody who has not met that gives the array another name.
+   */
+  const keepNames = (ops: readonly StoreOp[], root: unknown): void => {
+    for (const { path } of ops) {
+      let at = root;
+      for (let n = 0; n < path.length; n++) {
+        const over = path.slice(0, n);
+        if (isPlainArray(at) && arrayPolicyAt(over)) {
+          const from = nearestContributing(path.slice(0, n + 1));
+          if (from && from.path.length < n) nameFromAbove(over);
+          else if (!from && !registers.get(keyOf(over))?.base) {
+            const isClean = !beneathOf(over).length;
+            const reg = regAt(over);
+            changes?.push(() => delete reg.base);
+            reg.base = nameOf(at);
+            nameAt(keyOf(over), isClean ? reg.base : undefined);
+          }
+        }
+        if (!isRecord(at) && !isPlainArray(at)) break;
+        at = (at as Record<string, unknown>)[String(path[n])];
+      }
+    }
   };
 
   const liveOf = (reg: PathReg): SyncSibling[] => {
@@ -1351,16 +1642,28 @@ function createReversibleApply(
     const sig = sigOf(live);
     if (sig === reg.sig) return false;
     if (changes && !isSwapped) {
-      const { sig: sigBefore, result } = reg;
+      const { sig: sigBefore, result, view } = reg;
       changes.push(() => {
         reg.sig = sigBefore;
         reg.result = result;
+        reg.view = view;
       });
     }
     reg.sig = sig;
-    const next = live.length
-      ? foldFor(reg.path)(live, { path: reg.path })
-      : undefined;
+    const view = arraysOf(reg.path, live);
+    if (view) {
+      const key = keyOf(reg.path);
+      const isBare = live.some(
+        (s) => isPlainArray(s.value) && s.st?.base === undefined,
+      );
+      const base = isBare ? view.marks.base : maxSibling(live).st?.base;
+      // a write without stamps does not say whether it is of the array that was there
+      if (base !== undefined) nameAt(key, base, isBare);
+    }
+    let next: FoldResult | undefined;
+    if (view) next = { kind: 'set', value: view.value };
+    else if (live.length) next = foldFor(reg.path)(live, { path: reg.path });
+    reg.view = view;
     const prev = reg.result;
     const same =
       prev === next ||
@@ -1550,17 +1853,367 @@ function createReversibleApply(
     placement(reg.path, reg.result) === 'skip';
 
   /** Deepest-live-wins subtree value: the register's fold value with every live descendant fold grafted on. */
-  const materializeAt = (base: PathReg): unknown => {
-    const res = base.result;
-    let tree: unknown = res && res.kind === 'set' ? res.value : undefined;
+  const materializeAt = ({
+    path,
+    result,
+  }: Pick<PathReg, 'path' | 'result'>): unknown => {
+    let tree: unknown = result?.kind === 'set' ? result.value : undefined;
     const made = new Set<unknown>();
-    for (const d of descendantsOf(keyOf(base.path))) {
+    for (const d of descendantsOf(keyOf(path))) {
       const r = d.result;
       if (!r || r.kind === 'clear') continue;
       if (!shows(d)) continue; // dropped under a deleted/scalar ancestor, or skipped (matches applied deltas)
-      tree = graft(tree, d.path.slice(base.path.length), r, made);
+      if (tree === undefined) tree = {}; // vivify: deeper registers materialize without a root write
+      tree = graft(tree, d.path.slice(path.length), r, made);
     }
     return tree;
+  };
+
+  const epochFor = (
+    path: readonly Key[],
+    live: readonly SyncSibling[],
+    bump: boolean,
+    seen: number,
+  ): number => {
+    let e = holder ? heldFloor(path) : (floors.get(keyOf(path)) ?? 0);
+    if (seen > e) e = seen;
+    for (const s of live) if (s.epoch > e) e = s.epoch;
+    // a checkpoint or a persisted floor may hold what no envelope may carry
+    return Math.min(Math.ceil(e), Number.MAX_SAFE_INTEGER) + Number(bump);
+  };
+
+  type Beneath = {
+    readonly reg: PathReg;
+    readonly live: readonly SyncSibling[];
+  };
+  const beneathOf = (
+    path: readonly Key[],
+    frontier?: DotFrontier,
+    since?: OpConditions['since'],
+  ): Beneath[] =>
+    descendantsOf(keyOf(path)).map((reg) => ({
+      reg,
+      live: liveObserved(reg, frontier, since),
+    }));
+
+  /** What was met at the path of an array by who was shown what `live` and `beneath` show. */
+  const metAt = (
+    path: readonly Key[],
+    live: readonly SyncSibling[],
+    beneath: readonly Beneath[],
+  ): Met => {
+    const policy = arrayPolicyAt(path);
+    const ordered = [...live].sort((a, b) => compareSiblings(b, a));
+    const met: Met = policy ? metIn(ordered, policy) : new Map();
+    for (const { live: own } of beneath)
+      for (const s of own) if (s.kind !== 'clear') meet(met, s.origin, s.hlc);
+    return met;
+  };
+
+  /** The value a path has without its own register: `shown` where no register above holds one. */
+  const fromAbove = (path: readonly Key[], shown: unknown): unknown => {
+    const above = nearestContributing(path);
+    const res = above?.result;
+    if (!above || !res) return shown;
+    return res.kind === 'set' && shows(above)
+      ? lookupAt(res.value, path.slice(above.path.length)).value
+      : undefined;
+  };
+
+  /** What an author who had met `met` is shown at the path of an array. */
+  const viewAt = (
+    path: readonly Key[],
+    beneath: readonly Beneath[],
+    met: Met,
+    shown: unknown,
+  ): ArrayView => {
+    const reg = registers.get(keyOf(path));
+    const res = reg?.result;
+    const isOwn = reg && res && res.kind !== 'clear' && shows(reg);
+    const under: Parameters<typeof viewFor>[1] = isOwn
+      ? {
+          value: res.kind === 'set' ? res.value : undefined,
+          marks: reg.view?.marks,
+        }
+      : {
+          value: fromAbove(path, shown),
+          base: nearestContributing(path) ? undefined : reg?.base,
+        };
+    let { value } = under;
+    const laid: LaidOver[] = [];
+    const made = new Set<unknown>();
+    for (const { reg: d } of beneath) {
+      const r = d.result;
+      if (!r || r.kind === 'clear' || !shows(d)) continue;
+      const place = d.path.slice(path.length);
+      value = graft(value, place, r, made);
+      if (r.kind === 'set' && isPlainArray(value) && String(place[0]) in value)
+        laid.push({ place, dot: maxSibling(liveOf(d)) });
+    }
+    return viewFor(value, under, laid, met);
+  };
+
+  const arrayAt = (
+    path: readonly Key[],
+    shown: unknown,
+  ): ArrayNow | undefined => {
+    if (!arrayPolicyAt(path)) return undefined;
+    const reg = registers.get(keyOf(path));
+    const live = reg ? liveOf(reg) : [];
+    const beneath = beneathOf(path);
+    return {
+      view: viewAt(path, beneath, metAt(path, live, beneath), shown),
+      epoch: live.reduce((e, s) => Math.max(e, s.epoch), 0),
+    };
+  };
+
+  const isStamped = (s: SyncSibling): boolean =>
+    !!s.st || isPlainArray(s.value);
+
+  /** The `st` of a write at the path of an array, by an author who had met what is given. */
+  const stampsFor = (
+    op: StoreOp,
+    live: readonly SyncSibling[],
+    beneath: readonly Beneath[],
+    epoch: number,
+    o: Parameters<ReversibleApply['stamp']>[1],
+  ): ArrayStamps | undefined => {
+    const next = op.kind === 'set' ? op.next : undefined;
+    const prev = op.kind === 'clear' ? undefined : op.prev;
+    if (!Array.isArray(next) && !Array.isArray(prev) && !live.some(isStamped))
+      return undefined;
+    const policy = arrayPolicyAt(op.path);
+    if (!policy) return undefined;
+    const shown =
+      o?.from === undefined ? prev : lookupAt(o.from, op.path).value;
+    const view = viewAt(op.path, beneath, metAt(op.path, live, beneath), shown);
+    return stampsOver(view, next, ownDot(self, epoch), policy);
+  };
+
+  /**
+   * What an author had met of what `now` shows, by the last write of each origin that was taken then.
+   * With no such list: by what was live and seen, and of an own write since only itself.
+   */
+  const metUnder = (
+    path: readonly Key[],
+    { frontier, since }: OpConditions,
+    { marks }: ArrayView,
+    taken: AppliedFrontier | undefined,
+  ): Met => {
+    const key = keyOf(path);
+    const reg = registers.get(key);
+    if (taken) {
+      const met: Met = new Map();
+      for (const [origin, at] of marks.seen) {
+        const isOwn = origin === self && !!since;
+        const until = isOwn ? at : taken[origin];
+        if (!until) continue;
+        // a later write of the origin, or one that cites it, was here before this one came
+        const came = !isOwn && reg?.siblings.get(origin)?.hlc;
+        const isLate =
+          came &&
+          compareHlc(came, until) <= 0 &&
+          (seqs.get(key)?.get(origin) ?? 0) > (frontier?.seq ?? Infinity);
+        if (!isLate) met.set(origin, compareHlc(until, at) < 0 ? until : at);
+        // of what came before it nothing is taken away
+        else if (came.l > 0) met.set(origin, { p: came.p, l: came.l - 1 });
+        else if (came.p > 0)
+          met.set(origin, { p: came.p - 1, l: Number.MAX_SAFE_INTEGER });
+      }
+      return met;
+    }
+    const live = reg ? liveObserved(reg, frontier, undefined) : [];
+    const met = metAt(path, live, beneathOf(path, frontier));
+    const own = since && marks.seen.get(self);
+    if (own) meet(met, self, own);
+    return met;
+  };
+
+  /**
+   * What the author of `op` means over the array `shown` by now. A list made earlier says nothing against
+   * what came in since: only what differs from the one it was made over is its author's. That is `prev`
+   * where the op has one. Else it is told by the live writes the author had not met, each against what it
+   * replaced: those of the list first, then those by index.
+   */
+  const meantOver = (
+    op: StoreOp & { readonly kind: 'set' },
+    met: Met,
+    shown: unknown,
+    policy: ArrayPolicy,
+    frontier: DotFrontier,
+  ): unknown => {
+    const { next, path } = op;
+    const { merge } = policy;
+    const over = (prev: unknown, mine: unknown): unknown => {
+      if (![prev, shown].every(isPlainArray) || structEq(prev, shown))
+        return mine;
+      return structEq(prev, mine) ? shown : merge(prev, mine, shown);
+    };
+    if (Object.hasOwn(op, 'prev')) return over(op.prev, next);
+    const reg = registers.get(keyOf(path));
+    const isMet = ({ origin, hlc }: SyncSibling): boolean => {
+      const until = met.get(origin);
+      return !!until && compareHlc(until, hlc) >= 0;
+    };
+    const mine = (reg ? liveOf(reg) : [])
+      .filter((s) => !isMet(s) && isPlainArray(s.prev) && isPlainArray(s.value))
+      .sort((a, b) => compareSiblings(b, a))
+      .reduce<unknown>(
+        (list, s) =>
+          structEq(s.prev, list) ? s.value : merge(s.prev, list, s.value),
+        next,
+      );
+    return over(unindexed(path, shown, frontier), mine);
+  };
+
+  /** The list that is shown as it was without the writes by index that came after a frontier. */
+  const unindexed = (
+    path: readonly Key[],
+    shown: unknown,
+    { seq }: DotFrontier,
+  ): unknown => {
+    const made = new Set<unknown>();
+    return descendantsOf(keyOf(path))
+      .filter((reg) => reg.result && reg.result.kind !== 'clear' && shows(reg))
+      .flatMap(({ path: at }) => {
+        const all = placed.get(keyOf(at)) ?? [];
+        const first = all.find((p) => p.seq > seq);
+        // what came before the first that is kept is not known
+        const isKnown = all.length < PLACED_KEPT || first !== all[0];
+        return first && isKnown ? [{ at, ...first }] : [];
+      })
+      .sort((a, b) => b.seq - a.seq || b.at.length - a.at.length)
+      .reduce<unknown>((list, { at, prev }) => {
+        const place = at.slice(path.length);
+        if (!lookupAt(list, place.slice(0, -1)).found) return list;
+        const was: FoldResult =
+          prev === undefined
+            ? { kind: 'delete' }
+            : { kind: 'set', value: prev };
+        return graft(list, place, was, made);
+      }, shown);
+  };
+
+  /** Whether what holds an array was written after a frontier, with another array in it than before. */
+  const isAnew = (path: readonly Key[], { seq }: DotFrontier): boolean => {
+    const above = nearestContributing(path);
+    if (!above) return false;
+    const { origin, value, prev } = maxSibling(liveOf(above));
+    if ((seqs.get(keyOf(above.path))?.get(origin) ?? 0) <= seq) return false;
+    const within = path.slice(above.path.length);
+    const [is, was] = [value, prev].map((v) => lookupAt(v, within).value);
+    return was !== undefined && !structEq(is, was);
+  };
+
+  /**
+   * Whether the array the author of `op` was shown is another one than the array `base` names. Where
+   * that cannot be told it is the same: taken for another one, what a peer wrote in it would be lost.
+   */
+  const isRenamed = (
+    key: string,
+    op: StoreOp & { readonly kind: 'set' },
+    frontier: DotFrontier,
+    base: string,
+  ): boolean => {
+    const names = namesAt.get(key) ?? [];
+    const given = isPlainArray(op.prev) ? nameOf(op.prev) : undefined;
+    const then = names.findIndex(({ since }) => since <= frontier.seq);
+    const isNamed = then >= 0;
+    const shown = isNamed ? names[then].name : given;
+    if (given === base || shown === base) return false;
+    const since = names.slice(0, isNamed ? then + 1 : names.length);
+    if (since.some((n) => n.name === undefined) && isAnew(op.path, frontier))
+      return given !== undefined;
+    let [first, last] = [shown, shown];
+    for (const { name, isCut } of names
+      .slice(0, isNamed ? then : names.length)
+      .reverse()) {
+      if (isCut) {
+        if (first !== last) return true;
+        first = name;
+      }
+      first ??= name;
+      last = name;
+    }
+    const isKnown = !names.length || names[0].name !== undefined;
+    return isKnown && first !== undefined && first !== base;
+  };
+
+  /** What `op` writes at an array where its author may not have met all that is live. */
+  const resolved = (
+    op: StoreOp,
+    conditions: OpConditions,
+    from: unknown,
+    { taken, isSettled, lost }: Omit<StampOptions, 'from'>,
+  ): ArrayCommit | 'as it is' | undefined => {
+    const { bump, epoch: seen, frontier, since } = conditions;
+    if (!frontier || op.kind !== 'set' || !isPlainArray(op.next))
+      return 'as it is';
+    const { next } = op;
+    const policy = arrayPolicyAt(op.path);
+    const shown = lookupAt(from, op.path).value;
+    const now = policy && arrayAt(op.path, shown);
+    if (!policy || !now) return 'as it is';
+    const key = keyOf(op.path);
+    const reg = registers.get(key);
+    const live = reg ? liveObserved(reg, frontier, since) : [];
+    const epoch = epochFor(op.path, live, bump, seen);
+    // an override they had not met stands: this goes out beside it, as any other value does
+    if (now.epoch > epoch) return 'as it is';
+    const own = ownDot(self, epoch);
+    if (isSettled) {
+      const rows = lost?.get(key) ?? new Map();
+      return { view: writeOver(now.view, rows, next, own, policy), epoch };
+    }
+    const met = metUnder(op.path, conditions, now.view, taken);
+    // by position a list of another shape is another list, and stands beside this one as it was given
+    const isOther =
+      !policy.identity && isRenamed(key, op, frontier, now.view.marks.base);
+    const meant = isOther ? next : meantOver(op, met, shown, policy, frontier);
+    const isEarlier = meant !== next;
+    const isAll = [...now.view.marks.seen].every(([origin, at]) => {
+      const until = met.get(origin);
+      return !!until && compareHlc(until, at) >= 0;
+    });
+    if (isAll && !isEarlier) return 'as it is';
+    const over = shownNow(now, shown, own, policy);
+    const view = writeUnder(met, meant, over, own, policy);
+    return view && { view, epoch, ...(isEarlier && { prev: shown }) };
+  };
+
+  /** The paths of the outermost arrays at, above and below a path. */
+  const arraysAround = (
+    root: unknown,
+    path: readonly Key[],
+  ): (readonly Key[])[] => {
+    let at = root;
+    for (let n = 0; n < path.length; n++) {
+      if (isPlainArray(at)) return [path.slice(0, n)];
+      if (!isRecord(at)) return [];
+      at = at[String(path[n])];
+    }
+    const within = (v: unknown, p: readonly Key[]): (readonly Key[])[] => {
+      if (isPlainArray(v)) return [p];
+      if (!isRecord(v)) return [];
+      return Object.keys(v).flatMap((k) => within(v[k], [...p, k]));
+    };
+    return within(at, path);
+  };
+
+  /** What the clear of an array carries, written beside what holds the array. */
+  const clearedMet = (
+    reg: PathReg,
+    beneath: readonly Beneath[],
+    live: readonly SyncSibling[],
+  ): ArrayStamps | undefined => {
+    if (!live.some(isStamped) || !arrayPolicyAt(reg.path)) return undefined;
+    const key = keyOf(reg.path) + SEP;
+    const met = metAt(
+      reg.path,
+      live,
+      beneath.filter((b) => keyOf(b.reg.path).startsWith(key)),
+    );
+    return metAlone(met);
   };
 
   type Changed = { reg: PathReg; before: FoldResult | undefined };
@@ -1620,24 +2273,25 @@ function createReversibleApply(
 
   return {
     ingest: (env, o) => {
+      if (o && 'root' in o) keepNames(env.ops, o.root);
       const touched = new Map<string, Changed>();
       const seq = ++ingestSeq;
-      observeApplied(env.origin, env.hlc);
+      keepLater(applied, env.origin, env.hlc);
 
       for (const op of env.ops) {
         if (!op.path.length && op.kind !== 'set') continue;
         const reg = regAt(op.path);
         const key = keyOf(op.path);
-        if (!touched.has(key)) touched.set(key, { reg, before: reg.result });
+        if (!touched.has(key)) {
+          touched.set(key, { reg, before: reg.result });
+        }
 
         const sop = op as SyncOp;
         for (const c of sop.cites ?? []) {
           // a self-citation (the op citing its own dot) would born-dead the write; ignore it
           if (c.origin === env.origin && compareHlc(c.hlc, env.hlc) === 0)
             continue;
-          const cur = reg.water.get(c.origin);
-          if (!cur || compareHlc(c.hlc, cur) > 0)
-            put(reg.water, c.origin, c.hlc, true);
+          keepLater(reg.water, c.origin, c.hlc);
         }
         const best = reg.siblings.get(env.origin);
         if (!best || compareHlc(env.hlc, best.hlc) > 0) {
@@ -1655,8 +2309,9 @@ function createReversibleApply(
           if (op.kind === 'set' && Object.hasOwn(op, 'prev')) {
             sib.prev = op.prev;
           }
+          if (sop.st !== undefined) sib.st = sop.st;
           put(reg.siblings, env.origin, sib, true);
-          setSeq(key, env, seq);
+          setSeq(reg, sib, 'prev' in op ? op.prev : undefined, seq);
         }
 
         if (o?.local && (sop.epoch ?? 0) > 0) {
@@ -1668,7 +2323,12 @@ function createReversibleApply(
       for (const c of touched.values()) {
         if (refresh(c.reg)) changed.push(c);
       }
-      if (o?.local && !o?.reconcile && customFolds.length && isDevMode()) {
+      if (
+        o?.local &&
+        !o?.reconcile &&
+        customFolds.length &&
+        (typeof ngDevMode === 'undefined' || ngDevMode)
+      ) {
         lintLoneFolds(env);
       }
       if ((o?.local && !o?.reconcile) || !changed.length) return [];
@@ -1685,24 +2345,24 @@ function createReversibleApply(
       };
       const authoredKeys = new Set(ops.map((op) => keyOf(op.path)));
       const clearedKeys = new Set<string>();
-      const epochFor = (
-        path: readonly Key[],
-        key: string,
-        live: readonly SyncSibling[],
-        bump: boolean,
-        seen: number,
-      ): number => {
-        let e = holder ? heldFloor(path) : (floors.get(key) ?? 0);
-        if (seen > e) e = seen;
-        for (const s of live) if (s.epoch > e) e = s.epoch;
-        // a checkpoint or a persisted floor may hold what no envelope may carry
-        return Math.min(Math.ceil(e), Number.MAX_SAFE_INTEGER) + Number(bump);
-      };
-      for (const op of ops) {
-        const { bump, epoch, frontier, since } = o?.seenAt?.(op.path) ?? all;
+      const cite = (live: readonly SyncSibling[]): Dot[] =>
+        live.map(({ origin, hlc }) => ({ origin, hlc }));
+      for (const given of ops) {
+        // stamps speak of what their author was shown: those of another write say nothing here
+        const op = 'st' in given ? withoutStamps(given) : given;
         const key = keyOf(op.path);
+        const next = op.kind === 'set' ? op.next : undefined;
+        const planned = o?.arrays?.get(key);
+        // a commit was folded with all that is live, so it has seen all of that
+        const commit =
+          planned && Object.is(planned.view.value, next) ? planned : undefined;
+        const { bump, epoch, frontier, since } =
+          commit && !commit.isBeside
+            ? { ...all, epoch: commit.epoch, frontier: undefined }
+            : (o?.seenAt?.(op.path) ?? all);
         const reg = registers.get(key);
         const live = reg ? liveObserved(reg, frontier, since) : [];
+        const e = commit ? commit.epoch : epochFor(op.path, live, bump, epoch);
         // a `replace` path keeps no ancestor: the set travels and registers without its `prev`
         // (the local op log keeps its own for inversion; `raws` carry the authored op whole)
         const authored =
@@ -1711,25 +2371,43 @@ function createReversibleApply(
           policyFor(policies, op.path) === replace
             ? (({ prev: _dropped, ...kept }) => kept)(op)
             : op;
+        const beneath = beneathOf(op.path, frontier, since);
+        const st = commit
+          ? writeStamps(
+              { value: next, marks: commit.view.marks },
+              ownDot(self, e),
+            )
+          : stampsFor(op, live, beneath, e, o);
         out.push({
           ...authored,
-          cites: live.map((s) => ({ origin: s.origin, hlc: s.hlc })),
-          epoch: epochFor(op.path, key, live, bump, epoch),
+          cites: cite(live),
+          epoch: e,
+          ...(st && { st }),
         } as SyncOp);
         if (op.kind === 'clear') continue;
-        for (const d of descendantsOf(key)) {
-          if (d.result?.kind === 'clear') continue; // already abstaining
+        // a write that loses to an override its author had not met takes nothing away beneath it
+        const loses = (at: PathReg, own: number): boolean =>
+          liveOf(at).some((s) => s.epoch > own);
+        if (frontier && reg && loses(reg, e)) continue;
+        const kept: string[] = [];
+        for (const { reg: d, live: dlive } of beneath) {
           const dkey = keyOf(d.path);
+          if (kept.some((key) => dkey.startsWith(key))) continue;
+          if (frontier && loses(d, epochFor(d.path, dlive, bump, 0)))
+            kept.push(dkey + SEP);
+          if (d.result?.kind === 'clear') continue; // already abstaining
           // one op per path: an authored op there stands, and one generated clear covers the rest
           if (authoredKeys.has(dkey) || clearedKeys.has(dkey)) continue;
-          const dlive = liveObserved(d, frontier, since);
           if (!dlive.length) continue;
           clearedKeys.add(dkey);
+          const de = epochFor(d.path, dlive, bump, 0);
+          const met = clearedMet(d, beneath, dlive);
           out.push({
             kind: 'clear',
             path: d.path,
-            cites: dlive.map((s) => ({ origin: s.origin, hlc: s.hlc })),
-            epoch: epochFor(d.path, dkey, dlive, bump, 0),
+            cites: cite(dlive),
+            epoch: de,
+            ...(met && { st: met }),
           });
         }
       }
@@ -1756,20 +2434,7 @@ function createReversibleApply(
       return out;
     },
 
-    materialize: () => {
-      const root = registers.get('');
-      const res = root?.result;
-      let tree: unknown = res && res.kind === 'set' ? res.value : undefined;
-      const made = new Set<unknown>();
-      for (const d of descendantsOf('')) {
-        const r = d.result;
-        if (!r || r.kind === 'clear') continue;
-        if (!shows(d)) continue; // dropped under a deleted/scalar ancestor, or skipped (matches applied deltas)
-        if (tree === undefined) tree = {}; // vivify: deeper registers materialize without a root write
-        tree = graft(tree, d.path, r, made);
-      }
-      return tree;
-    },
+    materialize: () => materializeAt(registers.get(keyOf([])) ?? { path: [] }),
 
     checkpoint: () => {
       const out: RegisterCheckpoint[] = [];
@@ -1778,6 +2443,7 @@ function createReversibleApply(
           path: reg.path,
           siblings: [...reg.siblings.values()],
           water: Object.fromEntries(reg.water),
+          ...(reg.base !== undefined && { base: reg.base }),
         });
       }
       return out;
@@ -1786,22 +2452,32 @@ function createReversibleApply(
     load: (regs) => {
       const seq = ++ingestSeq;
       const loaded = new Map<string, Changed>();
+      const lists = new Map<string, readonly Key[]>();
       for (const r of regs) {
         const reg = regAt(r.path);
-        loaded.set(keyOf(r.path), { reg, before: undefined });
         const key = keyOf(r.path);
+        loaded.set(key, { reg, before: undefined });
+        if (r.base !== undefined && reg.base === undefined) {
+          changes?.push(() => delete reg.base);
+          reg.base = r.base;
+        }
+        for (let n = 0; n < r.path.length; n++)
+          if (typeof r.path[n] === 'number') {
+            const list = r.path.slice(0, n);
+            lists.set(keyOf(list), list);
+          }
+        if (r.base !== undefined) lists.set(key, r.path);
         for (const s of r.siblings) {
-          observeApplied(s.origin, s.hlc);
+          keepLater(applied, s.origin, s.hlc);
           const cur = reg.siblings.get(s.origin);
           if (!cur || compareHlc(s.hlc, cur.hlc) > 0) {
             put(reg.siblings, s.origin, retained(s), true);
-            setSeq(key, s, seq);
+            setSeq(reg, s, s.prev, seq);
           }
         }
         for (const [o, h] of Object.entries(r.water)) {
-          observeApplied(o, h); // a cited write was applied by the room this state came from
-          const cur = reg.water.get(o);
-          if (!cur || compareHlc(h, cur) > 0) put(reg.water, o, h, true);
+          keepLater(applied, o, h); // a cited write was applied by the room this state came from
+          keepLater(reg.water, o, h);
         }
         if (opt?.origin) {
           const own = reg.siblings.get(opt.origin);
@@ -1810,6 +2486,13 @@ function createReversibleApply(
           }
         }
         refresh(reg);
+      }
+      for (const [key, path] of lists) {
+        const reg = registers.get(key);
+        // one that a write holds was named by it
+        if (reg && liveOf(reg).length) continue;
+        if (nearestContributing(path)) nameFromAbove(path);
+        else nameAt(key, reg?.base);
       }
       return deltas([...loaded.values()]);
     },
@@ -1844,6 +2527,7 @@ function createReversibleApply(
             compareHlc(s.hlc, w) <= 0 &&
             compareHlc(s.hlc, done) <= 0
           ) {
+            keepGone(key, s, sm?.get(o));
             reg.siblings.delete(o);
             sm?.delete(o);
           }
@@ -1852,7 +2536,7 @@ function createReversibleApply(
           const done = settled[o];
           if (done && compareHlc(h, done) <= 0) reg.water.delete(o);
         }
-        if (reg.siblings.size === 0 && reg.water.size === 0) {
+        if (reg.siblings.size + reg.water.size === 0 && !reg.base) {
           registers.delete(key);
           seqs.delete(key);
           // the emission floor is this replica's epoch baseline: it outlives the register (C4)
@@ -1870,16 +2554,17 @@ function createReversibleApply(
     },
     reset: () => {
       if (changes) {
-        const before = { registers, seqs, applied };
+        const before = { registers, seqs, placed, applied };
         changes.push(() => {
-          ({ registers, seqs, applied } = before);
+          ({ registers, seqs, placed, applied } = before);
         });
         applied = new Map(applied);
         isSwapped = true;
-        replaced = { registers, seqs };
+        replaced = { registers, seqs, placed };
       }
       registers = new Map();
       seqs = new Map();
+      placed = new Map();
     },
     reversible: (write) => {
       const made: (() => void)[] = [];
@@ -1889,7 +2574,12 @@ function createReversibleApply(
       };
       changes = made;
       try {
-        return { value: write(), undo };
+        const value = write();
+        for (const [key, reg] of replaced?.registers ?? [])
+          for (const [o, s] of reg.siblings)
+            if (isOlder(registers.get(key)?.siblings.get(o)?.hlc, s.hlc))
+              keepGone(key, s, replaced?.seqs.get(key)?.get(o));
+        return { value, undo };
       } catch (e) {
         undo();
         throw e;
@@ -1898,6 +2588,79 @@ function createReversibleApply(
         isSwapped = false;
         replaced = undefined;
       }
+    },
+    metAt: metUnder,
+    arrayAt,
+    commitAt: (path, start, value, shown, settled, bump, cuts, lost) => {
+      const policy = arrayPolicyAt(path);
+      const now = arrayAt(path, settled);
+      if (!policy || !now) return undefined;
+      const isOther = isOtherGeneration(start, cuts);
+      if (lost && !isOther) {
+        const key = keyOf(path);
+        const rows: LostRows = new Map([
+          ...start.lost,
+          ...(lost.get(key) ?? []),
+        ]);
+        addLostRows(rows, start.view, now.view.value, policy, true);
+        lost.set(key, rows);
+      }
+      const met = isOther ? now.epoch : start.epoch;
+      const epoch = epochFor(path, [], bump, met);
+      const own = ownDot(self, epoch);
+      if (now.epoch > epoch) {
+        const marks = stampArray(start.view, value, own, policy);
+        return { view: { value, marks }, epoch, isBeside: true };
+      }
+      const view = commitOver(start, value, now, shown, own, policy, isOther);
+      return view && { view, epoch };
+    },
+    resolve: (ops, o, from) => {
+      const { bump = false, frontier, since, seenAt, arrays: planned } = o;
+      const all: OpConditions = { bump, epoch: 0, frontier, since };
+      let arrays: Map<string, ArrayCommit> | undefined;
+      const out = ops.flatMap((op): StoreOp[] => {
+        const key = keyOf(op.path);
+        if (planned?.has(key)) return [op];
+        // what was hidden as the frontier was captured had been taken all the same
+        const under = seenAt?.(op.path);
+        const limits = under ? { ...o, taken: undefined } : o;
+        const write = resolved(op, under ?? all, from, limits);
+        if (write === 'as it is') return [op];
+        if (!write) return [];
+        (arrays ??= new Map(planned)).set(key, write);
+        if (op.kind !== 'set') return [op];
+        const { view, prev = op.prev } = write;
+        const isPrev = Object.hasOwn(op, 'prev');
+        return [{ ...op, next: view.value, ...(isPrev && { prev }) }];
+      });
+      return { ops: out, arrays: arrays ?? planned };
+    },
+    keepLost: (lost, paths, root, write) => {
+      const had = new Map<string, readonly [readonly Key[], ArrayView]>();
+      for (const path of paths.flatMap((p) => arraysAround(root, p))) {
+        const key = keyOf(path);
+        const now = had.has(key)
+          ? undefined
+          : arrayAt(path, lookupAt(root, path).value);
+        if (now) had.set(key, [path, now.view]);
+      }
+      const out = write();
+      for (const [key, [path, was]] of had) {
+        const policy = arrayPolicyAt(path);
+        const now = arrayAt(path, was.value);
+        if (!policy || !now) continue;
+        const rows: LostRows = lost.get(key) ?? new Map();
+        addLostRows(rows, was, now.view.value, policy);
+        if (rows.size) lost.set(key, rows);
+      }
+      return out;
+    },
+    isKnown: (path, { origin, hlc }) => {
+      const reg = registers.get(keyOf(path));
+      const held = reg?.siblings.get(origin)?.hlc;
+      const over = reg?.water.get(origin);
+      return [held, over].some((at) => !!at && compareHlc(at, hlc) >= 0);
     },
     epochAt: (path, own, seq) => {
       const reg = registers.get(keyOf(path));
@@ -2108,7 +2871,8 @@ export type OpSyncCheckpoint<T = unknown> = {
  * cites only the dots the fork observed when it was created (or last committed, discarded or
  * rebased), so an edit that landed on the base mid-flight stays a concurrent sibling and the
  * configured fold decides between them; an approval click never silently discards a concurrent
- * write.
+ * write. Where an {@link OpSync.override} landed mid-flight, what the fork wrote at that very path
+ * loses, and takes nothing away beneath it.
  *
  * After a commit that was taken the fork is as a new one over the base, also when the commit lost
  * the fold: it shows the base, and the next commit does not send the lost value again. A commit is
@@ -2297,6 +3061,7 @@ export type OpSync<T = unknown> = {
    * flushes (`flush()`, `captureFrontier()` or an `emitOps` inside `fn` reconcile mid-scope).
    * Several emissions inside one scope are ordered among themselves, a later one observes what the
    * earlier ones wrote; the scope as a whole stays concurrent with what its frontier does not cover.
+   * A write at the path of an override the frontier does not cover loses and takes nothing away.
    * It opens, stops and ends as {@link OpSync.override} does: when `fn` throws, the writes it made
    * are still emitted against the frontier, later, and the error propagates; when it raises over
    * writes that cannot be taken up, it takes them back, at once or by a later call.
@@ -2524,6 +3289,8 @@ type Conditions = {
   readonly frontier?: DotFrontier;
   /** The ingest seq as a commit began: own writes registered after it are observed by it. */
   readonly since?: { readonly origin: string; readonly seq: number };
+  /** Of the commit of a fork: what it writes at the paths of arrays, by the path's key. */
+  readonly arrays?: ReadonlyMap<string, ArrayCommit>;
 };
 const PLAIN: Conditions = { bump: false };
 
@@ -2731,6 +3498,8 @@ export function opSync<T extends object>(
   let gapsTold = 0;
   // goes up as the registers take a change: what raised after that stands
   let changesHeld = 0;
+  // goes up as the document is started anew: what a fork met before that says nothing about it
+  let cuts = 0;
   let left: Left<T> | undefined;
   // whether there is one, for the app: set only as that changes
   const hasLeft = signal(false);
@@ -2770,6 +3539,31 @@ export function opSync<T extends object>(
   let hasRefused = false;
   let takeAuthored = (): void => undefined;
   const hiddenAt = new WeakMap<DotFrontier, Hidden>();
+  const takenAt = new WeakMap<DotFrontier, AppliedFrontier>();
+  // what lists have lost since something is held: an edit that is held can put a row back
+  const lostRows: LostByList = new Map();
+  const startAnew = (): void => {
+    cuts++;
+    lostRows.clear();
+  };
+  const settledRoot = (): T => left?.settled ?? log.baseline();
+  const keepingLost = <R>(
+    paths: readonly (readonly Key[])[],
+    write: () => R,
+  ): R => {
+    if (kept?.isHeld())
+      return conv.keepLost(lostRows, paths, settledRoot(), write);
+    lostRows.clear();
+    return write();
+  };
+  const ingest = (
+    env: OpEnvelope,
+    o?: Parameters<ReversibleApply['ingest']>[1],
+  ): StoreOp[] =>
+    keepingLost(
+      env.ops.map(({ path }) => path),
+      () => conv.ingest(env, { ...o, root: settledRoot() }),
+    );
   const seatOf = (): Seat => {
     const policies = compilePolicies(opt.policies ?? []);
     // written by the hold and not taken yet, each with what its authors had seen; oldest first
@@ -2781,25 +3575,78 @@ export function opSync<T extends object>(
         const from = log.baseline();
         const ops = overOwed(ask(() => diffOps(from, next.root, emit)));
         hasRefused = true;
-        if (ops.length)
-          emitLocal(ops, next.root, from, 'emission', next.viewAt);
-        else log.moveBaseline(next.root);
+        const last = versions.get(origin);
+        try {
+          if (ops.length)
+            emitLocal(ops, next.root, from, 'emission', next.viewAt);
+          else log.moveBaseline(next.root);
+        } catch (error) {
+          // it has its number: made again it would be another write, over what this one gave way to
+          if (versions.get(origin) !== last) {
+            hasRefused = false;
+            authored.shift();
+          }
+          throw error;
+        }
         hasRefused = false;
         authored.shift();
       }
     };
     return {
       isClosed: () => calls.running > 0 || !!scopes.at(-1)?.stop,
-      view: () => ({
-        seq: conditions.frontier?.seq ?? conv.captureFrontier().seq,
-        bump: conditions.bump,
-        epoch: 0,
-      }),
+      view: () => {
+        const { frontier, bump } = conditions;
+        const { seq } = frontier ?? conv.captureFrontier();
+        return { seq, bump, epoch: 0 };
+      },
       hidden: () =>
         conditions.frontier &&
         (hiddenAt.get(conditions.frontier) ?? kept?.nothingHidden()),
-      epochAt: (path, seq) => conv.epochAt(path, origin, seq),
+      // a fork had met an override that came in before its first edit there
+      epochAt: (path, seq) =>
+        Math.max(
+          conv.epochAt(path, origin, seq),
+          conditions.arrays?.get(keyOf(path))?.epoch ?? 0,
+        ),
       identityAt: (path) => identityOf(policyFor(policies, path)),
+      itemAt: (path) => {
+        const item = arrayPolicyOf(policyFor(policies, path), path)?.item;
+        return (
+          item &&
+          ((ancestor, mine, theirs) => {
+            try {
+              // of a conflict kept there, the side the author had seen is the one they wrote over
+              const sides = isConflicted(theirs)
+                ? theirs.siblings.filter((side) => !structEq(side, ancestor))
+                : [theirs];
+              return ask(() =>
+                sides.reduce((row, side) => item(ancestor, row, side), mine),
+              );
+            } catch (error) {
+              console.error(
+                '[@mmstack/primitives] the `item` function given to `keyedArray` raised on a row as a transaction ended. That row is merged field by field.',
+                error,
+              );
+              return mergeSlot(ancestor, mine, theirs);
+            }
+          })
+        );
+      },
+      lastRow: (path, key) => lostRows.get(keyOf(path))?.get(key)?.[0].v,
+      isUnmet: (path, row, inner) => {
+        const { bump, frontier, since } = conditions;
+        if (!frontier) return false;
+        const now = ask(() => conv.arrayAt(path, settledAt(path)));
+        if (!now) return false;
+        const under = underHidden()?.(path);
+        const met = conv.metAt(
+          path,
+          under ?? { bump, epoch: 0, frontier, since },
+          now.view,
+          under ? undefined : takenAt.get(frontier),
+        );
+        return isRowUnmet(now.view.marks, row, inner.map(String), met);
+      },
       takePending: () => {
         if (left || authored.length || log.pending()) flushTaken();
       },
@@ -2976,6 +3823,17 @@ export function opSync<T extends object>(
     }
   };
 
+  /** A write no peer would take may not go out: stamps speak only of writes before it. */
+  const refuseFaultyStamps = ({ ops, hlc }: OpEnvelope): void => {
+    for (const op of ops) {
+      const fault = faultOf(op, hlc);
+      if (!fault) continue;
+      throw new Error(
+        `[@mmstack/primitives] this write was not taken: every peer would refuse what it says of the array at ${JSON.stringify(op.path)} (${fault}). Most likely the \`clock\` handed to \`opSync\` went back behind a write this replica has seen. It must always give a later time than the last one it gave or observed.`,
+      );
+    }
+  };
+
   /** The envelope of an own write, under the next number and stamp. Nothing is written yet. */
   const mint = (ops: readonly SyncOp[], seed = false): OpEnvelope => {
     if (tellings >= TAKE_UP_LIMIT)
@@ -3091,7 +3949,8 @@ export function opSync<T extends object>(
         ),
       ) as T);
     if (isBlind && !known) {
-      if (isDevMode()) warnTakenBack(ask(() => changesBetween(base, shown)));
+      if (typeof ngDevMode === 'undefined' || ngDevMode)
+        warnTakenBack(ask(() => changesBetween(base, shown)));
       base = shown;
     }
     leave({ settled }, base);
@@ -3275,7 +4134,7 @@ export function opSync<T extends object>(
     const older = before
       ? [{ root: before, base: before }]
       : (left?.either ?? []);
-    raiseOf(() => ask(() => source.set(to.root)));
+    raiseOf(() => ask(() => setAside(to.root)));
     let wasRead = false;
     for (let moved = 0; moved < SET_BACK_LIMIT; moved++) {
       const shown = shownOr(undefined);
@@ -3319,7 +4178,7 @@ export function opSync<T extends object>(
       const to = { root, base: settled };
       if (!stillAt(shown)) return;
       if (holds(to, shown)) return;
-      raiseOf(() => ask(() => source.set(root)));
+      raiseOf(() => ask(() => setAside(root)));
       const now = shownOr(undefined);
       if (!now) {
         leave({
@@ -3460,9 +4319,23 @@ export function opSync<T extends object>(
    * moves (nothing when the document stays). Once it holds, `taken` records it in plain values
    * and `announce` may set a signal.
    */
+  /**
+   * Sets the document to what no open transaction wrote: an abort would take that back, and the
+   * replica would send the way back as an own write. A hold tells the two apart by itself.
+   */
+  const setAside = (next: T): void => {
+    if (kept) source.set(next);
+    else
+      writeOutsideTransactions(supersedeOwner, () => {
+        // a store over this very signal may have recorded it
+        if (!isStore(source)) recordWrite(source as WritableSignal<unknown>);
+        source.set(next);
+      });
+  };
   const step = (...change: Parameters<typeof stepAlone>): void =>
     kept ? kept.during(() => stepAlone(...change)) : stepAlone(...change);
   const stepAlone = (
+    by: 'own' | 'incoming',
     write: () => StoreOp[],
     roots: (
       now: T,
@@ -3497,7 +4370,9 @@ export function opSync<T extends object>(
 
     const { next } = to;
     let { base } = to;
-    const raised = raiseOf(() => ask(() => source.set(next)));
+    const raised = raiseOf(() =>
+      ask(() => (by === 'own' ? source.set(next) : setAside(next))),
+    );
     let shown = before;
     const unread = raiseOf(() => {
       shown = readDocument();
@@ -3552,30 +4427,51 @@ export function opSync<T extends object>(
     viewAt?: ViewAt,
   ): void => {
     const emission = kind === 'emission';
-    const { frontier, since } = conditions;
+    const { frontier, since, arrays } = conditions;
     let { bump } = conditions;
     const seenAt = viewAt ? seenBy(viewAt) : underHidden();
+    const read = emission ? from : root;
+    // the write may lose its fold: the store shows what the registers hold
+    const landed = (now: T, deltas: readonly StoreOp[]) => {
+      const base = applyOps(from, deltas);
+      if (Object.is(now, read)) return { next: base, base };
+      const start = emission ? now : withWritesSince(from, read, now);
+      return { next: applyOps(start, deltas), base };
+    };
     const stamped = ask(() => {
       if (viewAt) bump = ops.some(({ path }) => viewAt(path)?.bump);
-      const out = conv.stamp(ops, { bump, frontier, since, seenAt });
-      if (isDevMode()) lintWireValues(out);
+      const o = {
+        ...{ bump, frontier, since, seenAt },
+        taken: frontier && takenAt.get(frontier),
+        ...{ isSettled: !!viewAt, lost: lostRows },
+        arrays: viewAt ? undefined : arrays,
+      };
+      const write = viewAt || frontier ? conv.resolve(ops, o, from) : { ops };
+      const out = conv.stamp(write.ops, { ...o, from, ...write });
+      if (typeof ngDevMode === 'undefined' || ngDevMode) lintWireValues(out);
       return out;
     });
+    if (!stamped.length && ops.length) {
+      refuseWriteInScope(read);
+      step(
+        'own',
+        () => [],
+        landed,
+        () => undefined,
+      );
+      return;
+    }
     if (bump) refuseSpentEpochs(stamped);
     const env = mint(stamped);
-    const read = emission ? from : root;
+    if (typeof ngDevMode === 'undefined' || ngDevMode)
+      ask(() => refuseFaultyStamps(env));
     refuseWriteInScope(read);
     if (emission || frontier) {
       let shown = from;
       step(
-        () => conv.ingest(env, { local: true, reconcile: true }),
-        (now, deltas) => {
-          // the write may lose its fold: the store shows what the registers hold
-          const base = applyOps(from, deltas);
-          if (Object.is(now, read)) return { next: base, base };
-          const start = emission ? now : withWritesSince(from, read, now);
-          return { next: applyOps(start, deltas), base };
-        },
+        'own',
+        () => ingest(env, { local: true, reconcile: true }),
+        landed,
         (base) => {
           shown = base as T;
           takeNumber(env);
@@ -3586,7 +4482,7 @@ export function opSync<T extends object>(
       const was = left;
       const { value: still } = conv.reversible(() => {
         const deltas = ask(() =>
-          conv.ingest(env, { local: true, reconcile: !!was }),
+          ingest(env, { local: true, reconcile: !!was }),
         );
         refuseWriteInScope(root);
         return was && ask(() => leftAfter(was, deltas));
@@ -3625,6 +4521,7 @@ export function opSync<T extends object>(
     const frontier = conv.captureFrontier();
     const hidden = kept?.hiddenNow();
     if (hidden) hiddenAt.set(frontier, hidden);
+    takenAt.set(frontier, conv.appliedFrontier());
     return frontier;
   };
 
@@ -3772,7 +4669,8 @@ export function opSync<T extends object>(
       const ops: SyncOp[] = [
         { kind: 'set', path: [], next: root, cites: [], epoch: 0 },
       ];
-      if (isDevMode()) ask(() => lintWireValues(ops));
+      if (typeof ngDevMode === 'undefined' || ngDevMode)
+        ask(() => lintWireValues(ops));
       const env = mint(ops, true);
       refuseWriteInScope(root);
       conv.reversible(() => {
@@ -3782,6 +4680,7 @@ export function opSync<T extends object>(
         refuseWriteInScope(root);
       });
       recentLocal.length = 0;
+      startAnew();
       setLeft(undefined); // the registers hold all that is shown
       takeNumber(env);
       enqueue(env, {
@@ -3800,9 +4699,10 @@ export function opSync<T extends object>(
 
   const settled = computed(() => ended() || !hasLeft());
   const leaveApp = declareSync(app, { settled, holding });
-  const endAdvice = isDevMode()
-    ? adviseOnHold(app, opt.hold, () => calls.running > 0)
-    : undefined;
+  const endAdvice =
+    typeof ngDevMode === 'undefined' || ngDevMode
+      ? adviseOnHold(app, opt.hold, () => calls.running > 0)
+      : undefined;
   takeOff = () => {
     endAdvice?.();
     leaveApp();
@@ -3957,10 +4857,11 @@ export function opSync<T extends object>(
         for (const env of envs) clock.observe(env.hlc); // the next own write is stamped above them
       });
       step(
+        'incoming',
         () => {
           if (floors) conv.restoreFloors(floors);
           return envs.flatMap((env) =>
-            conv.ingest(env, { local: true, reconcile: true }),
+            ingest(env, { local: true, reconcile: true }),
           );
         },
         (now, deltas) => {
@@ -3993,7 +4894,7 @@ export function opSync<T extends object>(
     // now, so that a write of the hook goes out above the tail
     for (const { env, reason } of dropped) {
       if (hasEnded) return;
-      if (isDevMode()) {
+      if (typeof ngDevMode === 'undefined' || ngDevMode) {
         console.warn(
           `[@mmstack/primitives] restore dropped an outbox envelope with ${reason}: an offline tail from another protocol version is never replayed`,
         );
@@ -4026,7 +4927,7 @@ export function opSync<T extends object>(
       });
       if (from === origin) return;
       if (!head) {
-        if (isDevMode()) {
+        if (typeof ngDevMode === 'undefined' || ngDevMode) {
           console.warn(
             `[@mmstack/primitives] dropped envelope with proto ${proto} (expected ${OP_PROTO_VERSION}: ops must carry cites + epoch; emitters from another protocol version are rejected rather than silently mixed)`,
           );
@@ -4035,7 +4936,7 @@ export function opSync<T extends object>(
       }
       const reason = readHanded(() => validateEnvelope(head));
       if (reason !== null) {
-        if (isDevMode()) {
+        if (typeof ngDevMode === 'undefined' || ngDevMode) {
           console.warn(
             `[@mmstack/primitives] dropped malformed envelope (${reason}) from origin ${String(from)}`,
           );
@@ -4067,7 +4968,8 @@ export function opSync<T extends object>(
         open(hlc);
         guarded('incoming', () =>
           step(
-            () => conv.ingest(head),
+            'incoming',
+            () => ingest(head),
             (now, deltas) => {
               if (!deltas.length) return undefined;
               const next = applyOps(now, deltas);
@@ -4166,8 +5068,10 @@ export function opSync<T extends object>(
       if (hasEnded) return;
       refuseIfAsked('adopt');
       refuseIfStopped();
-      if (instance !== undefined && instance !== '' && next !== instance)
+      if (instance !== undefined && instance !== '' && next !== instance) {
         conv.clearFloors();
+        startAnew();
+      }
       instance = next;
       wake();
     },
@@ -4197,18 +5101,19 @@ export function opSync<T extends object>(
       const proto = readHanded(() => state.proto);
       // absent = written before the field existed = 3; below 3 registers lack cites + epoch, above
       // they may mean something this fold cannot read: neither is guessed at
-      // 4, 5 and 6 are the current register shape too (5 changed the room contract, 6 the
-      // handshake and 7 the materialization, not the checkpoint)
+      // 4 to 7 are the current register shape too (5 changed the room contract, 6 the handshake and
+      // 7 the materialization, not the checkpoint; 8 added the stamps, which a register may lack)
       if (
         proto !== undefined &&
         proto !== 3 &&
         proto !== 4 &&
         proto !== 5 &&
         proto !== 6 &&
+        proto !== 7 &&
         proto !== OP_PROTO_VERSION
       ) {
         throw new Error(
-          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5, 6 and ${OP_PROTO_VERSION} checkpoints`,
+          `[@mmstack/primitives] cannot hydrate a checkpoint written by protocol ${proto}: this replica speaks protocol ${OP_PROTO_VERSION} and loads only protocol 3 (or unversioned), 4, 5, 6, 7 and ${OP_PROTO_VERSION} checkpoints`,
         );
       }
 
@@ -4263,26 +5168,43 @@ export function opSync<T extends object>(
         const fallen = [...versions]
           .filter(([o, v]) => o !== origin && v > (numbers.get(o) ?? 0))
           .map(([o]) => o);
+        const isShort =
+          (versions.get(origin) ?? 0) > (numbers.get(origin) ?? 0);
+        const isFallen = new Set(isShort ? [...fallen, origin] : fallen);
+        const before = isFallen.size ? conv.liveUnder([]) : [];
         guarded('incoming', () =>
           step(
-            () => {
-              conv.reset();
-              conv.forget(fallen);
-              // parity: the root is what THIS fold derives from the loaded registers, whatever fold
-              // wrote the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
-              const deltas = conv.load(state.registers ?? []);
-              for (const e of replayed)
-                deltas.push(
-                  ...conv.ingest(e, { local: true, reconcile: true }),
-                );
-              return deltas;
-            },
+            'incoming',
+            () =>
+              keepingLost([[]], () => {
+                conv.reset();
+                conv.forget(fallen);
+                // parity: the root is what THIS fold derives from the loaded registers, whatever fold
+                // wrote the checkpoint's root (a v3 checkpoint's root keeps array winners whole)
+                const deltas = conv.load(state.registers ?? []);
+                for (const e of replayed)
+                  deltas.push(
+                    ...conv.ingest(e, {
+                      ...{ local: true, reconcile: true },
+                      root: state.root,
+                    }),
+                  );
+                return deltas;
+              }),
             (_now, deltas) => {
               const next = applyOps(state.root, deltas);
               return { next, base: next };
             },
             () => {
               setLeft(undefined);
+              kept?.forgetGone();
+              // a state that knows nothing of a write shown until now does not go on from it
+              const isAnew = before.some(({ path, siblings }) =>
+                siblings.some(
+                  (s) => isFallen.has(s.origin) && !conv.isKnown(path, s),
+                ),
+              );
+              if (isAnew) startAnew();
               for (const o of fallen) versions.delete(o);
               for (const [o, v] of numbers)
                 versions.set(o, Math.max(versions.get(o) ?? 0, v));
@@ -4311,8 +5233,63 @@ export function opSync<T extends object>(
       end(raiseOf(() => seat && kept?.leave(seat)));
     },
   };
-  return {
+  const settledAt = (path: readonly Key[]): unknown =>
+    lookupAt(settledRoot(), path).value;
+  /** The arrays of a fork. Its commit asks inside its scope, and that scope sends what was asked. */
+  const road: ArrayRoad = {
+    startAt: (root, path) => {
+      if (hasEnded || calls.running) return undefined;
+      const shown = lookupAt(root, path).value;
+      const now = ask(() => conv.arrayAt(path, settledAt(path)));
+      const lost = new Map(lostRows.get(keyOf(path)));
+      return now && { ...now, shown, lost, cuts };
+    },
+    resolve: (root, value, starts) => {
+      if (hasEnded) return value;
+      const arrays = new Map<string, ArrayCommit>();
+      let out = value;
+      for (const [path, start] of starts) {
+        const was = lookupAt(root, path);
+        const meant = lookupAt(value, path);
+        // the same as what is shown can still be a change: two people counted one up
+        if (!was.found && !meant.found) continue;
+        if (![was.value, meant.value, start.shown].some(isPlainArray)) continue;
+        const { bump } = conditions;
+        const commit = ask(() =>
+          conv.commitAt(
+            path,
+            start,
+            meant.value,
+            was.value,
+            settledAt(path),
+            bump,
+            cuts,
+            // what a transaction commits is held: a row of its start can come back when that ends
+            scopes.length && kept ? lostRows : undefined,
+          ),
+        );
+        if (commit) arrays.set(keyOf(path), commit);
+        if (commit && !isPlainArray(commit.view.value)) continue;
+        const next = commit ? commit.view.value : was.value;
+        const isKept = commit || was.found;
+        out = applyOps(out, [
+          isKept
+            ? { kind: 'set', path, next }
+            : { kind: 'delete', path, prev: meant.value },
+        ]);
+      }
+      if (scopes.length) conditions = { ...conditions, arrays };
+      return out;
+    },
+  };
+
+  const wired: OpSync<T> & {
+    readonly [ARRAY_ROAD]: ArrayRoad;
+    readonly [WRITTEN_AS]?: ForkSeat['written'];
+  } = {
     ...sync,
+    [ARRAY_ROAD]: road,
+    [WRITTEN_AS]: kept && ((write, read) => kept.writtenAs(write, read)),
     receive: (env) => during(() => sync.receive(env)),
     flush: () => during(sync.flush),
     emitOps: (ops, o) => during(() => sync.emitOps(ops, o)),
@@ -4326,6 +5303,7 @@ export function opSync<T extends object>(
     settle: (...vector) => during(() => sync.settle(...vector)),
     adopt: (next) => during(() => sync.adopt(next)),
   };
+  return wired;
 }
 
 /**
@@ -4368,5 +5346,9 @@ export function syncedFork<T extends Record<string, any>>(
     stamped: () => sync.versionOf(sync.origin),
     observe: () => set(sync.captureFrontier()),
     forget: () => set(undefined),
+    arrays: (sync as { readonly [ARRAY_ROAD]?: ArrayRoad })[ARRAY_ROAD],
+    written: (sync as { readonly [WRITTEN_AS]?: ForkSeat['written'] })[
+      WRITTEN_AS
+    ],
   });
 }

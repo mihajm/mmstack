@@ -1,3 +1,4 @@
+import type { WritableSignal } from '@angular/core';
 import {
   createStoreContext,
   OP_PROTO_VERSION,
@@ -135,6 +136,70 @@ describe('createWorkerHost — handshake + store mirror (deterministic harness)'
     expect(relayed[0].env.ops).toMatchObject([
       { kind: 'set', path: ['count'], next: 5 },
     ]);
+  });
+
+  describe('the stamps of an array', () => {
+    const st = {
+      base: 'n',
+      origins: ['z'],
+      places: [[[0]]],
+      seen: [[0, 0, 0]],
+    } as const;
+    const stamped = () => {
+      const app = appStore();
+      const mesh = createTestMesh({ stores: { app } });
+      const c = mesh.addClient();
+      const write = async () => {
+        const env = clientWrite('client-x', [
+          { kind: 'set', path: ['list'], next: [1], cites: [], epoch: 0, st },
+        ]);
+        c.send({ type: 'store:sync', store: 'app', env });
+        await mesh.settle();
+      };
+      const checkpointStamps = async () => {
+        const late = mesh.addClient();
+        late.subscribe('app');
+        await mesh.settle();
+        const registers =
+          late.ofType('store:checkpoint').at(-1)?.checkpoint.registers ?? [];
+        return registers
+          .filter((r) => r.path[0] === 'list')
+          .map((r) => r.siblings[0].st);
+      };
+      return { app, mesh, c, write, checkpointStamps };
+    };
+
+    it('are relayed, and sent to a client that comes later', async () => {
+      const { mesh, c, write, checkpointStamps } = stamped();
+      c.subscribe('app');
+      await mesh.settle();
+      await write();
+      expect(c.ofType('store:sync').at(-1)?.env.ops[0].st).toEqual(st);
+      expect(await checkpointStamps()).toEqual([st]);
+    });
+
+    it('stay when the owner reloads its registers without a value it cannot send', async () => {
+      const { app, mesh, write, checkpointStamps } = stamped();
+      await write();
+      app.count.set((() => 1) as unknown as number);
+      await expect(mesh.settle()).rejects.toThrow('cannot be sent');
+      app.count.set(2);
+      await mesh.settle();
+      expect(await checkpointStamps()).toEqual([st]);
+    });
+
+    it('go when the value they speak of is replaced by what is shown', async () => {
+      const { app, mesh, c, checkpointStamps } = stamped();
+      const list = (app as unknown as { list: WritableSignal<unknown> }).list;
+      list.set([() => 1]);
+      await expect(mesh.settle()).rejects.toThrow('cannot be sent');
+      const env = clientWrite('client-x', [
+        { kind: 'set', path: ['list', 0], next: 2, cites: [], epoch: 0 },
+      ]);
+      c.send({ type: 'store:sync', store: 'app', env });
+      await mesh.settle();
+      expect((await checkpointStamps())[0]).toBeUndefined();
+    });
   });
 
   it('host.override() wins the merge against a concurrent replica write, even at a lower HLC (epoch authority)', async () => {

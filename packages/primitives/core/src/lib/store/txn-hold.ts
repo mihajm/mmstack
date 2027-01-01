@@ -1,3 +1,4 @@
+import { mergeSlot } from './fork-edits';
 import { isRecord, structEq } from './predicates';
 import {
   ABSENT,
@@ -84,10 +85,24 @@ export type Publishing<V> = {
   /** What the authors of the changes at, above and below a path had seen, as one view. */
   readonly viewAt: (path: Path) => V;
 };
+export type MergeRow = (
+  ancestor: unknown,
+  mine: unknown,
+  theirs: unknown,
+) => unknown;
 export type HoldOptions<V> = {
   readonly views: Views<V>;
   /** What tells the rows of the array at a path apart; the same function each time. */
   readonly identityAt: (path: Path) => Identity | undefined;
+  /** Merges a keyed row of the list at a path that two sides changed. Without one, field by field. */
+  readonly itemAt?: (path: Path) => MergeRow | undefined;
+  /** A keyed row of the list at a path that is not there any more, as it was there last, if known. */
+  readonly lastRow?: (path: Path, key: unknown) => unknown;
+  /**
+   * Whether a write made now is made under a view that lacks something written in a row of the settled
+   * list at a path, or at `inner` in that row. Without it a view lacks only what was hidden.
+   */
+  readonly isUnmet?: (path: Path, row: number, inner: Path) => boolean;
   /** Sends the changes, and returns the settled document after that. It must not throw. */
   readonly publish: (publishing: Publishing<V>) => unknown;
 };
@@ -160,9 +175,40 @@ type Change<V> = {
   /** What was seen before the first write of a peer that this change hides. */
   hides?: V;
   row?: RowBack;
+  /**
+   * The row as it was under the changes its author sees in it, where a function merges such rows: what
+   * those had replaced, and else what was settled.
+   */
+  known?: unknown;
+  /** The same as if no row its author sees had been put in there: for where that one does not go out first. */
+  readonly unput?: unknown;
+  /**
+   * Of a removal in a row of a list: what was settled there, or what its author was shown where only
+   * that is known.
+   */
+  readonly tookOut?: unknown;
+  /** Of such a one: whether a peer wrote in there and its author had not seen it. A move is no such write. */
+  isUnseen?: boolean;
+  /** Of a row put in under a key that was there before: how it was last. */
+  readonly formerly?: unknown;
+  /** Of one a peer wrote under, or under what it lies over: how the place was before that. */
+  before?: unknown;
   /** The held changes its author did not see. */
   readonly blind: ReadonlySet<Change<V>>;
   place: At;
+};
+
+/** A document with changes made on it one after another, on their way out. */
+type Going<V> = {
+  readonly tree: Draft;
+  /** What was put back, or has no place any more: rows, and the containers of renames. */
+  readonly back: Set<unknown>;
+  /** The removals of rows that were left out. */
+  readonly left: Change<V>[];
+  /** All that goes out together. */
+  readonly all: readonly Change<V>[];
+  /** Edits in a row that went out with the one that put the row in. */
+  readonly folded: Set<Change<V>>;
 };
 
 /** The held changes by the place of their target. */
@@ -370,9 +416,31 @@ export class TxnHold<V> {
     this.follow(from);
     const moves = new Map<string, ReadonlySet<number>>();
     for (const c of this.held)
-      if (c.hides === undefined && this.isHidden(c.edit, from, moves))
-        c.hides = before;
+      if (
+        (c.hides === undefined || (takesOut(c.edit) && !c.isUnseen)) &&
+        this.isHidden(c.edit, from, moves)
+      ) {
+        if (c.hides === undefined)
+          c.before = plainOf(this.book.node(from, this.placeIn(c.edit)));
+        c.hides ??= before;
+        c.isUnseen = true;
+      }
     this.redraw();
+  }
+  /** Takes back that a peer wrote under a change where the settled document has nothing of it any more. */
+  forgetGone(): void {
+    for (const c of this.held) {
+      if (!('before' in c)) continue;
+      const is = plainOf(this.book.node(this.base, this.placeIn(c.edit)));
+      if (!structEq(is, c.before)) continue;
+      delete c.before;
+      delete c.hides;
+      c.isUnseen = false;
+    }
+  }
+  /** The place of an edit in the settled document. */
+  private placeIn(e: Edit): At {
+    return e.k === 'insert' ? this.newPlace(e) : target(e);
   }
 
   endWell(txn: Txn): void {
@@ -459,6 +527,7 @@ export class TxnHold<V> {
     edit: Edit,
     view: V,
     blind: ReadonlySet<Change<V>>,
+    over = this.over(edit),
   ): Change<V> {
     const row = this.rowOf(edit, who.txn);
     return {
@@ -470,7 +539,128 @@ export class TxnHold<V> {
       blind,
       row,
       place: [],
+      hides: this.hiddenBy(over),
+      ...(row && {
+        known: this.knownRow(row, blind, over),
+        unput: this.knownRow(row, blind, over, true),
+      }),
+      ...this.beforeUnder(edit, over),
+      ...(takesOut(edit) &&
+        edit.at.some(isRow) && {
+          tookOut: plainOf(
+            [this.base, this.view]
+              .map((doc) => this.book.node(doc, edit.at))
+              .find(isThere),
+          ),
+          isUnseen:
+            over.some((c) => c.hides !== undefined && c.edit.k !== 'move') ||
+            this.isUnmet(edit.at),
+        }),
+      ...(edit.k === 'insert' && { formerly: this.formerRow(edit, over) }),
     };
+  }
+  /** What a removal finds where a peer had written nothing under what it lies over. */
+  private beforeUnder(
+    edit: Edit,
+    over: readonly Change<V>[],
+  ): Pick<Change<V>, 'before'> {
+    const under = over.filter((c) => 'before' in c && !takesOut(c.edit));
+    if (!takesOut(edit) || !under.length) return {};
+    // of what one of them hides is not known how the place was before that
+    if (over.some((c) => c.hides !== undefined && !('before' in c))) return {};
+    const was = new Draft(this.base, this.book);
+    for (const { edit: e, before: v } of [...under].reverse())
+      if (e.k !== 'insert') {
+        const at = target(e);
+        was.apply(v === undefined ? { k: 'delete', at } : { k: 'set', at, v });
+      }
+    return { before: plainOf(this.book.node(was.done(), target(edit))) };
+  }
+  private knownRow(
+    { at, key, made }: RowBack,
+    blind: ReadonlySet<Change<V>>,
+    over: readonly Change<V>[],
+    isUnput = false,
+  ): unknown {
+    if (!this.opt.itemAt?.(pathOf(at))) return undefined;
+    // an edit in a row its author put in is part of that row
+    const isOwn = (c: Change<V>) => !blind.has(c) && this.isPut(c, at, key);
+    if (!isUnput && [...this.held].some(isOwn)) return undefined;
+    const p = this.spot([...at, { key }]);
+    const inRow = this.spots.get(p)?.within() ?? [];
+    let known = made;
+    for (const c of [...new Set([...inRow, ...over])].sort(bySeq))
+      if (c.known !== undefined && !blind.has(c) && isIn(c, at, key))
+        known = this.laid(known, c, this.book.node(c.known, innerOf(c)));
+    return known;
+  }
+  /** A row, as its author knew it, with what a change in it wrote. */
+  private wrote(
+    row: unknown,
+    { edit, row: back }: Change<V>,
+    at = (back as RowBack).at,
+  ): unknown {
+    const out = new Draft(row, this.book, [...registerOf(at), '*']);
+    out.apply({ ...edit, at: edit.at.slice(at.length + 1) } as Edit);
+    return out.done();
+  }
+  /** A row with `v`, which can be missing, at the place of a change in it. */
+  private laid(row: unknown, c: Change<V>, v: unknown): unknown {
+    const at = innerOf(c);
+    const out = new Draft(row, this.book, this.pathOfRow(c));
+    out.apply(
+      isThere(v) ? { k: 'set', at, v: plainOf(v) } : { k: 'delete', at },
+    );
+    return out.done();
+  }
+  private pathOfRow({ row }: Change<V>): Path {
+    return [...registerOf((row as RowBack).at), '*'];
+  }
+  private isUnmet(at: At): boolean {
+    const n = at.findIndex(isRow);
+    const list = this.book.node(this.base, at.slice(0, n));
+    const row = isList(list)
+      ? this.rowsAt(list, at.slice(0, n)).find(at[n] as RowAt)
+      : -1;
+    const [path, inner] = [at.slice(0, n), at.slice(n + 1)].map(pathOf);
+    return row >= 0 && !!this.opt.isUnmet?.(path, row, inner);
+  }
+  private formerRow(e: Insert, over: readonly Change<V>[]): unknown {
+    const key = this.keyOf(e);
+    if (key === undefined) return undefined;
+    // what a removal that is held took out is what was shown last
+    const out = over.findLast(
+      (c) =>
+        c.edit.k === 'remove' &&
+        Object.is(this.book.keyOf(c.tookOut, pathOf(e.at)), key),
+    );
+    return out ? out.tookOut : this.opt.lastRow?.(pathOf(e.at), key);
+  }
+  /** The changes that a new one comes over, or lies in. */
+  private over(
+    edit: Edit,
+    p = this.spot(this.newPlace(edit)),
+    way = this.spots.way(p),
+  ): Change<V>[] {
+    const above = way.slice(0, p.length).flatMap((s) => [...s.held]);
+    return [...(overwrites(edit) ? above : []), ...this.insideOf(edit, p, way)];
+  }
+  /** What these hide is hidden under the new one too. */
+  private hiddenBy(over: readonly Change<V>[]): V | undefined {
+    return over
+      .map((c) => c.hides)
+      .reduce(
+        (a, b) =>
+          a === undefined || b === undefined
+            ? (a ?? b)
+            : this.opt.views.joined(a, b),
+        undefined,
+      );
+  }
+  private insideOf(edit: Edit, p: At, way: readonly Spot<V>[]): Change<V>[] {
+    if (edit.k === 'rename') return [];
+    const all = [...(way[p.length]?.within() ?? [])];
+    return edit.k === 'move' ? all.filter((c) => this.isMove(c, p)) : all;
   }
   private behindOf(c: Change<V>): readonly Txn[] {
     return c.txn === null ? (c.rides ?? []) : [c.txn];
@@ -516,6 +706,13 @@ export class TxnHold<V> {
 
   private rowsAt(list: readonly unknown[], at: At) {
     return this.book.rows(list, pathOf(at));
+  }
+  private isPut({ edit }: Change<V>, at: At, key: unknown): boolean {
+    return (
+      edit.k === 'insert' &&
+      sameAt(edit.at, at) &&
+      Object.is(this.keyOf(edit), key)
+    );
   }
   /** The key of the row a change puts in. */
   private keyOf(e: Insert): unknown {
@@ -618,20 +815,10 @@ export class TxnHold<V> {
     edits.forEach((edit, i) => {
       const p = this.spot(this.newPlace(edit));
       const way = this.spots.way(p);
+      const over = this.over(edit, p, way);
       const kept = this.keptUnder(edit, way);
-      const inside = [...(way[p.length]?.within() ?? [])].filter(
-        (c) => edit.k !== 'rename' && (edit.k !== 'move' || this.isMove(c, p)),
-      );
+      const inside = this.insideOf(edit, p, way);
       const above = way.slice(0, p.length).flatMap((s) => [...s.held]);
-      const hides = (overwrites(edit) ? [...above, ...inside] : inside)
-        .map((c) => c.hides)
-        .reduce(
-          (a, b) =>
-            a === undefined || b === undefined
-              ? (a ?? b)
-              : this.opt.views.joined(a, b),
-          undefined,
-        );
       const added =
         overwrites(edit) &&
         inside.some((c) => own(c) && c.edit.k === 'insert' && this.isAt(c, p));
@@ -655,6 +842,8 @@ export class TxnHold<V> {
         for (const c of above)
           if (ends(c) && !kept(c))
             if (takesOut(c.edit) || this.noPlace(c.edit, edit)) gone.push(c);
+      // an edit in a row that was gone, which this puts there again, is an edit in this one
+      const again = gone.filter((c) => ends(c) && this.isAgain(c, edit));
       for (const c of gone) {
         simple &&= overwrites(c.edit);
         this.take(c);
@@ -662,19 +851,51 @@ export class TxnHold<V> {
       // what others have in there may stand on what goes, or be told by a row that comes or goes
       simple &&= !inside.some((c) => this.held.has(c));
       if (added && !this.holdsThen(edit.at, () => true)) return;
-      const c = this.change(who, edit, views[i], blind);
-      c.hides = hides;
+      const c = this.change(who, edit, views[i], blind, over);
       this.push(c);
       pushed.push(c);
       // what was not seen goes on top of the write
       if (edit.k !== 'move')
         for (const h of inside.sort(bySeq))
-          if (this.held.has(h) && waits(h) && !kept(h)) {
+          if (again.includes(h) || (this.held.has(h) && waits(h) && !kept(h))) {
             this.take(h);
             this.push(h);
           }
     });
     return simple && !this.renames.size ? pushed : undefined;
+  }
+  /**
+   * A row is put in where one was gone. The edits held in that one go on in this one, and are handed
+   * back, where it holds what they were made on; where something else was written they are over, and
+   * are named unless it is what they wrote.
+   */
+  private takeUp(put: Edit, blind: ReadonlySet<Change<V>>): Change<V>[] {
+    if (put.k !== 'insert' || !blind.size) return [];
+    const p = this.spot(this.newPlace(put));
+    const inside = this.insideOf(put, p, this.spots.way(p)).filter(
+      (h) => blind.has(h) && !this.isAt(h, p),
+    );
+    return inside.filter((h) => {
+      if (this.isAgain(h, put)) return true;
+      const wrote = h.edit.k === 'set' ? plainOf(h.edit.v) : undefined;
+      if (!this.putHolds(h, put, wrote))
+        this.lose(this.namesOf(h), h, 'undone');
+      this.take(h);
+      return false;
+    });
+  }
+  /** Whether a row that is put in holds what a change in the row before it was made on. */
+  private isAgain(h: Change<V>, put: Edit): boolean {
+    if (put.k !== 'insert') return false;
+    if (h.edit.k === 'insert') return true;
+    if (!h.row) return false;
+    const was = this.book.node(h.row.made, innerOf(h));
+    return this.putHolds(h, put, plainOf(was));
+  }
+  /** Whether a row that is put in has a value at the place of a change in the row before it. */
+  private putHolds(h: Change<V>, put: Edit, v: unknown): boolean {
+    if (put.k !== 'insert' || !h.row || !overwrites(h.edit)) return false;
+    return structEq(plainOf(this.book.node(put.v, innerOf(h))), v);
   }
   /** What a write leaves as it is: all that was held in its container before the last rename there. */
   private keptUnder(
@@ -718,14 +939,17 @@ export class TxnHold<V> {
     const blind = this.blind();
     const direct: Change<V>[] = [];
     const riders: Change<V>[] = [];
+    const again: Change<V>[] = [];
     edits.forEach((edit, i) => {
       const rides = whole ?? by[i];
       const c = this.change({ txn: null, write }, edit, views[i], blind);
       if (rides.length && (whole || !takesOut(edit))) {
         riders.push({ ...c, rides });
+        again.push(...this.takeUp(edit, blind));
         return;
       }
       const at = this.spot(edit.at);
+      this.takeUp(edit, blind);
       this.standsOver(c, at, (h) => !blind.has(h));
       // what only a transaction provides is taken out of its value, and there is nothing to send
       if (!rides.length) {
@@ -736,6 +960,10 @@ export class TxnHold<V> {
         if (!blind.has(h)) this.takesIn(h, edit, at);
     });
     for (const c of riders) this.push(c);
+    for (const h of again.sort(bySeq)) {
+      this.take(h);
+      this.push(h);
+    }
     this.seal();
     this.publish(direct);
   }
@@ -1063,10 +1291,10 @@ export class TxnHold<V> {
     const mine = [...this.held].filter(
       (c) => c.txn === txn || (c.txn === null && first.has(c.write)),
     );
-    const tree = new Draft(this.base, this.book);
-    const back = new Set<unknown>();
+    const going = this.going(mine);
+    const { tree } = going;
     const by = mine.filter((c) => {
-      if (this.putOn(tree, c, back)) return true;
+      if (this.putOn(going, c)) return true;
       if (renamedIn(c.edit)) this.fallWith(c, mine);
       if (this.isMoot(tree, c.edit) && !this.isGiven(c)) return false;
       if (c.edit.k === 'move' && this.isOut(c)) return false;
@@ -1084,7 +1312,7 @@ export class TxnHold<V> {
     const taken = this.standOver(riders, txn);
     // one with no place but in what the next transaction has put there goes out in the value of that
     for (const c of riders)
-      if (!this.putOn(tree, c, back) && taken.has(c)) this.take(c);
+      if (!this.putOn(going, c) && taken.has(c)) this.take(c);
     for (const c of mine) this.take(c);
     this.seal();
     this.publish(by);
@@ -1272,13 +1500,68 @@ export class TxnHold<V> {
     if (n >= 0) c.row = this.asRow(list as unknown[], n, at, key, made);
   }
 
+  private going(all: readonly Change<V>[]): Going<V> {
+    const tree = new Draft(this.base, this.book);
+    return { tree, back: new Set(), left: [], all, folded: new Set() };
+  }
   /** Makes a change on a document, the keyed row that is gone put back for it. */
-  private putOn(tree: Draft, c: Change<V>, back: Set<unknown>): boolean {
+  private putOn(going: Going<V>, c: Change<V>): boolean {
+    const { tree, back } = going;
+    if (going.folded.has(c)) return true;
     if (this.isCutOff(tree, c, back)) return false;
-    if (tree.apply(c.edit) || this.putBack(tree, c, back)) return true;
+    if (this.isOverUnseen(tree, c)) {
+      going.left.push(c);
+      return true;
+    }
+    const edit = this.overUnseen(going, c) ?? c.edit;
+    if (tree.apply(edit) || this.putBack(tree, c, back)) return true;
     const holder = renamedIn(c.edit);
     if (holder) back.add(this.spots.make(this.spot(holder)).renames);
     return false;
+  }
+  /**
+   * Whether a change takes out of a list what others have written in meanwhile, hidden from its author:
+   * then that stays. What only its own transaction had put there goes.
+   */
+  private isOverUnseen(tree: Draft, c: Change<V>): boolean {
+    if (c.tookOut === undefined || !c.isUnseen) return false;
+    return tree.holds(c.edit.at) && this.book.holds(this.base, c.edit.at);
+  }
+  /**
+   * A row put in where there is one its author was not shown: the one they had taken out, which stayed,
+   * or one that came back since. Only what they changed against the row they knew is laid on it.
+   */
+  private overUnseen(
+    { tree, left, all, folded }: Going<V>,
+    put: Change<V>,
+  ): Insert | undefined {
+    const { edit, txn, formerly } = put;
+    if (edit.k !== 'insert') return undefined;
+    const key = this.keyOf(edit);
+    const at = [...edit.at, { key }];
+    if (key === undefined || !tree.holds(at)) return undefined;
+    const isIt = (o: Change<V>): boolean =>
+      o.txn === txn &&
+      o.edit.k === 'remove' &&
+      sameAt(o.edit.at.slice(0, -1), edit.at) &&
+      Object.is(this.book.keyOf(o.tookOut, pathOf(edit.at)), key);
+    const n = left.findLastIndex(isIt);
+    const stayed = n < 0 ? undefined : left.splice(n, 1)[0];
+    const was = stayed ? stayed.tookOut : formerly;
+    if (was === undefined) return undefined;
+    const item = this.opt.itemAt?.(pathOf(edit.at));
+    let mine = edit.v;
+    // the function gets the row with all its author wrote in it
+    if (item)
+      for (const c of all)
+        if (c.id > put.id && !c.blind.has(put) && isInPut(c, edit, key)) {
+          mine = this.wrote(mine, c, edit.at);
+          folded.add(c);
+        }
+    const v = (item ?? mergeSlot)(was, mine, plainOf(tree.node(at)));
+    // it goes where its author put it
+    if (stayed) tree.apply({ k: 'remove', at });
+    return { ...edit, v };
   }
   /**
    * Of two that need each other one goes first: a row it puts in under a key that the other one has
@@ -1394,11 +1677,13 @@ export class TxnHold<V> {
   private publish(changes: readonly Change<V>[]): void {
     if (!changes.length) return;
     this.anchor(changes);
-    const tree = new Draft(this.base, this.book);
-    const back = new Set<unknown>();
+    const going = this.going(changes);
+    const { tree } = going;
     for (const c of changes)
-      if (!this.putOn(tree, c, back) && !this.isMoot(tree, c.edit))
+      if (!this.putOn(going, c) && !this.isMoot(tree, c.edit))
         this.lose(this.lost, c, 'gone');
+    this.mixRows(going, changes);
+    for (const c of going.left) this.lose(this.lost, c, 'undone');
     const from = this.base;
     const next = tree.done();
     if (structEq(from, next)) {
@@ -1415,7 +1700,76 @@ export class TxnHold<V> {
       changes: sent,
       viewAt: (path) => (views.at(path) ?? views.at([])) as V,
     });
+    this.knowPut(changes);
     this.follow(next);
+  }
+  /**
+   * A row in which a change goes over what a peer wrote there, hidden from its author, is given to the
+   * function that merges such rows, as the fold gives it a row two sides changed.
+   */
+  private mixRows({ tree, left }: Going<V>, changes: readonly Change<V>[]) {
+    const rows = new Map<Spot<V>, Change<V>[]>();
+    for (const c of changes) {
+      if (!c.row || left.includes(c)) continue;
+      const { at, key } = c.row;
+      const isPutIn = (p: Change<V>) => p.id < c.id && this.isPut(p, at, key);
+      if (c.known === undefined && !changes.some(isPutIn)) c.known = c.unput;
+      if (c.known === undefined) continue;
+      // a row put in after it stands in its place
+      const isOver = (p: Change<V>) => p.id > c.id && this.isPut(p, at, key);
+      if (changes.some(isOver)) continue;
+      const spot = this.spots.make(
+        this.spot([...c.row.at, { key: c.row.key }]),
+      );
+      rows.set(spot, [...(rows.get(spot) ?? []), c]);
+    }
+    for (const [spot, mine] of rows) {
+      const { at, key } = mine[0].row as RowBack;
+      const last = mine.reduce((a, b) => (a.id > b.id ? a : b));
+      // merged into something that has no key it is still where the edit finds it
+      const byKey = [...at, { key }];
+      const isKeyed = tree.holds(byKey);
+      const row = isKeyed ? byKey : last.edit.at.slice(0, at.length + 1);
+      const value = mine.reduce((v, c) => this.wrote(v, c), last.known);
+      // for who saw these, what they wrote is what was there
+      for (const h of spot.within())
+        if (h.known !== undefined && isIn(h, at, key))
+          for (const c of mine)
+            if (h.id > c.id && !h.blind.has(c))
+              h.known = this.wrote(h.known, c);
+      const theirs = plainOf(this.book.node(this.base, row));
+      // one that has another key by now was given that, and nothing was merged
+      if (!isKeyed && this.book.keyOf(theirs, pathOf(at)) !== undefined)
+        continue;
+      const item = this.opt.itemAt?.(pathOf(at));
+      if (!item || theirs === undefined || !tree.holds(row)) continue;
+      if (isKeyed && mine.every((c) => c.hides === undefined)) continue;
+      tree.apply({ k: 'set', at: row, v: item(last.known, value, theirs) });
+    }
+  }
+  /** For who saw a row before it went out, and wrote in it, that is the row as they knew it. */
+  private knowPut(changes: readonly Change<V>[]): void {
+    for (const put of changes) {
+      const { edit } = put;
+      if (edit.k !== 'insert' || !this.opt.itemAt?.(pathOf(edit.at))) continue;
+      const key = this.keyOf(edit);
+      if (key === undefined) continue;
+      const spot = this.spots.make(this.spot([...edit.at, { key }]));
+      for (const h of spot.within()) {
+        if (h.known !== undefined || h.blind.has(put)) continue;
+        // it is in another one, put in since
+        const isSince = (p: Change<V>) =>
+          p.id > put.id && !h.blind.has(p) && this.isPut(p, edit.at, key);
+        if ([...this.held].some(isSince)) continue;
+        h.row ??= this.rowOf(h.edit, null);
+        if (!isIn(h, edit.at, key)) continue;
+        h.known = changes
+          .filter(
+            (c) => c.id > put.id && !h.blind.has(c) && isInPut(c, edit, key),
+          )
+          .reduce((row, c) => this.wrote(row, c, edit.at), edit.v);
+      }
+    }
   }
   /** Keeps the rows known from the document before, for what is held and what is published next. */
   private follow(from: unknown): void {
@@ -1489,6 +1843,24 @@ export class TxnHold<V> {
   }
 }
 
+/** Whether a change is in the row of a key, or is that row. */
+const isIn = <V>({ row }: Change<V>, at: At, key: unknown): boolean =>
+  !!row && Object.is(row.key, key) && sameAt(row.at, at);
+/** Whether a change is in a row that was put in. It may have been made before any other knew the row. */
+const isInPut = <V>({ edit }: Change<V>, put: Insert, key: unknown) => {
+  if (edit.k !== 'set' && edit.k !== 'delete' && edit.k !== 'rename')
+    return false;
+  const n = put.at.length;
+  const step = edit.at[n];
+  if (edit.at.length <= n + 1 || !sameAt(edit.at.slice(0, n), put.at))
+    return false;
+  return isRow(step) && 'key' in step
+    ? Object.is(step.key, key)
+    : isRow(step) && step.name === put.name;
+};
+/** The place of such a change in its row. */
+const innerOf = <V>({ edit, row }: Change<V>): At =>
+  edit.at.slice((row as RowBack).at.length + 1);
 const isPlaced = (e: Edit): e is Insert | Move =>
   e.k === 'insert' || e.k === 'move';
 /** The place a change has to find. */

@@ -17,13 +17,77 @@ export type Hlc = { readonly p: number; readonly l: number };
 export type Dot = { readonly origin: string; readonly hlc: Hlc };
 
 /**
+ * What a write of an array carries beside its value. An array travels whole, so the value alone does
+ * not tell which fields the author changed and which it only passed on. The stamps do: they name, for
+ * every place in the array, the write that put the value there.
+ *
+ * ```json
+ * { "kind": "set", "path": ["todos"], "epoch": 0, "cites": [],
+ *   "next": [{ "id": 1, "title": "milk", "done": true }],
+ *   "st": {
+ *     "base": "12sdyoh.17k2cya",
+ *     "origins": ["tab-a", "tab-b"],
+ *     "dots": [[0, 1767139200000, 3]],
+ *     "places": [[[0, "done"]], [[0, "title"]]],
+ *     "seen": [[1, 1767139100000, 0, 25000]]
+ *   } }
+ * ```
+ *
+ * Read it like this: this write set `done` in row 0. The write of `tab-a` with the clock
+ * `{ p: 1767139200000, l: 3 }` had set `title` there. The author has also met every write of `tab-b`
+ * up to `{ p: 1767139100000, l: 0 }`, and none of them shows any more: the last one went 25 seconds
+ * after it was made. The `id` has no stamp: it was there when the array got the name in `base`.
+ *
+ * Beside a `delete`, a `clear` or a value that is no array only `origins` and `seen` are sent. A relay
+ * keeps the stamps with the write and never reads them, except to refuse malformed ones.
+ */
+export type ArrayStamps = {
+  /**
+   * The name of the array's content when its shape last changed, a hash the author makes; the README
+   * of this package says how. Two writes with one name have the same rows in the same places. Always
+   * there beside an array, never elsewhere.
+   */
+  readonly base?: string;
+  /** Every origin the stamps speak of, once. `dots` and `seen` refer to it by its index here. */
+  readonly origins?: readonly string[];
+  /** The other writes that put something in this array: `[origin, p, l]`, and the epoch unless 0. */
+  readonly dots?: readonly (readonly [
+    origin: number,
+    p: number,
+    l: number,
+    epoch?: number,
+  ])[];
+  /**
+   * What each write put there. `places[0]` belongs to the write that carries the stamps,
+   * `places[i]` to `dots[i - 1]`. A place is `[row, ...keys]`, or `[]` for the whole array, and
+   * counts for all beneath it that has no stamp of its own. An array inside a row is one value: a
+   * place does not lead into it. A place in the lists of several writes is the work of all of them.
+   */
+  readonly places?: readonly (readonly (readonly (string | number)[])[])[];
+  /**
+   * `[origin, p, l, lived]`: the latest write met of that origin, where no stamp above says as much.
+   * `lived` is how long after `p` it went from the array, and is left out when this very write took
+   * it away. It is at most the clock of this write minus `p`. The last to go come first. What went long ago is left out by the author, so the list does
+   * not grow with those who ever wrote.
+   */
+  readonly seen?: readonly (readonly [
+    origin: number,
+    p: number,
+    l: number,
+    lived?: number,
+  ])[];
+};
+
+/**
  * A wire op: a structural {@link StoreOp} plus the causal metadata the per-path register
  * needs. `cites` lists the sibling dot(s) the writer observed at the op's path when it wrote
  * (exactly those get superseded); `epoch` is the op's precedence term, stamped at emission.
+ * `st` is there only where the write was made at the path of an array, see {@link ArrayStamps}.
  */
 export type SyncOp = StoreOp & {
   readonly cites: readonly Dot[];
   readonly epoch: number;
+  readonly st?: ArrayStamps;
 };
 
 /**
@@ -46,9 +110,13 @@ export type SyncOp = StoreOp & {
  * generation's index and replay base and whether the room is empty, and an envelope may be marked as the
  * seed that creates the room. Version 7 changes client materialization: a per-index write never
  * changes an array's length, and a `delete` whose last segment is an array index is malformed
- * (`'index-delete'`).
+ * (`'index-delete'`). Version 8 changes the client fold of an array once more: arrays written at the
+ * same time fold by which write put each row and field there, which a write carries in `st`
+ * ({@link ArrayStamps}). A write without `st` is folded as before. A v7 client would drop the field and
+ * fold the same registers to another array, so the fence moves. Registers without `st` are valid, so
+ * a room stored under version 7 is restored.
  */
-export const MESH_PROTO_VERSION = 7;
+export const MESH_PROTO_VERSION = 8;
 
 export type OpEnvelope = {
   readonly proto: number;
@@ -107,6 +175,8 @@ export type SyncSibling = {
   readonly origin: string;
   readonly hlc: Hlc;
   readonly epoch: number;
+  /** The `st` of the op, whatever its kind; absent where the op had none. */
+  readonly st?: ArrayStamps;
 };
 
 /**

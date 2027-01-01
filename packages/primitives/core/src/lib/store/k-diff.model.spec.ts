@@ -2,6 +2,7 @@ import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { applyOps, diffOps, invertBatch, type StoreOp } from './op-log';
 import { isOpaque } from './opaque';
+import { allWritesOf } from './testing/k-diff.places';
 import {
   createConvergingApply,
   keyedArray,
@@ -2062,7 +2063,7 @@ describe('K7 — merges are functions of values', () => {
     expect(runDoc(asMerge(merge3Ref))).toEqual({ t: 'A2', tags: [1, 2] }); // K7
   });
 
-  it("[PIN K7 array conflict] the same two edits under `mergeThree` at the ARRAY path with unit emission: both sides changed the array, an array CONFLICT is atomic, so today and `merge3Ref` alike keep the winner's array whole", () => {
+  it("[PIN K7 array conflict] the same two edits under `mergeThree` at the ARRAY path with unit emission: `mergeThree` folds arrays by who wrote what, so both edits stand; a merge function of the app's own still keeps the winner's array whole", () => {
     const base = [{ id: 'a', t: 'A', tags: [1] }];
     const sc: Scenario = {
       base,
@@ -2079,7 +2080,7 @@ describe('K7 — merges are functions of values', () => {
       expectConverged(
         runArrays(sc, write, [{ path: ['todos'], merge: mergeThree }]),
       ),
-    ).toEqual(winner);
+    ).toEqual([{ id: 'a', t: 'A2', tags: [1, 2] }]);
     expect(
       expectConverged(
         runArrays(sc, write, [{ path: ['todos'], merge: asMerge(merge3Ref) }]),
@@ -2125,7 +2126,7 @@ describe('K7 — merges are functions of values', () => {
     expect(mineUnchanged).toBeGreaterThan(0);
   });
 
-  it('[PIN K7 unchanged side] astra F3: merge3Ref([1],[1],[2]) = [2]; production mergeThree on wire copies = [2] since K7 (pre-K-diff [1]); and in the register — base [0], A [1], B observes A and writes [2], C (base only) writes [1], C > B > A ⇒ [2] under K7 for production and reference alike (pre-K-diff [1])', () => {
+  it('[PIN K7 unchanged side] merge3Ref([1],[1],[2]) = [2]; production mergeThree on wire copies = [2] since K7 (pre-K-diff [1]); and in the register — base [0], A [1], B observes A and writes [2], C (base only) writes [1], C > B > A ⇒ [1]: B and C changed one cell beside each other and the later stands; the reference reads the 1 of C as no change and gives [2]', () => {
     expect(merge3Ref([1], [1], [2])).toEqual([2]);
     expect(
       mergeThree(wire([1]), wire([1]), wire([2]), { path: ['todos'] }),
@@ -2146,7 +2147,7 @@ describe('K7 — merges are functions of values', () => {
       'unit',
       dag,
     );
-    expect(expectConverged(today)).toEqual([2]); // K7 (pre-K-diff: [1])
+    expect(expectConverged(today)).toEqual([1]);
     const k7 = runArrays(
       sc,
       write,
@@ -2208,15 +2209,23 @@ describe('F2 — causal DAGs: convergence + the exact reduce over live siblings 
 
   for (const [name, merge, policies] of [
     ['explicit lww', lwwRef, [{ path: ['todos'], merge: lww }]],
-    ['no policy (positional since P2a)', positionalRef, undefined],
+    ['no policy', positionalRef, undefined],
     ['positionalRef', positionalRef, positionalPolicy()],
     ['keyedArrayRef', keyedArrayRef, keyedPolicy()],
   ] as const) {
-    it(`[PROVEN→impl] ${name}: all replicas converge AND converged ≡ winner-first reduce over the live siblings, each against its own prev (${NUM_RUNS} runs)`, () => {
+    // with no policy the stamps decide: every write stands where no two of them changed one place
+    const isStamped = !policies;
+    it(`[PROVEN→impl] ${name}: all replicas converge AND converged ≡ ${isStamped ? 'the base with every write put in, where nothing moved and no two changed one place' : 'winner-first reduce over the live siblings, each against its own prev'} (${isStamped ? 10 * NUM_RUNS : NUM_RUNS} runs)`, () => {
       let gaps = 0;
+      let compared = 0;
+      const inPlace: EditKind[] = ['field', 'nestedRec', 'nestedArr', 'delKey'];
+      const numRuns = isStamped ? 10 * NUM_RUNS : NUM_RUNS;
       fc.assert(
         fc.property(
-          dagArb(name === 'keyedArrayRef' ? recordArrayArb : anyArrayArb),
+          dagArb(
+            name === 'keyedArrayRef' ? recordArrayArb : anyArrayArb,
+            isStamped ? inPlace : undefined,
+          ),
           ({ sc, observes }) => {
             const r = runArrays(
               sc,
@@ -2227,11 +2236,20 @@ describe('F2 — causal DAGs: convergence + the exact reduce over live siblings 
             );
             const out = expectConverged(r);
             if (r.ordered.some((k) => !structEq(r.prevs[k], sc.base))) gaps++;
-            expect(structEq(out, expectedReduce(sc, r, merge))).toBe(true);
+            const expected = isStamped
+              ? allWritesOf(
+                  sc.base,
+                  r.arrays.map((next, k) => ({ prev: r.prevs[k], next })),
+                )
+              : expectedReduce(sc, r, merge);
+            if (!expected) return;
+            if (r.ordered.length > 1) compared++;
+            expect(structEq(out, expected)).toBe(true);
           },
         ),
-        { numRuns: NUM_RUNS },
+        { numRuns },
       );
+      expect(compared).toBeGreaterThan(NUM_RUNS / 3);
       expect(gaps).toBeGreaterThan(0); // live siblings with a non-base prev occur
     });
   }

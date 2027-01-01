@@ -373,26 +373,26 @@ describe('createRelay', () => {
     });
   });
 
-  it('[PIN proto 7] the relay speaks protocol 7 (the length rule) and refuses a v6 hello and a v6 envelope', () => {
-    expect(MESH_PROTO_VERSION).toBe(7);
+  it('[PIN proto 8] the relay speaks protocol 8 (array stamps) and refuses a v7 hello and a v7 envelope', () => {
+    expect(MESH_PROTO_VERSION).toBe(8);
     const relay = createRelay();
     const sock = socket();
     relay.connect(sock, { writer: 'w' }).receive({
       t: 'hello',
       room: 'r',
       origin: 'o',
-      proto: 6,
+      proto: 7,
       policyVersion: 0,
       rid: nextRid(),
     });
     expect(last(sock)).toMatchObject({
       t: 'reject',
       reason: 'proto',
-      expected: 7,
+      expected: 8,
     });
     const a = client(relay, 'wa', 'oa');
     a.hello();
-    a.env([set(['x'], 1)], { proto: 6 });
+    a.env([set(['x'], 1)], { proto: 7 });
     expect(a.sock.closed).toBe(true);
   });
 

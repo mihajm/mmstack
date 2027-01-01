@@ -54,6 +54,7 @@ export {
   type OrderedEntry,
   type SelfKeyedContainer,
 } from './keyed-container';
+export type { ArrayStamps } from './array-stamps';
 export {
   compareSiblings,
   createConvergingApply,

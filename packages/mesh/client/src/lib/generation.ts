@@ -314,7 +314,8 @@ export const readyValue = (s: {
 /**
  * The authored intent of an envelope: its raw op list and one bump flag, what a re-author rebuilds
  * from. The raws are the stamped ops without their expansion clears (a diffed write never emits a
- * `clear` of its own, so every `clear` is one) and without cites and epoch. The envelope bumped when
+ * `clear` of its own, so every `clear` is one) and without cites, epoch and stamps, which say what
+ * was met when it was written. The envelope bumped when
  * an op's epoch rises above the register baseline at its path as the client held it before the
  * envelope (the relay's own test for a bump).
  */
@@ -330,6 +331,7 @@ export function intentOf(
     const raw: Record<string, unknown> = { ...op };
     delete raw['cites'];
     delete raw['epoch'];
+    delete raw['st'];
     raws.push(raw as StoreOp);
   }
   return { raws, bump };

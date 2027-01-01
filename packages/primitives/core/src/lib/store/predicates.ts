@@ -1,6 +1,5 @@
 import {
   isWritableSignal as assertion,
-  isDevMode,
   type Signal,
   type WritableSignal,
 } from '@angular/core';
@@ -9,11 +8,22 @@ import { type Vivify, type VivifyFn } from '../util';
 import { isOpaque } from './opaque';
 import { mutate } from './store-fns';
 
+// Read in place, not by `isDevMode()`: only so a production build drops what stands behind it.
+declare const ngDevMode: boolean | undefined;
+
 export function isWritableSignal<T>(
   value: Signal<T>,
 ): value is WritableSignal<T> {
   return assertion(value);
 }
+
+export const hasControlChar = (s: string): boolean => {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) < 0x20) return true;
+  return false;
+};
+/** Whether it can name a replica: some text without control characters. */
+export const isCleanId = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && !hasControlChar(v);
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || isOpaque(value))
@@ -73,7 +83,7 @@ export function createFallbackOnChange(
   // `__proto__` is no store key: a write there would swap a prototype, so it is dropped
   if (prop === '__proto__')
     return () => {
-      if (isDevMode())
+      if (typeof ngDevMode === 'undefined' || ngDevMode)
         console.error(
           '[store] "__proto__" is not a key a store can write; the write was dropped',
         );
@@ -102,7 +112,7 @@ export function createFallbackOnChange(
     try {
       next[prop] = newValue;
     } catch (e) {
-      if (isDevMode())
+      if (typeof ngDevMode === 'undefined' || ngDevMode)
         console.error(`[store] Failed to set property "${String(prop)}"`, e);
     }
     return next;

@@ -21,6 +21,117 @@ const isCount = (n: unknown): n is number =>
 const hlcAbove = (a: Hlc, b: Hlc): boolean =>
   a.p > b.p || (a.p === b.p && a.l > b.l);
 
+type ArrayStampsFault =
+  | 'stamps'
+  | 'stamps-shape'
+  | 'stamps-origins'
+  | 'stamps-dot'
+  | 'stamps-epoch'
+  | 'stamps-ahead'
+  | 'stamps-seen'
+  | 'stamps-place';
+
+const isRecord = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== 'object') return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+/**
+ * Why the stamps of one op must be refused, and with it the whole write, or `null`. The twin of
+ * `faultOf` in @mmstack/primitives: the same reasons in the same order. `hlc` is the clock of the
+ * write; it and the epoch have been checked before.
+ */
+function stampsFault(op: SyncOp, hlc: Hlc): ArrayStampsFault | null {
+  if (op.st === undefined) return null;
+  if (!isRecord(op.st)) return 'stamps';
+  const st = new Map<string, unknown>(Object.entries(op.st));
+  const rows: readonly unknown[] | undefined =
+    op.kind === 'set' && Array.isArray(op.next) ? op.next : undefined;
+  if (
+    rows
+      ? typeof st.get('base') !== 'string'
+      : ['base', 'dots', 'places'].some((k) => st.get(k) !== undefined)
+  )
+    return 'stamps-shape';
+  const lists = ['origins', 'dots', 'places', 'seen'].map((k) =>
+    st.get(k) === undefined ? [] : st.get(k),
+  );
+  if (!lists.every(Array.isArray)) return 'stamps-shape';
+  const [origins, dots, places, seen] = lists as unknown[][];
+  if (
+    places.length > dots.length + 1 ||
+    (dots.length > 0 && places.length !== dots.length + 1)
+  )
+    return 'stamps-shape';
+  if (!origins.every(isCleanId) || new Set(origins).size !== origins.length)
+    return 'stamps-origins';
+  /** `[origin, p, l]` of a write before this one, else what is wrong with it. */
+  const wrong = (v: unknown, most: number): 'shape' | 'ahead' | null => {
+    if (!Array.isArray(v) || v.length < 3 || v.length > most) return 'shape';
+    const [o, p, l] = v as unknown[];
+    if (
+      !Number.isInteger(o) ||
+      !((o as number) in origins) ||
+      !Number.isFinite(p) ||
+      !Number.isFinite(l)
+    )
+      return 'shape';
+    return hlcAbove(hlc, { p, l } as Hlc) ? null : 'ahead';
+  };
+  const named = new Set<string>();
+  for (const dot of dots) {
+    const fault = wrong(dot, 4);
+    if (fault === 'shape') return 'stamps-dot';
+    const [o, p, l, epoch = 0] = dot as number[];
+    if (!Number.isFinite(epoch) || epoch < 0 || epoch > op.epoch)
+      return 'stamps-epoch';
+    if (fault) return 'stamps-ahead';
+    const name = `${o},${p},${l},${epoch}`;
+    if (named.has(name)) return 'stamps-dot';
+    named.add(name);
+  }
+  const told = new Set<unknown>();
+  for (const at of seen) {
+    if (wrong(at, 4)) return 'stamps-seen';
+    const [origin, p, , lived = 0] = at as number[];
+    // not `p + lived`, which can round up past the clock
+    const most = hlc.p - p;
+    if (
+      told.has(origin) ||
+      !Number.isFinite(lived) ||
+      lived < 0 ||
+      lived > most
+    )
+      return 'stamps-seen';
+    told.add(origin);
+  }
+  for (const list of places) {
+    if (!Array.isArray(list)) return 'stamps-place';
+    // several writes can stand at one place, but none twice
+    const taken = new Set<string>();
+    for (const place of list as unknown[]) {
+      if (!Array.isArray(place)) return 'stamps-place';
+      const [row, ...keys] = place as unknown[];
+      if (place.length) {
+        if (!rows || !Number.isInteger(row) || !((row as number) in rows))
+          return 'stamps-place';
+        // a field that held `undefined` is gone after JSON, so the last key may lack; what is around
+        // it may not, which bounds how deep a place can be
+        let at = rows[row as number];
+        for (const key of keys) {
+          if (typeof key !== 'string' || !isRecord(at)) return 'stamps-place';
+          at = Object.hasOwn(at, key) ? at[key] : undefined;
+        }
+      }
+      const name = JSON.stringify(place.length ? [row, ...keys] : []);
+      if (taken.has(name)) return 'stamps-place';
+      taken.add(name);
+    }
+  }
+  return null;
+}
+
 /**
  * Deterministic, total well-formedness check for a received envelope: returns a short reason string
  * when it must be rejected WHOLE, or `null` when it is well-formed. It reads only the envelope, so
@@ -30,7 +141,9 @@ const hlcAbove = (a: Hlc, b: Hlc): boolean =>
  * validates SHAPE, not authority: authority and access control stay in the relay's policy check.
  * A version must be a safe integer above 0 and an epoch one of 0 or more. A cite is checked for its
  * shape, and a cite of the envelope's own origin above the envelope's own stamp is rejected. A `delete` whose last segment is a number (an array index) is rejected
- * `'index-delete'`: a length change travels as a whole-array write. Last, a seed mark: present,
+ * `'index-delete'`: a length change travels as a whole-array write. Stamps of an array (`st`) that
+ * name no origin, write or place there is are rejected with a reason that begins with `'stamps'`; only
+ * their shape is checked, not whether they are true. Last, a seed mark: present,
  * it must be `true` on exactly one root `set` that cites nothing at epoch 0, or the envelope is
  * rejected `'seed-shape'`.
  */
@@ -88,6 +201,8 @@ export function validateEnvelope(env: OpEnvelope): string | null {
       if ((c as Dot).origin === env.origin && hlcAbove((c as Dot).hlc, env.hlc))
         return 'cites';
     }
+    const fault = stampsFault(op, env.hlc);
+    if (fault) return fault;
     const key = op.path.map(String).join(String.fromCharCode(0x1f));
     if (seenPaths.has(key)) return 'dup-path';
     seenPaths.add(key);

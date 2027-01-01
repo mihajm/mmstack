@@ -3,7 +3,6 @@ import {
   effect,
   inject,
   Injector,
-  isDevMode,
   signal,
   type Signal,
   untracked,
@@ -13,6 +12,9 @@ import { isMutable } from '../mutable';
 import { STORE_KIND, type StoreKind } from './internals';
 import { isOpaque } from './opaque';
 import { isRecord, structEq } from './predicates';
+
+// Read in place, not by `isDevMode()`: only so a production build drops what stands behind it.
+declare const ngDevMode: boolean | undefined;
 
 type Key = string | number;
 
@@ -493,7 +495,7 @@ export function createReplicaLog<T extends object>(
   const storeKind = (source as { [STORE_KIND]?: StoreKind })[STORE_KIND];
   const mutableSource = storeKind ? storeKind === 'mutable' : isMutable(source);
 
-  if (isDevMode() && mutableSource) {
+  if ((typeof ngDevMode === 'undefined' || ngDevMode) && mutableSource) {
     console.warn(
       '[@mmstack/primitives] opLog observes copy-on-write updates via reference identity — a MUTABLE store/signal mutates in place, so changes are invisible to it. Use an immutable store, or set whole values.',
     );

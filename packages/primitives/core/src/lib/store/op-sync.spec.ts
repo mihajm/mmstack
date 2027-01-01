@@ -1346,12 +1346,12 @@ describe('opSync', () => {
     expect(b().v).toBe('resolved');
   });
 
-  it('[PIN proto 7] the protocol is 7 (the length rule) and v3 / v4 / v5 / v6 envelopes are dropped', () => {
-    expect(OP_PROTO_VERSION).toBe(7);
+  it('[PIN proto 8] the protocol is 8 (array stamps) and v3 / v4 / v5 / v6 / v7 envelopes are dropped', () => {
+    expect(OP_PROTO_VERSION).toBe(8);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const { a, syncA } = pair();
-      for (const proto of [3, 4, 5, 6]) {
+      for (const proto of [3, 4, 5, 6, 7]) {
         syncA.receive({
           ...env([set(['v'], `v${proto}`)], { p: 99, writer: 'z' }),
           proto,
@@ -1363,8 +1363,8 @@ describe('opSync', () => {
     }
   });
 
-  it.each([4, 5, 6])(
-    '[PIN proto 7] hydrate loads a proto %i checkpoint as current (the register shape is unchanged)',
+  it.each([4, 5, 6, 7])(
+    '[PIN proto 8] hydrate loads a proto %i checkpoint as current (a register without stamps is valid)',
     (proto) => {
       const { a, b, syncA, syncB } = pair();
       b.set({ v: 'from-b', n: { x: 1 } });
@@ -1374,7 +1374,7 @@ describe('opSync', () => {
     },
   );
 
-  it('[PIN proto 7] hydrate refuses a proto 2 checkpoint and one from a newer protocol', () => {
+  it('[PIN proto 8] hydrate refuses a proto 2 checkpoint and one from a newer protocol', () => {
     const { syncA, syncB } = pair();
     syncB.flush();
     const cp = syncB.snapshot();

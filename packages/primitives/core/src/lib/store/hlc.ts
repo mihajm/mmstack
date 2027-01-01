@@ -1,4 +1,5 @@
-import { isDevMode } from '@angular/core';
+// Read in place, not by `isDevMode()`: only so a production build drops what stands behind it.
+declare const ngDevMode: boolean | undefined;
 
 /** Hybrid logical clock stamp: physical epoch ms + logical counter for same-ms ordering. */
 export type Hlc = { readonly p: number; readonly l: number };
@@ -54,7 +55,10 @@ export function createHlcClock(now: () => number = Date.now): HlcClock {
     },
     observe: (remote) => {
       const wall = now();
-      if (isDevMode() && remote.p - wall > SKEW_WARN_MS) {
+      if (
+        (typeof ngDevMode === 'undefined' || ngDevMode) &&
+        remote.p - wall > SKEW_WARN_MS
+      ) {
         console.warn(
           `[@mmstack/primitives] observed remote clock ${Math.round((remote.p - wall) / 1000)}s ahead — convergence holds, but last-writer-wins fairness degrades under clock skew`,
         );

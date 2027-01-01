@@ -281,7 +281,9 @@ function withoutHiddenUncloneable(
       undefined,
     );
     const value = winner?.origin === sibling.origin ? shownAt(path) : undefined;
-    return value === undefined ? [] : [{ ...kept, value }];
+    // its stamps speak of the array it wrote, not of the one that is shown
+    const { st: _st, ...bare } = kept;
+    return value === undefined ? [] : [{ ...bare, value }];
   };
   return {
     ...state,

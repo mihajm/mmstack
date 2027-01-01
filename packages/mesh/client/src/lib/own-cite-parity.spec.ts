@@ -15,11 +15,12 @@ import {
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
-// Cross-twin parity for the own-cite rule. The envelopes carry own cites below, equal to and above
-// their stamp, foreign cites and some shape faults. The two validators must agree on every envelope,
-// and on every set both accept, the client fold and the relay register must hold the same siblings,
-// the same watermarks and the same live dots at every path. Liveness and the canonical form below
-// are written by this suite and read only the plain checkpoint records.
+// Cross-twin parity, first for the own-cite rule, then for the stamps of an array. The envelopes of
+// the first carry own cites below, equal to and above their stamp, foreign cites and some shape
+// faults. The two validators must agree on every envelope, and on every set both accept, the client
+// fold and the relay register must hold the same siblings, the same watermarks and the same live dots
+// at every path. Liveness and the canonical form below are written by this suite and read only the
+// plain checkpoint records.
 
 type Hlc = { readonly p: number; readonly l: number };
 const ORIGINS = ['A', 'B', 'C'] as const;
@@ -230,5 +231,321 @@ describe('own-cite parity between the client and relay twins', () => {
 
   it('the envelope protocol version and the mesh protocol version are the same number', () => {
     expect(OP_PROTO_VERSION).toBe(MESH_PROTO_VERSION);
+  });
+});
+
+// The stamps of an array: a well-formed frame, then up to three faults anywhere in it. The faults
+// know nothing of the rules, so each reason must be met by chance often enough to count.
+
+const JUNK: readonly unknown[] = [
+  undefined,
+  null,
+  true,
+  0,
+  -0,
+  -1,
+  1,
+  2,
+  1.5,
+  NaN,
+  Infinity,
+  2 ** 53,
+  '',
+  '0',
+  'a',
+  'A',
+  'x\u0001',
+  '__proto__',
+  'constructor',
+  'length',
+  [],
+  [[]],
+  [[], []],
+  [null],
+  [[null]],
+  [[[]]],
+  Object.assign(new Array(2), { 1: 1 }),
+  [0, 1, 0],
+  [0, 9, 9],
+  [0, 0, 0, 1],
+  [0, 'a', 'a'],
+  {},
+  { length: 1, 0: 'A' },
+  JSON.parse('{"__proto__":{"base":"n"}}'),
+  Object.create({ base: 'n' }),
+  Object.assign(Object.create(null), { base: 'n' }),
+  new (class Plain {
+    readonly base = 'n';
+  })(),
+  new Map(),
+  () => 0,
+  new Array(3),
+];
+
+const rowArb: fc.Arbitrary<unknown> = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.constant({ a: { b: { c: 1 } }, d: [1], e: null }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.constant(
+      JSON.parse('{"__proto__":{"a":1},"constructor":{"a":1},"":{"a":1}}'),
+    ),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.constantFrom<unknown>(1, 'a', null, [1, { a: 1 }]),
+  },
+);
+
+const placesOf = (rows: readonly unknown[]): (string | number)[][] => {
+  const out: (string | number)[][] = [[]];
+  const walk = (v: unknown, at: (string | number)[]): void => {
+    out.push(at);
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) return;
+    for (const k of Object.keys(v)) walk((v as never)[k], [...at, k]);
+    out.push([...at, 'gone']);
+  };
+  rows.forEach((row, i) => walk(row, [i]));
+  return out;
+};
+
+/** The holders of every value within `v`, so that a fault can land on any of them. */
+const slotsOf = (v: unknown): [Record<string, unknown>, string][] =>
+  v === null || typeof v !== 'object'
+    ? []
+    : Object.keys(v).flatMap((k) => [
+        [v as Record<string, unknown>, k] as [Record<string, unknown>, string],
+        ...slotsOf((v as Record<string, unknown>)[k]),
+      ]);
+
+/** A copy all the way down, prototypes kept, so that no fault lands on a value another frame holds. */
+const copyOf = (v: unknown): unknown => {
+  if (v === null || typeof v !== 'object') return v;
+  const out = Array.isArray(v)
+    ? new Array(v.length)
+    : Object.create(Object.getPrototypeOf(v));
+  for (const k of Object.keys(v))
+    Object.defineProperty(out, k, {
+      value: copyOf((v as Record<string, unknown>)[k]),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  return out;
+};
+
+type Hit = {
+  readonly how: 'put' | 'drop' | 'twice' | 'swap' | 'add' | 'more';
+  readonly at: number;
+  readonly to: number;
+  readonly junk: unknown;
+};
+const hitArb: fc.Arbitrary<Hit> = fc.record({
+  how: fc.constantFrom('put', 'drop', 'twice', 'swap', 'add', 'more', 'more'),
+  at: fc.nat(),
+  to: fc.nat(),
+  junk: fc.constantFrom(...JUNK),
+});
+const hit = (box: { st: unknown }, { how, at, to, junk }: Hit): void => {
+  const slots = slotsOf(box);
+  if (!slots.length) return;
+  const [holder, key] = slots[at % slots.length];
+  const [other, otherKey] = slots[to % slots.length];
+  if (how === 'more') {
+    if (typeof holder[key] === 'number') holder[key] += 1 + (to % 3);
+  } else if (how === 'put') holder[key] = copyOf(junk);
+  else if (how === 'drop') delete holder[key];
+  else if (how === 'swap') holder[key] = copyOf(other[otherKey]);
+  else if (how === 'add' && holder[key] && typeof holder[key] === 'object')
+    (holder[key] as Record<string, unknown>)[
+      Array.isArray(holder[key])
+        ? String((holder[key] as unknown[]).length)
+        : 'extra'
+    ] = copyOf(junk);
+  else if (how === 'twice' && Array.isArray(holder))
+    holder.push(copyOf(holder[key as never]));
+};
+const stampedArb: fc.Arbitrary<OpEnvelope> = fc
+  .record({
+    kind: fc.constantFrom('set', 'set', 'set', 'set', 'delete', 'clear'),
+    next: fc.oneof(
+      { weight: 9, arbitrary: fc.constant('rows') },
+      { weight: 1, arbitrary: fc.constantFrom(1, 'ab', null, { 0: 1 }) },
+    ),
+    rows: fc.array(rowArb, { maxLength: 3 }),
+    hlc: hlcArb,
+    epoch: fc.integer({ min: 0, max: 2 }),
+    origins: fc.uniqueArray(
+      fc.constantFrom('A', 'B', 'C', '__proto__', 'constructor'),
+      { maxLength: 4 },
+    ),
+    dots: fc.array(
+      fc.record({
+        o: fc.nat(),
+        p: fc.integer({ min: 0, max: 3 }),
+        l: fc.integer({ min: 0, max: 2 }),
+        e: fc.option(fc.integer({ min: 0, max: 2 })),
+      }),
+      { maxLength: 3 },
+    ),
+    places: fc.array(fc.record({ at: fc.nat(), by: fc.nat() }), {
+      maxLength: 6,
+    }),
+    seen: fc.array(
+      fc.record({
+        o: fc.nat(),
+        l: fc.nat({ max: 2 }),
+        lived: fc.option(fc.integer({ min: 0, max: 3 })),
+      }),
+      { maxLength: 3 },
+    ),
+    hits: fc.array(hitArb, { maxLength: 3 }),
+    badCite: fc.nat({ max: 20 }),
+    twice: fc.nat({ max: 20 }),
+  })
+  .map((c) => {
+    const isList = c.kind === 'set' && c.next === 'rows';
+    const spots = placesOf(c.rows);
+    const names = new Set<string>();
+    const dots = c.dots
+      .filter(() => c.origins.length > 0)
+      .map(({ o, p, l, e }) => {
+        const dot = [o % c.origins.length, Math.min(p, c.hlc.p - 1), l];
+        return e === null ? dot : [...dot, Math.min(e, c.epoch)];
+      })
+      .filter((d) => {
+        const name = d.slice(0, 3).join();
+        return !names.has(name) && names.add(name);
+      });
+    const places: (string | number)[][][] = [[], ...dots.map(() => [])];
+    const taken = new Set<string>();
+    for (const { at, by } of c.places) {
+      const place = spots[at % spots.length];
+      if (taken.has(JSON.stringify(place))) continue;
+      taken.add(JSON.stringify(place));
+      places[by % places.length].push([...place]);
+    }
+    const told = new Set<number>();
+    const seen = c.seen
+      .filter(() => c.origins.length > 0)
+      .map(({ o, l, lived }) => [
+        o % c.origins.length,
+        c.hlc.p - 1,
+        l,
+        ...(lived === null ? [] : [lived]),
+      ])
+      .filter(([o]) => !told.has(o) && told.add(o));
+    const met = { origins: [...c.origins], seen };
+    const box: { st: unknown } = {
+      st: isList ? { base: 'n', ...met, dots, places } : met,
+    };
+    for (const h of c.hits) hit(box, h);
+    const op = {
+      kind: c.kind,
+      path: ['x'],
+      ...(c.kind === 'set' ? { next: isList ? c.rows : c.next } : {}),
+      cites: c.badCite === 0 ? [{}] : [],
+      epoch: c.epoch,
+      ...box,
+    } as unknown as SyncOp;
+    // the fault is in the second op at the path, so the order of the last two checks shows
+    const clean = { kind: 'set', path: ['x'], next: 1, cites: [], epoch: 0 };
+    return {
+      proto: MESH_PROTO_VERSION,
+      instance: 'g',
+      origin: 'A',
+      writer: 'wA',
+      version: 1,
+      hlc: c.hlc,
+      policyVersion: 0,
+      ops: c.twice === 0 ? [clean, op] : [op],
+    } as OpEnvelope;
+  });
+
+describe('array stamp parity between the client and relay twins', () => {
+  const both = (e: OpEnvelope): string | null => {
+    const client = verdictOf(clientValidate, e);
+    expect(client).toBe(verdictOf(relayValidate, e));
+    return client;
+  };
+  const wired = (e: OpEnvelope): OpEnvelope => JSON.parse(JSON.stringify(e));
+
+  it('both give one answer to every frame, in process and after JSON, and the frames reach every reason', () => {
+    const met = new Map<string | null, number>();
+    fc.assert(
+      fc.property(stampedArb, (e) => {
+        for (const given of [e, wired(e)]) {
+          const verdict = both(given);
+          met.set(verdict, (met.get(verdict) ?? 0) + 1);
+        }
+      }),
+      { numRuns: 12_000, seed: 8 },
+    );
+    const rare = [
+      null,
+      'stamps',
+      'stamps-shape',
+      'stamps-origins',
+      'stamps-dot',
+      'stamps-epoch',
+      'stamps-ahead',
+      'stamps-seen',
+      'stamps-place',
+      'cites',
+      'dup-path',
+    ].filter((reason) => (met.get(reason) ?? 0) < 50);
+    expect(rare).toEqual([]);
+  });
+
+  it('both give one answer to frames drawn anew each time', () => {
+    fc.assert(
+      fc.property(stampedArb, (e) => void both(e)),
+      { numRuns: 3000 },
+    );
+  });
+
+  it('both answer a frame with very many places, and one with very deep ones', () => {
+    const many = Array.from({ length: 50_000 }, (_, i) => ({ i }));
+    let deep: unknown = 1;
+    const keys = Array.from({ length: 2000 }, () => 'k');
+    for (const k of keys) deep = { [k]: deep };
+    const frame = (next: unknown, places: unknown) =>
+      ({
+        proto: MESH_PROTO_VERSION,
+        instance: 'g',
+        origin: 'A',
+        writer: 'wA',
+        version: 1,
+        hlc: { p: 1, l: 0 },
+        policyVersion: 0,
+        ops: [
+          {
+            kind: 'set',
+            path: ['x'],
+            next,
+            cites: [],
+            epoch: 0,
+            st: { base: 'n', places },
+          },
+        ],
+      }) as unknown as OpEnvelope;
+    const each = many.map((_, i) => [i, 'i']);
+    expect(both(frame(many, [each]))).toBeNull();
+    expect(both(frame(many, [[...each, [0, 'i']]]))).toBe('stamps-place');
+    expect(both(frame(many, [[...each, [50_000]]]))).toBe('stamps-place');
+    expect(
+      both(
+        frame(
+          many,
+          Array.from({ length: 50_000 }, () => []),
+        ),
+      ),
+    ).toBe('stamps-shape');
+    expect(both(frame([deep], [[[0, ...keys]]]))).toBeNull();
+    expect(both(frame([deep], [[[0, ...keys, 'k', 'k']]]))).toBe(
+      'stamps-place',
+    );
   });
 });

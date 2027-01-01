@@ -5,11 +5,16 @@ import {
 } from '../../concurrent/transaction';
 import { transactional } from '../../concurrent/active-transaction';
 import {
+  compareSiblings,
   keyedArray,
   type DotFrontier,
+  type FoldFn,
+  type MergeFn,
+  OP_PROTO_VERSION,
   type OpEnvelope,
   type OpSync,
   opSync,
+  positional,
 } from '../op-sync';
 import { createStoreContext, toStore } from '../store';
 import { transactionHold } from '../transaction-hold';
@@ -36,6 +41,24 @@ import {
 
 // The model beside real stores, transactions and syncs over a hand-driven wire, compared after
 // every act: shown, settled, each envelope, what is held back, and what is named as lost.
+
+/**
+ * A list folded from its values alone, as an app's own fold does it: its writes carry no stamps. The
+ * model of the hold folds lists so, and what the hold does around them is the same. What people see
+ * of a list that folds by its stamps, held or not, is in `array-stamps.*`.
+ */
+export const byValues =
+  (merge: MergeFn): FoldFn =>
+  (siblings, ctx) => {
+    const [top, ...rest] = [...siblings].sort((a, b) => compareSiblings(b, a));
+    if (top.kind !== 'set') return { kind: top.kind };
+    const value = rest
+      .filter((s) => s.kind === 'set' && s.epoch === top.epoch)
+      .reduce((out, s) => merge(s.prev, out, s.value, ctx), top.value);
+    return { kind: 'set', value };
+  };
+const LISTS = ['rows', 'n', 'tags', 'in'];
+const byId = keyedArray((r) => (r as Rec)['id']);
 
 /**
  * How a history is written. `set`, `update`: each write alone. `slice`: the writes a transaction makes
@@ -68,9 +91,11 @@ class Peer {
         next: () => ({ p: ++stamps.at, l: 0 }),
         observe: () => undefined,
       } as never,
-      policies: keyed
-        ? [{ path: 'rows', merge: keyedArray((r) => (r as Rec)['id']) }]
-        : [],
+      policies: keyed ? [{ path: 'rows', merge: byId }] : [],
+      folds: LISTS.map((path) => ({
+        path,
+        fold: byValues(keyed && path === 'rows' ? byId : positional),
+      })),
       hold: transactionHold({
         onLost: ({ places, why }) =>
           this.lost.push(...places.map(({ path }) => `${nameOf(path)} ${why}`)),
@@ -245,7 +270,7 @@ export const lockstepOfSyncs = (
   const peers = names.map(
     (o) =>
       new Peer(o, !!setup.keyed, stamps, {
-        proto: 7,
+        proto: OP_PROTO_VERSION,
         instance: '',
         origin: '0',
         writer: '0',

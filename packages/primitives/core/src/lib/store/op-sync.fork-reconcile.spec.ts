@@ -158,9 +158,16 @@ type Commit = (
   edit: (root: Root) => Root,
   raw: StoreOp[],
 ) => void;
-/** The two committing seams: a synced fork, and `emitOps` inside `commitScope`. */
+const EDITED_AFTER = 'syncedFork().commit(), edited after the base moved';
+/** The committing seams: a synced fork, and `emitOps` inside `commitScope`. */
 const SEAMS: Record<string, Commit> = {
   'syncedFork().commit()': (r, base, edit) => {
+    const fk = syncedFork(r.sync as OpSync, r.s);
+    fk.store.set(edit(fk.store()));
+    base();
+    fk.commit();
+  },
+  [EDITED_AFTER]: (r, base, edit) => {
     const fk = syncedFork(r.sync as OpSync, r.s);
     base();
     fk.store.set(edit(fk.store()));
@@ -181,6 +188,8 @@ type Row = {
   /** The value every replica must show, the committer included. */
   readonly settled: (root: Root) => unknown;
   readonly want: unknown;
+  /** An array is written over what the fork showed at its first write there, so it had seen that. */
+  readonly wantEditedAfter?: unknown;
 };
 const ROWS: Record<string, Row> = {
   '(a) custom max fold: a lower committed value loses': {
@@ -233,6 +242,7 @@ const ROWS: Record<string, Row> = {
         { id: 'p', v: 0 },
         { id: 'q', v: 5 },
       ],
+      wantEditedAfter: [{ id: 'p', v: 0 }],
     },
   '(a) positional array fold: a concurrent bumped array write outranks the commit':
     {
@@ -241,6 +251,7 @@ const ROWS: Record<string, Row> = {
       raw: [{ kind: 'set', path: ['arr'], next: [0, 7], prev: [5, 0] }],
       settled: (r) => r.arr,
       want: [5, 0],
+      wantEditedAfter: [0, 7],
     },
   '(b) array: an element edit under an array a bumped delete removed': {
     mid: (p) => p.sync.override(() => write(p, [del(['list'], p.s().list)])),
@@ -255,6 +266,7 @@ const ROWS: Record<string, Row> = {
     ],
     settled: (r) => Object.hasOwn(r, 'list'),
     want: false,
+    wantEditedAfter: true,
   },
 };
 
@@ -266,10 +278,16 @@ describe('fork commit reconcile: the committer shows what its registers and ever
           const x = room(2);
           const [a, b] = x.reps;
           commit(a, () => (row.mid(b), x.deliverAll()), row.edit, row.raw);
-          expect(row.settled(a.s())).toEqual(row.want);
+          const { want } = row;
+          const isAfter = seam === EDITED_AFTER && 'wantEditedAfter' in row;
+          expect(row.settled(a.s())).toEqual(
+            isAfter ? row.wantEditedAfter : want,
+          );
           expect(a.s()).toEqual(materialized(a));
           x.deliverAll();
-          expect(row.settled(b.s())).toEqual(row.want);
+          expect(row.settled(b.s())).toEqual(
+            isAfter ? row.wantEditedAfter : want,
+          );
           expect(a.s()).toEqual(b.s());
           x.destroy();
         });
@@ -280,7 +298,7 @@ describe('fork commit reconcile: the committer shows what its registers and ever
   it('(b) unbumped on a synced fork already holds: the edit lifts to the parent and the commit wins', () => {
     const x = room(2);
     const [a, b] = x.reps;
-    SEAMS['syncedFork().commit()'](
+    SEAMS[EDITED_AFTER](
       a,
       () => (write(b, [del(['a'], b.s().a)]), x.deliverAll()),
       (r) => ({ ...r, a: { x: 2 } }),

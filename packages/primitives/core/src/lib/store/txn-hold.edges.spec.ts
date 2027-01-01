@@ -375,7 +375,7 @@ it('a sync with no hold beside one that has it says so when it cannot take an en
     );
     const { sync } = add('A2', false);
     const env = {
-      ...({ proto: 7, instance: '', origin: 'B', writer: 'B' } as const),
+      ...({ proto: 8, instance: '', origin: 'B', writer: 'B' } as const),
       ...{ version: 1, hlc: { p: 1, l: 0 }, policyVersion: 0 },
       ops: [{ kind: 'set', path: ['b'], next: 1, cites: [], epoch: 0 }],
     } as unknown as OpEnvelope;
